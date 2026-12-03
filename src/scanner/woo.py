@@ -71,9 +71,13 @@ def checkout_url(links: List[str], site_host: str, root: str) -> str:
 # A version is ``<d>.<d>`` or ``<d>.<d>.<d>`` of at most 4 digits each, and nothing version-like
 # after it: ``2.7.0-wc.10.8.2`` (a library bundled in the plugin, with its own version first),
 # ``10.8.2.1`` and ``wc-10.8.2`` are not readings of the plugin's own version.
-_VERSION = r"(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?(?![\w.-])"
-# ``<meta name="generator" content="WooCommerce 10.8.2" />``: only the content value is matched.
-_GENERATOR_RE = re.compile(r"""\bcontent\s{0,20}=\s{0,20}["']WooCommerce\s{1,5}""" + _VERSION, re.IGNORECASE)
+_VERSION = r"(?P<major>\d{1,4})\.(?P<minor>\d{1,4})(?:\.(?P<patch>\d{1,4}))?(?![\w.-])"
+# ``<meta name="generator" content="WooCommerce 10.8.2" />``: the whole content value is matched,
+# closed by the quote that opened it, so prose in some other tag's content ("WooCommerce 10.9.0
+# is out") is not a reading.
+_GENERATOR_RE = re.compile(
+    r"""\bcontent\s{0,20}=\s{0,20}(?P<q>["'])WooCommerce\s{1,5}""" + _VERSION + r"""\s{0,5}(?P=q)""",
+    re.IGNORECASE)
 # A file of the core plugin (``/plugins/woocommerce/`` with its closing slash, so an extension such
 # as ``woocommerce-gateway-stripe`` does not count) with ``ver=<version>`` in its query: at most
 # 300 characters of path and query, no quote, space or angle bracket, so a match never runs on.
@@ -83,9 +87,10 @@ _ASSET_RE = re.compile(r"""/plugins/woocommerce/[^\s"'<>]{0,300}?[?&](?:amp;|#03
 def _lowest(pattern: "re.Pattern[str]", text: str, source: str) -> Optional[Dict[str, Any]]:
     best = None
     for match in pattern.finditer(text):
-        parts = [int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)]
+        major, minor, patch = match.group("major", "minor", "patch")
+        parts = [int(major), int(minor), int(patch or 0)]
         if best is None or parts < best["parts"]:
-            best = {"version": ".".join(g for g in match.groups() if g is not None), "parts": parts,
+            best = {"version": ".".join(g for g in (major, minor, patch) if g is not None), "parts": parts,
                     "source": source}
     return best
 

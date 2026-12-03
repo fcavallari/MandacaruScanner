@@ -259,3 +259,26 @@ def test_cart_item_count():
     for junk in (None, [], {}, {"items_count": "3"}, {"items_count": True}, {"items_count": -2},
                  {"items_count": 1.0}, {"items_count": None}):
         assert cart_item_count(junk) == 0
+
+
+@pytest.mark.parametrize("content", [
+    "WooCommerce 10.9.0 is out",
+    "WooCommerce 10.9.0 beta",
+    "WooCommerce 10.9.0-beta",
+    "WooCommerce 10.9.0.1",
+], ids=["prose", "beta-word", "beta-suffix", "four-parts"])
+def test_generator_reading_needs_the_content_to_end_at_the_version(content):
+    from mandacaru.src.scanner.woo import woocommerce_version
+
+    asset = '<script src="/wp-content/plugins/woocommerce/assets/js/a.js?ver=10.7.0"></script>'
+    for tag in ('<meta property="og:description" content="{}">', "<meta property='og:description' content='{}'>"):
+        found = woocommerce_version(tag.format(content) + asset)
+        assert found == {"version": "10.7.0", "parts": [10, 7, 0], "source": "asset"}
+
+
+def test_generator_reading_closes_on_the_quote_that_opened_it_and_allows_padding():
+    from mandacaru.src.scanner.woo import woocommerce_version
+
+    assert woocommerce_version("<meta name='generator' content='WooCommerce 10.8.2'>")["parts"] == [10, 8, 2]
+    assert woocommerce_version('<meta name="generator" content="WooCommerce  10.8.2 ">')["parts"] == [10, 8, 2]
+    assert woocommerce_version("<meta content=\"WooCommerce 10.8.2'>") is None  # mismatched quotes
