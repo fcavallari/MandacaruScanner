@@ -29,7 +29,7 @@ from .netguard import HostCheck, host_is_public, url_is_allowed
 from .script_trace import ScriptTracer, find_injections
 from .page_picker import extract_links
 from .challenge import challenge_vendor, looks_like_challenge
-from .woo import looks_like_woocommerce
+from .woo import looks_like_woocommerce, woocommerce_version
 
 # --block-new-web-contents: window.open / popups would load in a new target that the
 # page's CDP session does not intercept, so forbid them outright. Chrome still reports each
@@ -739,6 +739,9 @@ class MandacaruEngine:
                 # The served text and the rendered DOM: a store's scripts add some markers (the
                 # ``woocommerce-js`` body class) only after load.
                 "woocommerce": looks_like_woocommerce(served_text) or looks_like_woocommerce(content),
+                # What the served HTML says (not the rendered DOM, which the page's own scripts
+                # can rewrite): the checkout run is skipped below 10.8.0 or without a version.
+                "woocommerce_version": woocommerce_version(served_text),
             })
             if result.metadata["challenge"]:
                 result.metadata["challenge_vendor"] = challenge_vendor(signals["title"], served_text)

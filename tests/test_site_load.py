@@ -679,3 +679,20 @@ async def test_site_load_marks_a_woocommerce_page(site_server, tmp_path):
     engine = _site_engine(tmp_path)
     assert (await _site_load(engine, f"{site_server}/woo/")).metadata["woocommerce"] is True
     assert (await _site_load(engine, f"{site_server}/plainshop/")).metadata["woocommerce"] is False
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_site_load_reads_woocommerce_version(site_server, tmp_path):
+    import _support
+
+    _support.DYNAMIC_PAGES["/woo-versioned"] = (
+        '<html><head><meta name="generator" content="WooCommerce 10.8.2" />'
+        '<script src="/wp-content/plugins/woocommerce/assets/js/frontend/cart.min.js?ver=10.7.0"></script>'
+        "</head><body class='woocommerce-js'>shop</body></html>")
+    engine = _site_engine(tmp_path)
+    found = (await _site_load(engine, f"{site_server}/woo-versioned")).metadata["woocommerce_version"]
+    assert found == {"version": "10.8.2", "parts": [10, 8, 2], "source": "generator"}
+    # a store whose page states no version, and a page that is not a store, give None
+    assert (await _site_load(engine, f"{site_server}/woo/")).metadata["woocommerce_version"] is None
+    assert (await _site_load(engine, f"{site_server}/plainshop/")).metadata["woocommerce_version"] is None
