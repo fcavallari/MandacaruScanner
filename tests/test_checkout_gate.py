@@ -211,6 +211,122 @@ async def test_gate_fails_a_method_override_after_arming():
     assert [(r.method, r.method_override) for r in gate.failed_after_arm] == [("GET", "post"), ("HEAD", "Delete")]
 
 
+OVERRIDE_CASES = [  # (query, X-HTTP-Method-Override or None, unsafe once armed, recorded override)
+    ("_method=POST", "GET", True, "POST"),            # WordPress reads $_GET['_method'] before the header
+    ("_method=GET&_method=POST", None, True, "POST"),  # PHP keeps the last duplicate key
+    (".method=POST", None, True, "POST"),             # PHP turns `.` into `_`
+    ("%20_method=put", None, True, "put"),            # leading spaces dropped
+    ("_method%20=PATCH", None, False, None),          # a trailing space becomes `_`: `_method_`
+    ("_method[]=POST", None, True, "POST"),           # an array named _method
+    ("_method%00x=DELETE", None, True, "DELETE"),     # cut at the NUL
+    ("_method=%20GET", None, True, " GET"),           # only an exact safe method is safe
+    ("_method=", None, True, ""),
+    ("", "DELETE", True, "DELETE"),
+    ("_method=GET", None, False, "GET"),
+    ("_method=head&x=1", "options", False, "options"),
+    ("_method_x=POST", None, False, None),            # another name
+    ("_method[x=POST", None, False, None),            # unmatched `[`: PHP registers `_method_x`
+    ("", None, False, None),
+]
+
+
+@pytest.mark.parametrize("query, header, unsafe, recorded", OVERRIDE_CASES)
+def test_method_override_is_read_as_wordpress_reads_it(query, header, unsafe, recorded):
+    from mandacaru.src.scanner.checkout_gate import _read_override
+
+    headers = {"X-HTTP-Method-Override": header} if header is not None else {}
+    url = "http://127.0.0.1/wp-json/wc/store/v1/checkout" + ("?" + query if query else "")
+    assert _read_override(url, headers) == (recorded, unsafe)
+
+
+class FakeParent:
+    """A parent session for non-flattened children: answers each child command with an empty
+    result, or refuses them all (`refuse`)."""
+
+    def __init__(self, refuse=False):
+        self.kids, self.refuse, self.handlers = {}, refuse, {}
+
+    def on(self, event, handler):
+        self.handlers[event] = handler
+
+    async def send(self, method, params=None):
+        if method == "Target.sendMessageToTarget":
+            if self.refuse:
+                raise RuntimeError("refused (test)")
+            import json
+            mid = json.loads(params["message"])["id"]
+            kid = self.kids[params["sessionId"]]
+            asyncio.get_running_loop().call_soon(kid.deliver, json.dumps({"id": mid, "result": {}}))
+        return {}
+
+
+def _reattach_gate():
+    """F was a covered iframe target under the page; its session `old` is current."""
+    from mandacaru.src.scanner.checkout_gate import CheckoutGate, _Child
+
+    gate = CheckoutGate(None, None, allow_loopback)
+    gate._prepared = gate._started = True
+    gate._ctx_id = "G"
+    gate._bs = FakeBrowserSession({"F": {"type": "iframe", "browserContextId": "G", "targetId": "F"}})
+    old = _Child(FakeParent(), "old")
+    old.target = "F"
+    gate._targets, gate._covered = {"PAGE", "F"}, {"PAGE": object(), "F": old}
+    gate._frames = {"INPROC": "F"}  # an in-process frame inside F
+    return gate, old
+
+
+async def _armed_post_verdicts(gate, frames=("F", "INPROC")):
+    gate.arm()
+    for i, frame in enumerate(frames):
+        await gate._browser_paused(dict(_paused(f"r{i}", "POST", "http://127.0.0.1/order"), frameId=frame))
+    return [m for m, p in gate._bs.sent if m.startswith("Fetch.")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paused, refuse", [(False, True), (True, True), (False, False)],
+                         ids=["arrives-running-setup-fails", "setup-fails", "arrives-running-setup-works"])
+async def test_gate_reattached_target_loses_its_coverage(paused, refuse):
+    """An OOPIF's target id is its frame id, so a frame can attach again under the same id. Its old
+    coverage must not carry over: until the new session is confirmed (it arrived paused and its setup
+    replied), its requests and its in-process frames' are judged on the browser session."""
+    gate, _old = _reattach_gate()
+    parent = FakeParent(refuse=refuse)
+    gate._attached(parent, parent.kids, {"sessionId": "new", "waitingForDebugger": paused, "targetInfo": {
+        "type": "iframe", "targetId": "F", "browserContextId": "G", "url": "http://localhost/frame.html"}})
+    await asyncio.wait(list(gate._tasks), timeout=2)
+
+    assert "F" not in gate._covered
+    assert await _armed_post_verdicts(gate) == ["Fetch.failRequest", "Fetch.failRequest"]
+    assert gate.confirmed is False
+
+
+@pytest.mark.asyncio
+async def test_gate_reattach_that_confirms_is_covered_again():
+    gate, _old = _reattach_gate()
+    parent = FakeParent()
+    gate._attached(parent, parent.kids, {"sessionId": "new", "waitingForDebugger": True, "targetInfo": {
+        "type": "iframe", "targetId": "F", "browserContextId": "G", "url": "http://localhost/frame.html"}})
+    assert "F" not in gate._covered  # not until its setup replied
+    await asyncio.wait(list(gate._tasks), timeout=2)
+
+    assert gate._covered["F"] is parent.kids["new"]
+    assert await _armed_post_verdicts(gate) == ["Fetch.continueRequest", "Fetch.continueRequest"]
+    assert gate.confirmed is True, gate.problems
+
+
+@pytest.mark.asyncio
+async def test_gate_detached_session_loses_its_coverage():
+    gate, old = _reattach_gate()
+    parent = FakeParent()
+    kids = gate._route(parent)
+    kids["old"] = old
+    parent.handlers["Target.detachedFromTarget"]({"sessionId": "old"})
+
+    assert "F" not in gate._covered and old.alive is False
+    assert await _armed_post_verdicts(gate) == ["Fetch.failRequest", "Fetch.failRequest"]
+    assert gate.confirmed is False
+
+
 # ---------- full Chromium ----------
 
 @pytest.mark.asyncio

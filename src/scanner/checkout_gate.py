@@ -32,7 +32,7 @@ import base64
 import json
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from urllib.parse import parse_qs, urlparse, urlsplit
+from urllib.parse import unquote_plus, urlparse, urlsplit
 
 from playwright.async_api import CDPSession
 from playwright.async_api import Error as PlaywrightError
@@ -85,16 +85,39 @@ def _body(request: dict) -> bytes:
     return data[:MAX_BODY_BYTES].encode("utf-8", "replace")[:MAX_BODY_BYTES] if isinstance(data, str) else b""
 
 
-def _method_override(url: str, headers: Any) -> Optional[str]:
+def _php_name(key: str) -> str:
+    """The name PHP registers a query key under: cut at a NUL, leading spaces dropped, `.` and
+    space made `_`, an array key cut at its `[`, an unmatched `[` made `_` (the rest kept)."""
+    key = key.split("\x00", 1)[0].lstrip(" ")
+    out = []
+    for i, ch in enumerate(key):
+        if ch == "[":
+            if "]" not in key[i + 1:]:
+                out.append("_" + key[i + 1:])
+            break
+        out.append("_" if ch in " ." else ch)
+    return "".join(out)
+
+
+def _read_override(url: str, headers: Any) -> Tuple[Optional[str], bool]:
+    """(what to record, unsafe). Every X-HTTP-Method-Override header and every query key PHP reads
+    as `_method` counts, in any order or number (WordPress prefers `$_GET['_method']`, PHP keeps the
+    last duplicate): unsafe when any value isn't exactly a safe method. Recorded: the first unsafe
+    value, else the first value, cut to 10 characters."""
+    values: List[str] = []
     if isinstance(headers, dict):
-        for name, value in headers.items():
-            if name.lower() == "x-http-method-override":
-                return str(value)[:10]
+        values += [str(v) for k, v in headers.items() if str(k).lower() == "x-http-method-override"]
     try:
-        value = parse_qs(urlsplit(url).query).get("_method")
+        query = urlsplit(url).query
     except ValueError:
-        return None
-    return value[0][:10] if value else None
+        query = ""
+    for pair in query.split("&"):
+        key, _sep, value = pair.partition("=")
+        if _php_name(unquote_plus(key)) == "_method":
+            values.append(unquote_plus(value))
+    unsafe = [v for v in values if v.upper() not in SAFE_METHODS]
+    shown = (unsafe or values or [None])[0]
+    return (shown[:10] if shown is not None else None), bool(unsafe)
 
 
 class _Child:
@@ -103,6 +126,8 @@ class _Child:
 
     def __init__(self, parent: Any, session_id: str):
         self.parent, self.session_id = parent, session_id
+        self.target = ""   # set for a page or iframe child
+        self.alive = True
         self._handlers: Dict[str, Callable[[dict], None]] = {}
         self._pending: Dict[int, "asyncio.Future[Any]"] = {}
         self._next_id = 0
@@ -139,6 +164,7 @@ class _Child:
             handler(msg.get("params") or {})
 
     def gone(self) -> None:
+        self.alive = False
         for fut in self._pending.values():
             if not fut.done():
                 fut.set_exception(RuntimeError("target detached"))
@@ -162,7 +188,9 @@ class CheckoutGate:
         # session is confirmed (arrived paused, Fetch.enable and auto-attach replied): `_covered`.
         # Any other guarded target's requests are judged on the browser session.
         self._targets: Set[str] = set()  # guarded page and iframe targets
-        self._covered: Set[str] = set()  # those whose own session is confirmed, set just before resuming
+        # those whose current session is confirmed (set just before resuming), with that session:
+        # dropped when the target attaches again or that session detaches
+        self._covered: Dict[str, Any] = {}
         self._frames: Dict[str, str] = {}  # in-process frame id -> the target whose session reported it
         self._shared: Set[str] = set()   # guarded shared-worker targets
         self._others: Set[str] = set()   # targets of other contexts
@@ -222,7 +250,7 @@ class CheckoutGate:
         try:
             await self._arm_frame_session(cdp)
             if target:
-                self._covered.add(target)
+                self._covered[target] = cdp
         except CDP_ERRORS as exc:
             self._fail(f"page setup failed: {exc}")
         self._started = True
@@ -306,6 +334,8 @@ class CheckoutGate:
             kid = kids.pop(ev.get("sessionId") or "", None)
             if kid is not None:
                 kid.gone()
+                if self._covered.get(kid.target) is kid:  # its requests are no longer judged there
+                    del self._covered[kid.target]
                 if kid in self._children:
                     self._children.remove(kid)
                 self._frame_sessions = [(s, t) for s, t in self._frame_sessions if s is not kid]
@@ -355,6 +385,8 @@ class CheckoutGate:
         if ttype in ("page", "iframe"):
             if target:
                 self._targets.add(target)
+            child.target = target
+            self._covered.pop(target, None)  # attached again: covered only once this session is confirmed
             self._frames.pop(target, None)  # a target now: covered only through its own session
             if not paused:
                 self._fail(f"{ttype} target was already running when it attached: {str(info.get('url'))[:120]}")
@@ -365,8 +397,8 @@ class CheckoutGate:
             self._watch_frame(child, ttype, target)
             try:
                 await self._arm_frame_session(child)
-                if paused and target:  # just before the resume: its own session judges it from now on
-                    self._covered.add(target)
+                if paused and target and child.alive:  # just before the resume: its session judges it now
+                    self._covered[target] = child
             except CDP_ERRORS as exc:
                 self._fail(f"{ttype} setup failed: {exc}")
         elif ttype == "worker":  # no Fetch domain; covered by its frame. Network: its WebSocket frames
@@ -443,7 +475,7 @@ class CheckoutGate:
         url = url[:MAX_URL_CHARS]
         rec = GateRequest(url=url, method=method[:20], body=body, phase="after" if self._armed else "before",
                           target=kind, resource_type=str(resource_type)[:40],
-                          method_override=_method_override(url, headers))
+                          method_override=_read_override(url, headers)[0])
         if len(self.requests) < self.max_requests:
             self.requests.append(rec)
         else:
@@ -465,8 +497,8 @@ class CheckoutGate:
             host_blocked = not await url_is_allowed(url, self._cached_host_allowed)
             armed = self._armed  # read after the await: a request paused before arm() is judged armed
             rec = self._record(url, method, _body(req), kind, ev.get("resourceType") or "", req.get("headers"))
-            override = (rec.method_override or "").upper()  # WordPress honours it on any method
-            unsafe = method not in SAFE_METHODS or (bool(override) and override not in SAFE_METHODS)
+            # WordPress honours an override on any method; read from the whole URL, not the recorded cut
+            unsafe = method not in SAFE_METHODS or _read_override(url, req.get("headers"))[1]
             fail = host_blocked or (armed and unsafe)
             if fail and armed and len(self.failed_after_arm) < self.max_requests:
                 self.failed_after_arm.append(rec)
