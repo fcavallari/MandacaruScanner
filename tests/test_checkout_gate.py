@@ -189,6 +189,30 @@ async def test_gate_attributes_browser_wide_requests():
 # ---------- full Chromium ----------
 
 @pytest.mark.asyncio
+async def test_gate_attributes_unannounced_frames_by_frame_tree(gate_server, monkeypatch):
+    """Without Page.frameAttached the browser-wide handler meets the same-site iframe and each iframe
+    document request as unknown frame ids: the Page.getFrameTree re-check must attribute them."""
+    from mandacaru.src.scanner.checkout_gate import CheckoutGate
+
+    real = CheckoutGate._listen
+    monkeypatch.setattr(CheckoutGate, "_listen", lambda self, session, event, handler: None
+                        if event == "Page.frameAttached" else real(self, session, event, handler))
+    async with _chromium() as browser:
+        page, gate = await _guarded(browser, gate_server.top("tree", same=True))
+        await _ready(page)
+        assert await _until(lambda: set(GATE_STARTUP) <= gate_server.got("tree", "POST"))
+        t_arm = time.monotonic()
+        gate.arm()
+        await page.evaluate("go()")
+        assert await _until(lambda: set(GATE_GETS) <= gate_server.got("tree", "GET", after=t_arm))
+        await asyncio.sleep(2.0)
+
+        assert gate_server.got("tree", "POST", after=t_arm) == set()
+        assert "samesite-iframe-fetch" in {_label(r.url) for r in gate.failed_after_arm}
+        assert gate.confirmed is True, gate.problems
+
+
+@pytest.mark.asyncio
 async def test_gate_blocks_every_non_get_after_arming(gate_server):
     async with _chromium() as browser:
         page, gate = await _guarded(browser, gate_server.top("block", same=True))
@@ -389,8 +413,8 @@ async def test_gate_close_releases_the_browser(gate_server):
         assert await _until(lambda: set(GATE_POSTS) <= gate_server.got("u9", "POST", after=t)), \
             gate_server.got("u9", "POST", after=t)
 
-        recorded = len(gate.requests)  # the gate's own page is no longer guarded either
+        # The page session is left as it was: the gate's own main frame is still judged (its iframe
+        # and workers no longer are, which is why an armed gate is closed only after its context).
         await page.evaluate("go()")
-        assert await _until(lambda: set(GATE_POSTS) <= gate_server.got("g9", "POST", after=t)), \
-            gate_server.got("g9", "POST", after=t)
-        assert len(gate.requests) == recorded
+        assert await _until(lambda: {"main-fetch", "main-beacon"} <= {_label(r.url) for r in gate.failed_after_arm})
+        assert not {"main-fetch", "main-beacon"} & gate_server.got("g9", "POST", after=t)

@@ -164,7 +164,7 @@ class CheckoutGate:
         self._watching: Set[str] = set()  # guarded shared workers we attach to (non-flattened)
         self._frame_sessions: List[Any] = []  # page and iframe sessions, for Page.getFrameTree
         self._children: List[_Child] = []
-        self._listeners: List[Tuple[Any, str, Callable]] = []  # on Playwright's sessions, removed by close()
+        self._listeners: List[Tuple[Any, str, Callable]] = []  # on Playwright's sessions (close() drops bs's)
         self._verdicts: Dict[str, "asyncio.Future[bool]"] = {}
         self._tasks: Set[asyncio.Task] = set()
 
@@ -223,23 +223,22 @@ class CheckoutGate:
             self.proxy.refuse_all()
 
     async def close(self) -> None:
-        """Stop guarding: browser-wide Fetch off and its session detached, child sessions detached,
-        Fetch off on the page session (left attached: the load still uses it). Idempotent."""
+        """Browser-wide Fetch off and the browser session detached, child sessions detached: the
+        rest of the browser is released. The page session is left as it is (the load still uses
+        it), so the main frame stays judged, but the iframes and workers are no longer guarded:
+        close an armed gate only once its page or context is closed. Idempotent."""
         if self._closed:
             return
         self._closed = True
         for child in reversed(self._children):
             await self._quietly(child.parent.send("Target.detachFromTarget", {"sessionId": child.session_id}))
-        if self._cdp is not None:
-            await self._quietly(self._cdp.send("Fetch.disable"))
         if self._bs is not None:
             await self._quietly(self._bs.send("Fetch.disable"))
             await self._quietly(self._bs.send("Target.setAutoAttach", {
                 "autoAttach": False, "waitForDebuggerOnStart": False, "flatten": True}))
-        for session, event, handler in self._listeners:
-            session.remove_listener(event, handler)
-        self._listeners.clear()
-        if self._bs is not None:
+            for session, event, handler in self._listeners:
+                if session is self._bs:
+                    session.remove_listener(event, handler)
             await self._quietly(self._bs.detach())
         if self._tasks:
             await asyncio.wait(list(self._tasks), timeout=LOOKUP_TIMEOUT_S)
@@ -284,10 +283,13 @@ class CheckoutGate:
             if kid is not None:
                 kid.deliver(ev.get("message") or "{}")
 
-        def detached(ev: dict) -> None:
+        def detached(ev: dict) -> None:  # a target gone (or let go): forget its session
             kid = kids.pop(ev.get("sessionId") or "", None)
             if kid is not None:
                 kid.gone()
+                for sessions in (self._children, self._frame_sessions):
+                    if kid in sessions:
+                        sessions.remove(kid)
 
         self._listen(parent, "Target.receivedMessageFromTarget", received)
         self._listen(parent, "Target.detachedFromTarget", detached)
