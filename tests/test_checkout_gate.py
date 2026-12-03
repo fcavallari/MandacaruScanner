@@ -159,31 +159,56 @@ class FakeFrameSession(FakeSession):
 @pytest.mark.asyncio
 async def test_gate_attributes_browser_wide_requests():
     """The re-check of an unknown frameId: another context's target is continued untouched, a frame
-    found in a guarded frame tree is continued (its own session judges it), and a guarded target
-    the gate never saw attach, or an id nothing resolves, is recorded and clears `confirmed`."""
+    found in a covered target's frame tree is continued (its own session judges it), and a guarded
+    target the gate never saw attach, one whose session isn't confirmed, or an id nothing resolves,
+    is judged on the browser session, recorded, and clears `confirmed`."""
     from mandacaru.src.scanner.checkout_gate import CheckoutGate
 
     gate = CheckoutGate(None, None, allow_loopback)
     gate._prepared = gate._started = True
     gate._ctx_id = "G"
     gate._bs = FakeBrowserSession({"OTHER": {"type": "page", "browserContextId": "U"},
-                                   "SW": {"type": "shared_worker", "browserContextId": "G"}})
-    gate._frame_sessions = [FakeFrameSession()]
+                                   "SW": {"type": "shared_worker", "browserContextId": "G"},
+                                   "BARE": {"type": "iframe", "browserContextId": "G"}})
+    gate._targets, gate._covered = {"PAGE", "BARE"}, {"PAGE"}  # BARE attached, but its Fetch never confirmed
+    gate._frame_sessions = [(FakeFrameSession(), "PAGE")]
     for rid, frame in (("1", "OTHER"), ("2", "SAME")):
         await gate._browser_paused(dict(_paused(rid, "POST", "http://127.0.0.1/x"), frameId=frame))
     assert gate.confirmed is True and gate.requests == []
-    assert ("SAME" in gate._frames, "OTHER" in gate._others) == (True, True)
+    assert (gate._frames.get("SAME"), "OTHER" in gate._others) == ("PAGE", True)
 
     gate.arm()
     await gate._browser_paused(dict(_paused("3", "POST", "http://127.0.0.1/sw"), frameId="SW"))
     await gate._browser_paused(dict(_paused("4", "GET", "http://127.0.0.1/nobody"), frameId=""))
     await gate._browser_paused(dict(_paused("5", "POST", "http://127.0.0.1/again"), frameId="SW"))
+    await gate._browser_paused(dict(_paused("6", "POST", "http://127.0.0.1/bare"), frameId="BARE"))
     verdicts = {p["requestId"]: m for m, p in gate._bs.sent}
     assert verdicts == {"1": "Fetch.continueRequest", "2": "Fetch.continueRequest", "3": "Fetch.failRequest",
-                        "4": "Fetch.continueRequest", "5": "Fetch.failRequest"}
+                        "4": "Fetch.continueRequest", "5": "Fetch.failRequest", "6": "Fetch.failRequest"}
     assert [(r.target, r.method) for r in gate.requests] == [
-        ("shared_worker", "POST"), ("unknown", "GET"), ("shared_worker", "POST")]
-    assert gate.confirmed is False and len(gate.problems) == 2  # the worker's first request, and the frameless GET
+        ("shared_worker", "POST"), ("unknown", "GET"), ("shared_worker", "POST"), ("iframe", "POST")]
+    # the worker's first request, the frameless GET, the uncovered iframe's POST
+    assert gate.confirmed is False and len(gate.problems) == 3
+
+
+@pytest.mark.asyncio
+async def test_gate_fails_a_method_override_after_arming():
+    """WordPress honours `_method` and X-HTTP-Method-Override on any method: a GET or HEAD that
+    overrides to a non-safe method is an order once armed. Before arming it passes."""
+    from mandacaru.src.scanner.checkout_gate import CheckoutGate
+
+    gate = CheckoutGate(None, None, allow_loopback)
+    session = FakeSession()
+    order = "http://127.0.0.1/wp-json/wc/store/v1/checkout?_method=post"
+    await gate._judge(session, "page", _paused("1", "GET", order))
+    gate.arm()
+    await gate._judge(session, "page", _paused("2", "GET", order))
+    await gate._judge(session, "page", _paused("3", "HEAD", "http://127.0.0.1/x", {"x-http-method-override": "Delete"}))
+    await gate._judge(session, "page", _paused("4", "GET", "http://127.0.0.1/x?_method=get"))
+    verdicts = {p["requestId"]: m for m, p in session.sent}
+    assert verdicts == {"1": "Fetch.continueRequest", "2": "Fetch.failRequest", "3": "Fetch.failRequest",
+                        "4": "Fetch.continueRequest"}
+    assert [(r.method, r.method_override) for r in gate.failed_after_arm] == [("GET", "post"), ("HEAD", "Delete")]
 
 
 # ---------- full Chromium ----------
@@ -309,8 +334,77 @@ async def test_gate_unconfirmed_when_a_target_ran_before_fetch(gate_server, monk
         await _ready(page)
         assert gate.confirmed is False
         assert any("iframe" in p for p in gate.problems)
+        assert await _until(lambda: set(GATE_STARTUP) <= gate_server.got("b0", "POST"))
+        t_arm = time.monotonic()
         gate.arm()  # arming doesn't bring it back
         assert gate.confirmed is False
+        # its requests pause on its own session and on the browser session, and both judge them
+        await page.evaluate("go()")
+        assert await _until(lambda: set(GATE_GETS) <= gate_server.got("b0", "GET", after=t_arm))
+        await asyncio.sleep(2.0)
+        assert gate_server.got("b0", "POST", after=t_arm) == set()
+
+
+async def _armed_go(page, gate, server, ctx):
+    """Wait for the start-up POSTs, arm, fire every sender; returns the arming time."""
+    assert await _until(lambda: set(GATE_STARTUP) <= server.got(ctx, "POST"))
+    t_arm = time.monotonic()
+    gate.arm()
+    await page.evaluate("go()")
+    assert await _until(lambda: set(GATE_GETS) <= server.got(ctx, "GET", after=t_arm))
+    await asyncio.sleep(2.0)  # the iframe's form is submitted 500 ms after "go"
+    return t_arm
+
+
+@pytest.mark.asyncio
+async def test_gate_judges_an_unguarded_iframe_on_the_browser_session(gate_server, monkeypatch):
+    """The iframe really arrives unguarded: its Fetch.enable fails, so its own session judges
+    nothing. Its requests (and its worker's and form's) pause only on the browser session, where
+    they must be judged, not continued as a known frame's."""
+    from mandacaru.src.scanner.checkout_gate import CheckoutGate, _Child
+
+    real = CheckoutGate._arm_frame_session
+
+    async def no_fetch_in_iframes(self, session):
+        if isinstance(session, _Child):
+            raise RuntimeError("Fetch.enable refused (test)")
+        return await real(self, session)
+
+    monkeypatch.setattr(CheckoutGate, "_arm_frame_session", no_fetch_in_iframes)
+    async with _chromium() as browser:
+        page, gate = await _guarded(browser, gate_server.top("bare"))
+        await _ready(page)
+        t_arm = await _armed_go(page, gate, gate_server, "bare")
+
+        assert gate_server.got("bare", "POST", after=t_arm) == set()
+        failed = {_label(r.url): r.target for r in gate.failed_after_arm}
+        assert {label: failed.get(label) for label in ("iframe-fetch", "iframe-beacon", "iframe-form",
+                                                       "iframe-worker")} == dict.fromkeys(
+            ("iframe-fetch", "iframe-beacon", "iframe-form", "iframe-worker"), "iframe")
+        assert gate.confirmed is False
+
+
+@pytest.mark.asyncio
+async def test_gate_unconfirmed_when_an_event_handler_raises(gate_server, monkeypatch):
+    from mandacaru.src.scanner.checkout_gate import CheckoutGate
+
+    real, raised = CheckoutGate._attached, []
+
+    def attached_then_raise(self, parent, kids, ev):
+        real(self, parent, kids, ev)
+        if not raised:
+            raised.append(ev["targetInfo"]["type"])
+            raise ValueError("handler bug (test)")
+
+    monkeypatch.setattr(CheckoutGate, "_attached", attached_then_raise)
+    async with _chromium() as browser:
+        page, gate = await _guarded(browser, gate_server.top("raise"))
+        await _ready(page)
+        t_arm = await _armed_go(page, gate, gate_server, "raise")
+
+        assert raised and gate.confirmed is False
+        assert any("Target.attachedToTarget handler failed" in p for p in gate.problems), gate.problems
+        assert gate_server.got("raise", "POST", after=t_arm) == set()
 
 
 @pytest.mark.asyncio

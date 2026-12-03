@@ -158,11 +158,16 @@ class CheckoutGate:
         self._bs: Optional[CDPSession] = None
         self._cdp: Optional[CDPSession] = None
         self._ctx_id: Optional[str] = None
-        self._frames: Set[str] = set()   # guarded page and iframe targets, and in-process frames
+        # A guarded page or iframe target's requests are left to its own session only once that
+        # session is confirmed (arrived paused, Fetch.enable and auto-attach replied): `_covered`.
+        # Any other guarded target's requests are judged on the browser session.
+        self._targets: Set[str] = set()  # guarded page and iframe targets
+        self._covered: Set[str] = set()  # those whose own session is confirmed, set just before resuming
+        self._frames: Dict[str, str] = {}  # in-process frame id -> the target whose session reported it
         self._shared: Set[str] = set()   # guarded shared-worker targets
         self._others: Set[str] = set()   # targets of other contexts
         self._watching: Set[str] = set()  # guarded shared workers we attach to (non-flattened)
-        self._frame_sessions: List[Any] = []  # page and iframe sessions, for Page.getFrameTree
+        self._frame_sessions: List[Tuple[Any, str]] = []  # (page or iframe session, its target), for getFrameTree
         self._children: List[_Child] = []
         self._listeners: List[Tuple[Any, str, Callable]] = []  # on Playwright's sessions (close() drops bs's)
         self._verdicts: Dict[str, "asyncio.Future[bool]"] = {}
@@ -205,13 +210,20 @@ class CheckoutGate:
         if page.url not in ("", "about:blank"):
             self._fail("start() after the first navigation")
         cdp = self._cdp = await self.ctx.new_cdp_session(page)
-        self._watch_frame(cdp, "page")
         try:
             info = (await cdp.send("Target.getTargetInfo"))["targetInfo"]
-            self._ctx_id = info["browserContextId"]
-            self._frames.add(info["targetId"])
-            await self._arm_frame_session(cdp)
+            self._ctx_id, target = info["browserContextId"], info["targetId"]
         except (KeyError, TypeError, *CDP_ERRORS) as exc:
+            self._fail(f"page target unreadable: {exc}")
+            target = ""
+        if target:
+            self._targets.add(target)
+        self._watch_frame(cdp, "page", target)  # handlers before anything is enabled
+        try:
+            await self._arm_frame_session(cdp)
+            if target:
+                self._covered.add(target)
+        except CDP_ERRORS as exc:
             self._fail(f"page setup failed: {exc}")
         self._started = True
         return cdp
@@ -264,9 +276,16 @@ class CheckoutGate:
             self._fail(f"internal error: {task.exception()!r}")
 
     def _listen(self, session: Any, event: str, handler: Callable[[dict], None]) -> None:
-        session.on(event, handler)
+        """Every CDP event handler runs through here: one that raises makes the gate unconfirmed."""
+        def safe(ev: dict) -> None:
+            try:
+                handler(ev)
+            except Exception as exc:
+                self._fail(f"{event} handler failed: {exc!r}")
+
+        session.on(event, safe)
         if not isinstance(session, _Child):
-            self._listeners.append((session, event, handler))
+            self._listeners.append((session, event, safe))
 
     async def _quietly(self, coro) -> None:
         try:
@@ -287,9 +306,9 @@ class CheckoutGate:
             kid = kids.pop(ev.get("sessionId") or "", None)
             if kid is not None:
                 kid.gone()
-                for sessions in (self._children, self._frame_sessions):
-                    if kid in sessions:
-                        sessions.remove(kid)
+                if kid in self._children:
+                    self._children.remove(kid)
+                self._frame_sessions = [(s, t) for s, t in self._frame_sessions if s is not kid]
 
         self._listen(parent, "Target.receivedMessageFromTarget", received)
         self._listen(parent, "Target.detachedFromTarget", detached)
@@ -299,13 +318,18 @@ class CheckoutGate:
         if isinstance(target_id, str) and target_id and len(ids) < MAX_KNOWN_IDS:
             ids.add(target_id)
 
-    def _watch_frame(self, session: Any, kind: str) -> None:
+    def _note_frame(self, frame_id: Any, target: str) -> None:
+        if (isinstance(frame_id, str) and frame_id and frame_id not in self._targets
+                and frame_id not in self._frames and len(self._frames) < MAX_KNOWN_IDS):
+            self._frames[frame_id] = target
+
+    def _watch_frame(self, session: Any, kind: str, target: str) -> None:
         """Handlers of a page or iframe session; registered before anything is enabled on it."""
         kids = self._route(session)
-        self._frame_sessions.append(session)
+        self._frame_sessions.append((session, target))
         self._listen(session, "Fetch.requestPaused", lambda ev: self._spawn(self._judge(session, kind, ev)))
         self._listen(session, "Target.attachedToTarget", lambda ev: self._attached(session, kids, ev))
-        self._listen(session, "Page.frameAttached", lambda ev: self._remember(self._frames, ev.get("frameId")))
+        self._listen(session, "Page.frameAttached", lambda ev: self._note_frame(ev.get("frameId"), target))
         self._watch_sockets(session, kind)
 
     async def _arm_frame_session(self, session: Any) -> None:
@@ -327,17 +351,22 @@ class CheckoutGate:
             self._remember(self._others, info.get("targetId"))
             self._spawn(self._release(child))
             return
+        target, paused = str(info.get("targetId") or ""), self._arrived_paused(ev)
         if ttype in ("page", "iframe"):
-            self._remember(self._frames, info.get("targetId"))
-            if not self._arrived_paused(ev):
+            if target:
+                self._targets.add(target)
+            self._frames.pop(target, None)  # a target now: covered only through its own session
+            if not paused:
                 self._fail(f"{ttype} target was already running when it attached: {str(info.get('url'))[:120]}")
-        self._spawn(self._set_up(child, ttype))
+        self._spawn(self._set_up(child, ttype, target, paused))
 
-    async def _set_up(self, child: _Child, ttype: str) -> None:
+    async def _set_up(self, child: _Child, ttype: str, target: str, paused: bool) -> None:
         if ttype in ("page", "iframe"):
-            self._watch_frame(child, ttype)
+            self._watch_frame(child, ttype, target)
             try:
                 await self._arm_frame_session(child)
+                if paused and target:  # just before the resume: its own session judges it from now on
+                    self._covered.add(target)
             except CDP_ERRORS as exc:
                 self._fail(f"{ttype} setup failed: {exc}")
         elif ttype == "worker":  # no Fetch domain; covered by its frame. Network: its WebSocket frames
@@ -435,8 +464,10 @@ class CheckoutGate:
         try:
             host_blocked = not await url_is_allowed(url, self._cached_host_allowed)
             armed = self._armed  # read after the await: a request paused before arm() is judged armed
-            fail = host_blocked or (armed and method not in SAFE_METHODS)
             rec = self._record(url, method, _body(req), kind, ev.get("resourceType") or "", req.get("headers"))
+            override = (rec.method_override or "").upper()  # WordPress honours it on any method
+            unsafe = method not in SAFE_METHODS or (bool(override) and override not in SAFE_METHODS)
+            fail = host_blocked or (armed and unsafe)
             if fail and armed and len(self.failed_after_arm) < self.max_requests:
                 self.failed_after_arm.append(rec)
         except Exception as exc:  # never leave a request paused: fail it
@@ -478,13 +509,17 @@ class CheckoutGate:
         await self._judge(self._bs, owner, ev)
 
     async def _owner(self, frame: str) -> Tuple[str, bool]:
-        """(owner, attributed): 'frame', 'shared_worker' or 'other' when known or re-checked. A
-        guarded target the gate never saw attach is unattributed ('page', 'iframe' or
-        'shared_worker': its request beat its attach event), and so is an id nothing resolves."""
-        for owner, ids in (("frame", self._frames), ("shared_worker", self._shared), ("other", self._others)):
+        """(owner, attributed). 'frame': a covered target, or an in-process frame a covered target's
+        session reported; its own session judges it. 'shared_worker' and 'other' when known or
+        re-checked. Anything else is judged here and unattributed: a guarded target whose session
+        isn't confirmed or that the gate never saw attach ('page', 'iframe' or 'shared_worker'), an
+        in-process frame of such a target, or an id nothing resolves ('unknown')."""
+        if frame in self._covered or (frame in self._frames and self._frames[frame] in self._covered):
+            return "frame", True
+        for owner, ids in (("shared_worker", self._shared), ("other", self._others)):
             if frame in ids:
                 return owner, True
-        if not frame:
+        if not frame or frame in self._frames:  # an in-process frame of an uncovered target
             return "unknown", False
         try:
             info = (await asyncio.wait_for(self._bs.send("Target.getTargetInfo", {"targetId": frame}),
@@ -498,7 +533,9 @@ class CheckoutGate:
             if info.get("type") == "shared_worker":
                 self._remember(self._shared, frame)
             return (info["type"] if info.get("type") in ("page", "iframe", "shared_worker") else "unknown"), False
-        for session in list(self._frame_sessions):  # an in-process frame we haven't heard of yet
+        if frame in self._targets:  # a guarded target, now gone: no session can be shown to judge it
+            return "unknown", False
+        for session, target in list(self._frame_sessions):  # an in-process frame we haven't heard of yet
             try:
                 tree = await asyncio.wait_for(session.send("Page.getFrameTree"), LOOKUP_TIMEOUT_S)
             except CDP_ERRORS:
@@ -506,6 +543,8 @@ class CheckoutGate:
             stack = [tree.get("frameTree") or {}]
             while stack:
                 node = stack.pop()
-                self._remember(self._frames, (node.get("frame") or {}).get("id"))
+                self._note_frame((node.get("frame") or {}).get("id"), target)
                 stack.extend(node.get("childFrames") or [])
-        return ("frame", True) if frame in self._frames else ("unknown", False)
+        if self._frames.get(frame) in self._covered:
+            return "frame", True
+        return "unknown", False
