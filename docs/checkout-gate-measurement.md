@@ -267,9 +267,10 @@ than the launch one.
 3. **The gate proved its own coverage** for every page, iframe and shared-worker target of the
    guarded context (`gate confirmed = True`, `unproven targets: []`).
 
-It uses no second CDP connection, only Playwright's own CDP sessions. It does **change how the
-browser context is created**: the WebSocket gate needs a per-context proxy. **Task 2 must add the
-`context_options()` hook** that the engine merges into `browser.new_context(...)`.
+It uses no second CDP connection, only Playwright's own CDP sessions. What was measured put the
+WebSocket gate in a per-context proxy, which changes how the browser context is created. Under the
+rulings below, Task 2 uses the browser's launch-level proxy instead, so **the `context_options()`
+hook is optional**.
 
 Two things to state plainly:
 
@@ -280,7 +281,61 @@ Two things to state plainly:
   arrived paused". In a Playwright-driven browser a worker isn't held by `waitingForDebugger`
   (HOLD), so "arrived paused" can't be proven for any worker. Browser-wide Fetch is confirmed
   before the guarded context has a page, so it is in place before any of that context's shared
-  workers exist.
+  workers exist. This reading is **accepted only with requirement 2 below**.
+- **Interception alone doesn't prove that a request is judged.** A shared worker's request is
+  judged only if the gate already knows the worker's `targetId` when the request pauses. That
+  `targetId` comes from `Target.attachedToTarget`. If the paused request arrives first, the
+  script's gate treats it as another context's, continues it without a record, and still reports
+  `confirmed`.
+  - **The script's proof row is true by construction.** It sets the shared-worker row's
+    `fetch_before_resume` from "browser-wide Fetch is on" (`gate_options.py`, `_shared`, BF branch).
+  - **What the runs show.** Every guarded shared worker's requests were seen on the browser
+    session, and none reached the server after arming. So the attach event always came first.
+  - **It is an assumption, not a proof.** That ordering is part of the coverage proof for shared
+    workers. Requirement 2 turns it into something the gate checks for itself.
+
+### Task 2 prerequisites (controller rulings)
+
+These rulings came after the measurement. Task 2 builds from them, and the call list below follows
+them.
+
+1. **The checkout load runs in its own browser launch,** never in the survey's shared browser. No
+   other context exists to protect.
+   - **What this drops.** BF's scoping problem (BF mode) goes away, along with the cost to other
+     contexts and the teardown question (both listed under "Not covered").
+   - **What still stands.** The second-context results above stay as evidence that the mechanism
+     touches nothing outside the guarded context.
+2. **Fail closed on anything unattributed.** The browser-wide `Fetch.requestPaused` handler must
+   attribute every paused request to a known guarded target:
+   - the page's `targetId` (from `Target.getTargetInfo` on the page session);
+   - every iframe or page `targetId` reported by the page-level auto-attach;
+   - every shared-worker `targetId` reported by the browser-level auto-attach;
+   - the frame ids of in-process frames inside those targets (see step 4 below).
+
+   **After arming,** it must handle a request it can't attribute this way like this:
+   - fail it with `Fetch.failRequest` (`BlockedByClient`) when its method isn't GET, HEAD or
+     OPTIONS;
+   - record it, and never continue it;
+   - set `confirmed` to false.
+
+   That includes a non-GET whose `frameId` is unknown when it pauses but resolves through
+   `Target.getTargetInfo {targetId: frameId}` to a guarded target. That is a shared worker whose
+   request beat its attach event, so the ordering assumption failed.
+
+   **Before arming,** such a request is continued but recorded. It also sets `confirmed` to false
+   when `Target.getTargetInfo` resolves it to a target, or when it is no target and not a known
+   in-process frame.
+3. **WebSockets go through the launch-level proxy.** This browser's own launch-level `EgressProxy`
+   refuses them, with a refuse-all switch that Task 2 adds. A per-context proxy and the
+   `context_options()` hook become optional.
+   - **What was measured.** The per-context proxy (WSP) refusing every new connection was measured.
+     The launch-level proxy was in the path in the engine runs, but its refuse-all switch was not
+     measured. It refuses the same connections at the same point (a new SOCKS CONNECT), so the WSP
+     results carry over, side effects included.
+4. **`confirmed` requires that every iframe target arrived paused** (`waitingForDebugger: true` on
+   its `Target.attachedToTarget`), as well as its `Fetch.enable` reply coming before our resume.
+   - **The script omits this.** Its `confirmed()` checks only `fetch_before_resume`. Every iframe in
+     every run did arrive with `waiting=True`, but Task 2 must check it.
 
 ### Exact CDP calls for Task 2
 
@@ -291,31 +346,32 @@ All of these go through Playwright's own CDP sessions. Python can't use flattene
 1. `bs = await browser.new_browser_cdp_session()`.
 2. `bs.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})`.
    - This is browser-wide: every request of every context pauses on `bs`.
-   - On `Fetch.requestPaused`: if `frameId` is a `targetId` in the set of the guarded context's
-     shared workers, apply the policy (record; once armed, `Fetch.failRequest {requestId,
-     errorReason: "BlockedByClient"}` for any method other than GET/HEAD/OPTIONS).
-   - Otherwise send `Fetch.continueRequest {requestId}` at once. The guarded context's frames are
-     judged on their own sessions (step 3), and other contexts are only passed through.
+   - On `Fetch.requestPaused`, if `frameId` is a known guarded shared worker's `targetId`, apply
+     the policy: record it; once armed, send `Fetch.failRequest {requestId, errorReason:
+     "BlockedByClient"}` for any method other than GET/HEAD/OPTIONS.
+   - If `frameId` is a known guarded page, iframe or in-process frame, send
+     `Fetch.continueRequest {requestId}`. That request is judged on its own session (steps 3 and 4).
+   - **Anything else is unattributed.** Handle it as prerequisite 2 requires: once armed, fail it
+     (non-safe methods), record it, never continue it, and set `confirmed` to false.
 3. `bs.send("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True, "filter": [{"type": "shared_worker"}]})`.
    - This is for discovery only. `flatten: False` is refused at browser level.
    - On `Target.attachedToTarget`: record `targetInfo.targetId` → `targetInfo.browserContextId`, then
      `bs.send("Target.detachFromTarget", {"sessionId": ev["sessionId"]})`. That releases the target.
      The target isn't held anyway (HOLD).
-   - The attach event arrives on `bs` before the worker's first request does. Task 2 should still
-     fail closed on an unknown `frameId` for a non-GET while armed: resolve it with
-     `Target.getTargetInfo {targetId: frameId}`. A target of the guarded context is judged; a frameId
-     that is no target at all is an in-process subframe, which step 3 covers, so it continues.
+   - **The ordering assumption.** In every run the attach event reached `bs` before the worker's
+     first request did. This ordering is part of the shared-worker coverage proof. **Required:**
+     resolve an unknown `frameId` with `Target.getTargetInfo {targetId: frameId}` for the record,
+     and apply prerequisite 2 to it. It is not a reason to continue the request.
    - Measured in BF mode (run2, both builds), the lookup behaves as needed. For a guarded shared
      worker's id it returns `shared_worker` with the guarded context's `browserContextId`. For the
      same-site iframe's frameId it is refused with "No target with given id found", for context g
      and for context u alike. It was not exercised inside the gate itself, where no unknown
      shared-worker frameId ever turned up.
 
-**2. The context (via the new `context_options()` hook).** Create it with
-`proxy={"server": "socks5://127.0.0.1:<gate proxy port>"}`, behind the gate's own `EgressProxy`.
+**2. The WebSocket gate: the launch-level `EgressProxy` of the checkout's own browser**
+(prerequisite 3). A per-context proxy through `context_options()` is optional.
 
-- **The policy until armed.** Until arming that proxy must apply the scan's normal policy, because
-  it replaces the launch proxy for this context.
+- **The policy until armed.** Until arming the proxy applies the scan's normal policy.
 - **After arming** it refuses every new connection.
 - **How to add the switch.** Don't do it by wrapping `host_allowed`: `EgressProxy` takes the pinned,
   anti-rebinding path only when `host_allowed is host_is_public`, so any wrapper would silently fall
@@ -345,25 +401,40 @@ parent; keep one id counter and one table of pending futures per child.
   requests pause on its frame's session.
 - **Every `Fetch.requestPaused`:** record it; once armed, fail it if its method isn't
   GET/HEAD/OPTIONS (`Fetch.failRequest`, `BlockedByClient`); else `Fetch.continueRequest`.
+- **Known frames for prerequisite 2.** The browser-wide handler must know the id of every in-process
+  frame of the guarded page and iframes, or it will fail an ordinary same-site iframe's request as
+  unattributed and clear `confirmed`. In BF mode such a frame's `frameId` was no target
+  (`samesite-iframe-fetch`). To learn those ids, use `Page.enable` on each page and iframe session
+  and track `Page.frameAttached`, or call `Page.getFrameTree`. **Not measured.**
 
 **5. Arming** flips the policy from record to fail, and sets the proxy's refuse-all flag.
 
 ### What "confirmed" means (spec §4.5)
 
 `confirmed` is true only when all of these hold. Any setup error, a guarded target that doesn't
-fit, or a shared worker whose context can't be read makes it false, and the run doesn't click.
+fit, a shared worker whose context can't be read, or any unattributed request (prerequisite 2)
+makes it false, and the run doesn't click.
 
 - **The page.** `Fetch.enable` on the page session was confirmed on `about:blank`, before the first
   navigation.
-- **Every `iframe`.** The target arrived with `waitingForDebugger: true`, and its `Fetch.enable`
-  reply came before our `Runtime.runIfWaitingForDebugger`. HOLD shows that the frame really waits
+- **Every `iframe`.** The target arrived with `waitingForDebugger: true` (required, prerequisite 4;
+  the script didn't check it), and its `Fetch.enable` reply came before our
+  `Runtime.runIfWaitingForDebugger`. HOLD shows that the frame really waits
   for our resume even though Playwright resumes it too.
 - **Every dedicated `worker`.** Its owning frame is confirmed. Its requests pause there; it has no
   Fetch domain of its own.
-- **Every `shared_worker` of the guarded context.** Its `browserContextId` is the guarded context's,
-  and the browser-level `Fetch.enable` was confirmed before the guarded page was created, so before
-  the worker existed. `waitingForDebugger` is *not* evidence for a worker (HOLD).
-- **WebSockets.** The context was created behind the gate's proxy (`context_options()` applied).
+- **Every `shared_worker` of the guarded context.** All of these hold:
+  - its `browserContextId` is the guarded context's;
+  - the browser-level `Fetch.enable` was confirmed before the guarded page was created, so before
+    the worker existed;
+  - no request was ever unattributed (prerequisite 2). This is what shows that each of the
+    worker's requests was attributed, and so judged. Without it, the first two hold by
+    construction.
+
+  `waitingForDebugger` is *not* evidence for a worker (HOLD).
+- **WebSockets.** The browser was launched behind the gate's `EgressProxy`, whose refuse-all switch
+  is set at arming (prerequisite 3).
+- **No unattributed request.** Not one, at any time (prerequisite 2).
 
 ### Not covered by this measurement
 
@@ -380,12 +451,14 @@ Task 2 should know these were not measured:
   WebSockets over an existing HTTP/2 connection (RFC 8441), which the proxy would not see as a new
   connection. The test server was HTTP/1.1.
 - **Timing.** The cost of browser-wide Fetch for other contexts, about one Python round trip per
-  request while a checkout run is active, was not timed.
+  request while a checkout run is active, was not timed. Prerequisite 1 makes this moot.
 - **Only one page is covered.** The gate proves one page. A second page-type target in the guarded
   context (`--block-new-web-contents` should prevent one) would be neither intercepted nor
   detected. PB showed that browser-level auto-attach reports `page` targets with their
   `browserContextId`. So Task 2 can add `{"type": "page"}` to the browser-level filter and fail
   closed when the guarded context gets a second page.
 - **Teardown.** Removing the browser-wide Fetch (`Fetch.disable` on `bs`, then `bs.detach()`) while
-  other contexts keep running was never exercised; every run ended in `browser.close()`. Task 2
-  should test it.
+  other contexts keep running was never exercised; every run ended in `browser.close()`. Under
+  prerequisite 1 the checkout's browser is closed at the end, so this is moot.
+- **The new requirements.** Neither the fail-closed rule of prerequisite 2 (with its frame-id
+  tracking) nor the launch-level refuse-all switch of prerequisite 3 was measured.
