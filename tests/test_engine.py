@@ -1218,6 +1218,20 @@ def test_yara_rule_selection_and_broken_files(yara_rules_dir):
     assert load_rules() is rules  # compiled once per process
 
 
+def test_yara_rule_selection_takes_experimental_js_rules(tmp_path):
+    # Experimental browser rules in raw/ are named exp_js_* / exp_html_*. Other exp_ and
+    # exploratory_ rules target server files and stay out.
+    from pnakotic.src.scanner.yara_scan import _rule_files
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for name in ("exp_js_skimmer_test_001.yara", "EXP_HTML_test_001.yara", "exp_include_test_001.yara",
+                 "exploratory_eval_test_001.yara", "js_skimmer_test_001.yara"):
+        (raw / name).write_text("rule x { condition: false }")
+    names = sorted(pathlib_name(f) for f in _rule_files(str(tmp_path)))
+    assert names == ["EXP_HTML_test_001.yara", "exp_js_skimmer_test_001.yara", "js_skimmer_test_001.yara"]
+
+
 def pathlib_name(path):
     import os
     return os.path.basename(path)

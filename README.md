@@ -266,7 +266,7 @@ echo 'YARA_RULES_HOST_DIR=/path/to/your/yara/rules' >> .env
 docker compose up -d --build
 ```
 
-For a rules tree split by target (`html/`, `raw/`, `php/`, …) the worker uses every `html/` rule plus the `raw/` rules whose file name starts with `js` or `html`; PHP rules target server files. Any other directory is used whole (`*.yar`, `*.yara`). Each file gets its own namespace and the `filename` external, and a file that fails to compile is skipped and logged. The worker logs `[yara] N rule files from …` at its first scan. Matching uses yara-python (libyara) with a 5 s timeout per buffer, 2 MB per buffer, 12 MB per page and a 20 s budget per page. Rule metadata `severity` (1–5), the `production` / `exploratory` tag, `signatureId` and `description` are read for scoring and display.
+For a rules tree split by target (`html/`, `raw/`, `php/`, …) the worker uses every `html/` rule plus the `raw/` rules whose file name starts with `js`, `html`, `exp_js` or `exp_html` (case ignored; `BROWSER_RAW_PREFIXES` in `yara_scan.py`); PHP rules and other `exp_` / `exploratory_` rules target server files. Any other directory is used whole (`*.yar`, `*.yara`). Each file gets its own namespace and the `filename` external, and a file that fails to compile is skipped and logged. The worker logs `[yara] N rule files from …` at its first scan. Matching uses yara-python (libyara) with a 5 s timeout per buffer, 2 MB per buffer, 12 MB per page and a 20 s budget per page. Rule metadata `severity` (1–5), the `production` / `exploratory` tag, `signatureId` and `description` are read for scoring and display.
 
 ## Development
 

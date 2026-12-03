@@ -7,7 +7,8 @@ The rules are not part of this repository. YARA_RULES_DIR points at a rules dire
 understood:
 
 * a tree split by target (`html/`, `raw/`, `php/`, ...): every
-  `html/` rule plus the `raw/` rules whose file name starts with `js` or `html`. PHP rules
+  `html/` rule plus the `raw/` rules whose file name starts with `js`, `html`, `exp_js` or
+  `exp_html` (`BROWSER_RAW_PREFIXES`; case is ignored). PHP rules
   target server files and would only add noise on a rendered page.
 * anything else: every `*.yar` / `*.yara` file under the directory.
 
@@ -42,6 +43,11 @@ MATCH_TIMEOUT_S = 5            # per match() call (libyara's own timeout)
 SCAN_BUDGET_S = 20.0           # per page, across buffers
 MAX_TEXT = 300
 
+# raw/ rules whose (lowercased) file name starts with one of these target browser code. The
+# exp_ forms are experimental browser rules (a card-skimmer rule was skipped before they were
+# listed); other exp_ / exploratory_ rules target server files.
+BROWSER_RAW_PREFIXES = ("js", "html", "exp_js", "exp_html")
+
 _lock = threading.Lock()
 _cache: Dict[str, Optional["YaraRules"]] = {}
 
@@ -50,7 +56,7 @@ def _rule_files(root: str) -> List[str]:
     if os.path.isdir(os.path.join(root, "html")) or os.path.isdir(os.path.join(root, "raw")):
         files = glob.glob(os.path.join(root, "html", "*.yar*"))
         files += [f for f in glob.glob(os.path.join(root, "raw", "*.yar*"))
-                  if os.path.basename(f).lower().startswith(("js", "html"))]
+                  if os.path.basename(f).lower().startswith(BROWSER_RAW_PREFIXES)]
     else:
         files = glob.glob(os.path.join(root, "**", "*.yar"), recursive=True)
         files += glob.glob(os.path.join(root, "**", "*.yara"), recursive=True)
