@@ -205,10 +205,15 @@ async def test_gate_fails_a_method_override_after_arming():
     await gate._judge(session, "page", _paused("2", "GET", order))
     await gate._judge(session, "page", _paused("3", "HEAD", "http://127.0.0.1/x", {"x-http-method-override": "Delete"}))
     await gate._judge(session, "page", _paused("4", "GET", "http://127.0.0.1/x?_method=get"))
+    await gate._judge(session, "page", _paused("5", "GET", "http://127.0.0.1/x", {"X_HTTP_METHOD_OVERRIDE": "POST"}))
+    await gate._judge(session, "page", _paused("6", "GET", "http://127.0.0.1/x", {"X-HTTP_Method-Override": "POST"}))
+    await gate._judge(session, "page", _paused("7", "GET", "http://127.0.0.1/x?x=1;_method=POST"))
     verdicts = {p["requestId"]: m for m, p in session.sent}
     assert verdicts == {"1": "Fetch.continueRequest", "2": "Fetch.failRequest", "3": "Fetch.failRequest",
-                        "4": "Fetch.continueRequest"}
-    assert [(r.method, r.method_override) for r in gate.failed_after_arm] == [("GET", "post"), ("HEAD", "Delete")]
+                        "4": "Fetch.continueRequest", "5": "Fetch.failRequest", "6": "Fetch.failRequest",
+                        "7": "Fetch.failRequest"}
+    assert [(r.method, r.method_override) for r in gate.failed_after_arm] == [
+        ("GET", "post"), ("HEAD", "Delete"), ("GET", "POST"), ("GET", "POST"), ("GET", "POST")]
 
 
 OVERRIDE_CASES = [  # (query, X-HTTP-Method-Override or None, unsafe once armed, recorded override)
@@ -227,6 +232,10 @@ OVERRIDE_CASES = [  # (query, X-HTTP-Method-Override or None, unsafe once armed,
     ("_method_x=POST", None, False, None),            # another name
     ("_method[x=POST", None, False, None),            # unmatched `[`: PHP registers `_method_x`
     ("", None, False, None),
+    # arg_separator.input may include `;`: PHP then registers _method from either reading
+    ("x=1;_method=POST", None, True, "POST"),
+    ("x=1;_method=GET", None, False, "GET"),
+    ("_method=GET;x=1", None, True, "GET;x=1"),       # the `&`-only reading's value isn't a safe method
 ]
 
 
@@ -237,6 +246,25 @@ def test_method_override_is_read_as_wordpress_reads_it(query, header, unsafe, re
     headers = {"X-HTTP-Method-Override": header} if header is not None else {}
     url = "http://127.0.0.1/wp-json/wc/store/v1/checkout" + ("?" + query if query else "")
     assert _read_override(url, headers) == (recorded, unsafe)
+
+
+# WordPress reads $_SERVER['HTTP_X_HTTP_METHOD_OVERRIDE']; PHP builds that key by upper-casing the
+# header name and turning `-` into `_`, so a server that passes underscores fills it from these too.
+OVERRIDE_HEADER_CASES = [  # (request headers, unsafe once armed, recorded override)
+    ({"X_HTTP_METHOD_OVERRIDE": "POST"}, True, "POST"),
+    ({"X_HTTP_METHOD_OVERRIDE": "GET"}, False, "GET"),
+    ({"X-HTTP_Method-Override": "POST"}, True, "POST"),
+    ({"X-HTTP_Method-Override": "head"}, False, "head"),
+    ({"x-http-method-override": "GET", "X_HTTP_METHOD_OVERRIDE": "PUT"}, True, "PUT"),  # every one counts
+    ({"X-HTTP-Method-Override-X": "POST", "X_HTTP_METHOD": "POST"}, False, None),     # other names
+]
+
+
+@pytest.mark.parametrize("headers, unsafe, recorded", OVERRIDE_HEADER_CASES)
+def test_method_override_header_names_are_read_as_php_keys_them(headers, unsafe, recorded):
+    from mandacaru.src.scanner.checkout_gate import _read_override
+
+    assert _read_override("http://127.0.0.1/wp-json/wc/store/v1/checkout", headers) == (recorded, unsafe)
 
 
 class FakeParent:

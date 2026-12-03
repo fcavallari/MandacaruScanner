@@ -100,18 +100,21 @@ def _php_name(key: str) -> str:
 
 
 def _read_override(url: str, headers: Any) -> Tuple[Optional[str], bool]:
-    """(what to record, unsafe). Every X-HTTP-Method-Override header and every query key PHP reads
-    as `_method` counts, in any order or number (WordPress prefers `$_GET['_method']`, PHP keeps the
-    last duplicate): unsafe when any value isn't exactly a safe method. Recorded: the first unsafe
-    value, else the first value, cut to 10 characters."""
+    """(what to record, unsafe). Every header PHP would key as `HTTP_X_HTTP_METHOD_OVERRIDE` (name
+    upper-cased, `-` and `_` alike: a server may pass underscores through) and every query key PHP
+    reads as `_method` counts, in any order or number (WordPress prefers `$_GET['_method']`, PHP
+    keeps the last duplicate). The query is read split on `&` and again on `&` and `;` (a non-default
+    arg_separator.input); both readings count. Unsafe when any value isn't exactly a safe method.
+    Recorded: the first unsafe value, else the first value, cut to 10 characters."""
     values: List[str] = []
     if isinstance(headers, dict):
-        values += [str(v) for k, v in headers.items() if str(k).lower() == "x-http-method-override"]
+        values += [str(v) for k, v in headers.items()
+                   if str(k).upper().replace("-", "_") == "X_HTTP_METHOD_OVERRIDE"]
     try:
         query = urlsplit(url).query
     except ValueError:
         query = ""
-    for pair in query.split("&"):
+    for pair in query.split("&") + query.replace(";", "&").split("&"):
         key, _sep, value = pair.partition("=")
         if _php_name(unquote_plus(key)) == "_method":
             values.append(unquote_plus(value))
