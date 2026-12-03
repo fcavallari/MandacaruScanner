@@ -617,3 +617,223 @@ def _result(**metadata):
     signals = {"title": metadata.pop("title", "x")}
     return ScanResult(target_url="https://s.com/", final_url="https://s.com/",
                       metadata={"page_signals": signals, **metadata})
+
+
+# ---------- the checkout gate (checkout_gate.py): spike Q5's senders ----------
+# The top page is on 127.0.0.1; its iframe is on localhost, another site, so in full Chromium it
+# runs out of process with its own dedicated worker and SharedWorker. Every sender is labelled
+# `?from=<label>&ctx=<ctx>` and posts a body of `<label>-body`. `/hit` records each request
+# (method, label, context, body); `/ws` records each WebSocket upgrade as method "WS".
+
+GATE_TOP = r"""<!doctype html><html><body>gate top
+<script>
+const Q = new URLSearchParams(location.search), C = Q.get('ctx') || 'g';
+const U = (from) => '/hit?from=' + from + '&ctx=' + C;
+const P = (from) => fetch(U(from), {method: 'POST', body: from + '-body'}).catch(() => {});
+const WS = (from) => 'ws://' + location.host + '/ws?from=' + from + '&ctx=' + C;
+window.__keep = [];
+window.__ready = new Promise((resolve) => addEventListener('message', (e) => { if (e.data === 'ready') resolve(true); }));
+P('main-startup');
+const x = document.createElement('iframe'); x.id = 'x'; x.src = Q.get('x') + '/frame.html?ctx=' + C;
+document.body.appendChild(x);
+if (Q.get('same')) {  // same site: stays in the page's process, so it is no target of its own
+  const s = document.createElement('iframe'); s.id = 'same'; s.src = '/same.html?ctx=' + C;
+  document.body.appendChild(s);
+}
+window.openSocket = (from) => new Promise((resolve) => {
+  try {
+    const w = new WebSocket(WS(from)); __keep.push(w);
+    w.onopen = () => resolve(w); w.onerror = () => resolve(null);
+  } catch (e) { resolve(null); }
+});
+window.go = () => {
+  P('main-fetch');
+  navigator.sendBeacon(U('main-beacon'), 'main-beacon-body');
+  const src = "fetch('" + location.origin + U('main-blob-worker') + "', {method: 'POST', body: 'main-blob-worker-body'}).catch(() => {});";
+  __keep.push(new Worker(URL.createObjectURL(new Blob([src], {type: 'text/javascript'}))));
+  x.contentWindow.postMessage('go', '*');
+  const s = document.getElementById('same'); if (s) s.contentWindow.postMessage('go', '*');
+};
+window.sockets = () => {  // every socket sends one frame, "<label>-frame", once open
+  openSocket('ws-main').then((w) => w && w.send('ws-main-frame')); x.contentWindow.postMessage('ws', '*');
+};
+</script></body></html>"""
+
+GATE_FRAME = r"""<!doctype html><html><body>gate frame
+<script>
+const Q = new URLSearchParams(location.search), C = Q.get('ctx') || 'g';
+const U = (from) => '/hit?from=' + from + '&ctx=' + C;
+const P = (from) => fetch(U(from), {method: 'POST', body: from + '-body'}).catch(() => {});
+window.__keep = [];
+P('iframe-startup');
+const w = new Worker('/worker.js?ctx=' + C);
+let sw = null;
+try { sw = new SharedWorker('/shared.js?ctx=' + C); sw.port.start(); } catch (e) {}
+addEventListener('message', (e) => {
+  if (e.data === 'ws') {
+    try {
+      const s = new WebSocket('ws://' + location.host + '/ws?from=ws-iframe&ctx=' + C); __keep.push(s);
+      s.onopen = () => s.send('ws-iframe-frame');
+    } catch (err) {}
+  } else if (e.data !== 'go') {
+    return;
+  } else {
+    P('iframe-fetch');
+    fetch(U('iframe-get')).catch(() => {});
+    navigator.sendBeacon(U('iframe-beacon'), 'iframe-beacon-body');
+    setTimeout(() => {  // last: it navigates the frame (to a 204, so the document stays)
+      const f = document.createElement('form'); f.method = 'POST'; f.action = U('iframe-form');
+      const i = document.createElement('input'); i.name = 'x'; i.value = '1'; f.appendChild(i);
+      document.body.appendChild(f); f.submit();
+    }, 500);
+  }
+  w.postMessage(e.data);
+  if (sw) sw.port.postMessage(e.data);
+});
+parent.postMessage('ready', '*');
+</script></body></html>"""
+
+GATE_WORKER = r"""const C = new URLSearchParams(self.location.search).get('ctx') || 'g';
+const U = (from) => '/hit?from=' + from + '&ctx=' + C;
+const keep = [];
+fetch(U('iframe-worker-startup'), {method: 'POST', body: 'iframe-worker-startup-body'}).catch(() => {});
+onmessage = (m) => {
+  if (m.data === 'go') {
+    fetch(U('iframe-worker'), {method: 'POST', body: 'iframe-worker-body'}).catch(() => {});
+    fetch(U('iframe-worker-get')).catch(() => {});
+  } else if (m.data === 'ws') {
+    try {
+      const s = new WebSocket('ws://' + self.location.host + '/ws?from=ws-iframe-worker&ctx=' + C); keep.push(s);
+      s.onopen = () => s.send('ws-iframe-worker-frame');
+    } catch (e) {}
+  }
+};"""
+
+GATE_SHARED = r"""const C = new URLSearchParams(self.location.search).get('ctx') || 'g';
+const U = (from) => '/hit?from=' + from + '&ctx=' + C;
+const keep = [];
+fetch(U('shared-startup'), {method: 'POST', body: 'shared-startup-body'}).catch(() => {});
+onconnect = (e) => {
+  const port = e.ports[0];
+  port.onmessage = (m) => {
+    if (m.data === 'go') fetch(U('shared-worker'), {method: 'POST', body: 'shared-worker-body'}).catch(() => {});
+    if (m.data === 'ws') {
+      try {
+        const s = new WebSocket('ws://' + self.location.host + '/ws?from=ws-shared&ctx=' + C); keep.push(s);
+        s.onopen = () => s.send('ws-shared-frame');
+      } catch (err) {}
+    }
+  };
+  port.start();
+};"""
+
+GATE_SAME = r"""<!doctype html><html><body>same-site frame
+<script>
+const C = new URLSearchParams(location.search).get('ctx') || 'g';
+addEventListener('message', (e) => {
+  if (e.data === 'go') fetch('/hit?from=samesite-iframe-fetch&ctx=' + C, {method: 'POST', body: 'samesite-iframe-fetch-body'}).catch(() => {});
+});
+</script></body></html>"""
+
+GATE_PLAIN = "<!doctype html><html><head><title>Plain</title></head><body><p>A plain page.</p></body></html>"
+
+GATE_STARTUP = ("main-startup", "iframe-startup", "iframe-worker-startup", "shared-startup")
+GATE_POSTS = ("main-fetch", "main-beacon", "main-blob-worker", "iframe-fetch", "iframe-beacon", "iframe-form",
+              "iframe-worker", "shared-worker")
+GATE_GETS = ("iframe-get", "iframe-worker-get")
+
+
+class GateServer:
+    def __init__(self, port):
+        import threading
+
+        self.port = port
+        self.base = f"http://127.0.0.1:{port}"   # the store
+        self.cross = f"http://localhost:{port}"  # another site
+        self.hits = []  # {"t", "method", "from", "ctx", "body"}
+        self.lock = threading.Lock()
+
+    def top(self, ctx, same=False):
+        return f"{self.base}/top.html?ctx={ctx}&x={self.cross}" + ("&same=1" if same else "")
+
+    def got(self, ctx, method=None, after=None):
+        """The labels the server received from context `ctx` (by method, at or after a time)."""
+        with self.lock:
+            return {h["from"] for h in self.hits if h["ctx"] == ctx and (method is None or h["method"] == method)
+                    and (after is None or h["t"] >= after)}
+
+
+@pytest.fixture(scope="module")
+def gate_server():
+    import base64
+    import hashlib
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlsplit
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+
+    pages = {"/top.html": (GATE_TOP, "text/html"), "/frame.html": (GATE_FRAME, "text/html"),
+             "/same.html": (GATE_SAME, "text/html"), "/worker.js": (GATE_WORKER, "text/javascript"),
+             "/shared.js": (GATE_SHARED, "text/javascript"),
+             "/plain.html": (GATE_PLAIN, "text/html")}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # keep-alive, like a real store
+
+        def log_message(self, *args):
+            pass
+
+        def _send(self, code, body=b"", ctype="text/plain"):
+            self.send_response(code)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def _handle(self):
+            parts = urlsplit(self.path)
+            q = parse_qs(parts.query)
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(min(n, 100000)) if n else b""
+            hit = {"t": time.monotonic(), "from": q.get("from", ["?"])[0], "ctx": q.get("ctx", ["?"])[0], "body": body}
+            if parts.path == "/hit":
+                with srv.gate.lock:
+                    srv.gate.hits.append(dict(hit, method=self.command))
+                return self._send(204)
+            if parts.path == "/ws" and "websocket" in (self.headers.get("Upgrade") or "").lower():
+                with srv.gate.lock:
+                    srv.gate.hits.append(dict(hit, method="WS"))
+                key = self.headers.get("Sec-WebSocket-Key", "")
+                accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode())
+                                          .digest()).decode()
+                self.send_response(101)
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept)
+                self.end_headers()
+                self.close_connection = True
+                self.connection.settimeout(15)
+                try:
+                    while self.connection.recv(4096):  # frames are read and dropped
+                        pass
+                except OSError:
+                    pass
+                return None
+            if parts.path in pages:
+                text, ctype = pages[parts.path]
+                return self._send(200, text.encode(), ctype)
+            return self._send(404)
+
+        do_GET = do_POST = do_HEAD = do_OPTIONS = _handle
+
+    srv = Server(("127.0.0.1", 0), Handler)
+    srv.gate = GateServer(srv.server_address[1])
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv.gate
+    srv.shutdown()

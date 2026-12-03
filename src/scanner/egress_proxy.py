@@ -25,6 +25,14 @@ class EgressProxy:
         self.blocked_hosts: List[str] = []
         self._server: Optional[asyncio.AbstractServer] = None
         self._tasks: Set[asyncio.Task] = set()
+        self._refusing = False
+
+    def refuse_all(self) -> None:
+        """From now on refuse every new connection, whatever its host (the checkout gate's
+        WebSocket stop, set when it is armed). Tunnels already open are left alone. Not a
+        policy block, so nothing is added to blocked_hosts. A flag of its own rather than a
+        wrapped host_allowed: only the unwrapped default policy takes the pinned path."""
+        self._refusing = True
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._client, "127.0.0.1", 0)
@@ -95,6 +103,9 @@ class EgressProxy:
             await reply(request)
             return None
         host, port = request
+        if self._refusing:
+            await reply(REP_NOT_ALLOWED)
+            return None
 
         addrs = await resolve_addrs(host, port)  # the only lookup: we connect to what we check
         try:
@@ -111,6 +122,9 @@ class EgressProxy:
         if not allowed:
             if host not in self.blocked_hosts:
                 self.blocked_hosts.append(host)
+            await reply(REP_NOT_ALLOWED)
+            return None
+        if self._refusing:  # refuse_all() came while the name was being resolved
             await reply(REP_NOT_ALLOWED)
             return None
         # Every address in `addrs` passed the check, so trying them in order keeps the pin

@@ -1,0 +1,509 @@
+"""CheckoutGate: the order guard of the checkout test run.
+
+It records every request the checkout page, its iframes and its workers make, and once armed
+fails every request whose method isn't GET, HEAD or OPTIONS, so Place Order can be clicked
+without an order reaching the store. The mechanism is the one Task 1 measured and chose
+(docs/checkout-gate-measurement.md, "Decision", NF+BF+WSP), through Playwright's own CDP sessions:
+
+* The page session (`start`, on about:blank) and every page or iframe target under it, attached
+  non-flattened (Python can't address flattened child sessions) and driven through
+  `Target.sendMessageToTarget`: Fetch at the request stage, confirmed before each target is
+  resumed. Each such request is recorded and judged on its own session. Dedicated workers have no
+  Fetch domain: their requests pause on their owning frame's session.
+* The browser session (`prepare`, before the context has a page): browser-wide Fetch, which is
+  where shared workers' requests are judged, plus flat auto-attach to learn each shared worker's
+  context. Every other request pauses there too. One of a known guarded frame is continued (its own
+  session judges it); one of another context is continued untouched. Anything it can't attribute
+  after a re-check (`Target.getTargetInfo`, then `Page.getFrameTree`) is recorded, judged like a
+  shared worker's request and clears `confirmed` for good.
+* WebSockets: Fetch never sees one, so `arm()` calls the browser's EgressProxy.refuse_all().
+  A socket opened before arming stays open; its frames are recorded (method "WEBSOCKET").
+
+The host policy is EgressGuard's (`netguard.url_is_allowed`), and `blocked_hosts` means the same.
+The checkout runs in its own browser: another context's in-process frames (every iframe while
+its document loads) are not targets and can't be attributed, so their requests are recorded,
+failed once armed (non-safe methods) and leave the gate unconfirmed. A target whose context id
+is missing counts as the guarded context's. One gate per browser: with two at once in Chromium 148,
+while the first still held a shared worker's session, the second's browser-wide Fetch.enable failed
+("target closed") and its context could open no page. Call close() at the end of the run.
+"""
+import asyncio
+import base64
+import json
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qs, urlparse, urlsplit
+
+from playwright.async_api import CDPSession
+from playwright.async_api import Error as PlaywrightError
+
+from .egress_proxy import EgressProxy
+from .netguard import HostCheck, url_is_allowed
+
+MAX_BODY_BYTES = 65536
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+MAX_URL_CHARS = 65536    # a recorded URL is page-supplied too
+MAX_KNOWN_IDS = 5000     # frame and target ids remembered; past it a request is unattributed
+MAX_SOCKETS = 500        # WebSocket URLs remembered per session
+MAX_PROBLEMS = 50
+CHILD_TIMEOUT_S = 10.0   # a command to a non-flattened child session
+LOOKUP_TIMEOUT_S = 5.0   # the attribution re-check
+FETCH_ALL = {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}
+AUTO_ATTACH = {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": False}
+CDP_ERRORS = (PlaywrightError, RuntimeError, asyncio.TimeoutError)  # a refused command, a target gone
+
+
+@dataclass
+class GateRequest:
+    url: str
+    method: str
+    body: bytes
+    phase: str          # "before" | "after" arming
+    # "page" | "iframe" | "shared_worker", "worker" (a dedicated worker's WebSocket frames; its
+    # requests pause on, and are recorded under, its frame) or "unknown" (unattributed)
+    target: str
+    resource_type: str
+    method_override: Optional[str] = None
+
+
+def _cut_b64(data: str) -> bytes:
+    """At most MAX_BODY_BYTES of a base64 payload, decoding no more than that."""
+    return base64.b64decode(data[:(MAX_BODY_BYTES // 3 + 1) * 4])[:MAX_BODY_BYTES]
+
+
+def _body(request: dict) -> bytes:
+    entries = request.get("postDataEntries")
+    if isinstance(entries, list) and entries:
+        out = b""
+        for entry in entries:
+            if len(out) >= MAX_BODY_BYTES:
+                break
+            if isinstance(entry, dict) and isinstance(entry.get("bytes"), str):
+                out += _cut_b64(entry["bytes"])
+        return out[:MAX_BODY_BYTES]
+    data = request.get("postData")
+    return data[:MAX_BODY_BYTES].encode("utf-8", "replace")[:MAX_BODY_BYTES] if isinstance(data, str) else b""
+
+
+def _method_override(url: str, headers: Any) -> Optional[str]:
+    if isinstance(headers, dict):
+        for name, value in headers.items():
+            if name.lower() == "x-http-method-override":
+                return str(value)[:10]
+    try:
+        value = parse_qs(urlsplit(url).query).get("_method")
+    except ValueError:
+        return None
+    return value[0][:10] if value else None
+
+
+class _Child:
+    """A non-flattened target session, driven through Target.sendMessageToTarget on its parent.
+    Its replies and events reach it through the parent's router (CheckoutGate._route)."""
+
+    def __init__(self, parent: Any, session_id: str):
+        self.parent, self.session_id = parent, session_id
+        self._handlers: Dict[str, Callable[[dict], None]] = {}
+        self._pending: Dict[int, "asyncio.Future[Any]"] = {}
+        self._next_id = 0
+
+    def on(self, method: str, handler: Callable[[dict], None]) -> None:
+        self._handlers[method] = handler
+
+    async def send(self, method: str, params: Optional[dict] = None) -> Any:
+        self._next_id += 1
+        mid = self._next_id
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[mid] = fut
+        try:
+            await self.parent.send("Target.sendMessageToTarget", {
+                "sessionId": self.session_id, "message": json.dumps({"id": mid, "method": method, "params": params or {}})})
+            return await asyncio.wait_for(fut, CHILD_TIMEOUT_S)
+        finally:
+            self._pending.pop(mid, None)
+            if fut.done() and not fut.cancelled():
+                fut.exception()  # settled by gone() while the message was still being sent: retrieved
+
+    def deliver(self, message: str) -> None:
+        msg = json.loads(message)
+        if "id" in msg:
+            fut = self._pending.get(msg["id"])
+            if fut is not None and not fut.done():
+                if "error" in msg:
+                    fut.set_exception(RuntimeError(json.dumps(msg["error"])[:300]))
+                else:
+                    fut.set_result(msg.get("result") or {})
+            return
+        handler = self._handlers.get(msg.get("method") or "")
+        if handler is not None:
+            handler(msg.get("params") or {})
+
+    def gone(self) -> None:
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(RuntimeError("target detached"))
+
+
+class CheckoutGate:
+    def __init__(self, browser, ctx, host_allowed: HostCheck, max_requests: int = 2000,
+                 proxy: Optional[EgressProxy] = None):
+        self.browser, self.ctx, self.host_allowed = browser, ctx, host_allowed
+        self.max_requests, self.proxy = max_requests, proxy
+        self.requests: List[GateRequest] = []
+        self.failed_after_arm: List[GateRequest] = []  # failed while armed, capped at max_requests too
+        self.dropped = 0          # requests not kept in `requests` (past max_requests)
+        self.blocked_hosts: List[str] = []
+        self.problems: List[str] = []  # why the gate isn't confirmed; any entry makes it false for good
+        self._armed = self._prepared = self._started = self._closed = False
+        self._bs: Optional[CDPSession] = None
+        self._cdp: Optional[CDPSession] = None
+        self._ctx_id: Optional[str] = None
+        self._frames: Set[str] = set()   # guarded page and iframe targets, and in-process frames
+        self._shared: Set[str] = set()   # guarded shared-worker targets
+        self._others: Set[str] = set()   # targets of other contexts
+        self._watching: Set[str] = set()  # guarded shared workers we attach to (non-flattened)
+        self._frame_sessions: List[Any] = []  # page and iframe sessions, for Page.getFrameTree
+        self._children: List[_Child] = []
+        self._listeners: List[Tuple[Any, str, Callable]] = []  # on Playwright's sessions, removed by close()
+        self._verdicts: Dict[str, "asyncio.Future[bool]"] = {}
+        self._tasks: Set[asyncio.Task] = set()
+
+    # ---------- the interface
+
+    @property
+    def confirmed(self) -> bool:
+        return self._prepared and self._started and not self.problems
+
+    @property
+    def armed(self) -> bool:
+        return self._armed
+
+    @property
+    def cdp(self) -> Optional[CDPSession]:
+        return self._cdp
+
+    async def prepare(self) -> None:
+        """Browser-wide Fetch and shared-worker discovery; before ctx.new_page()."""
+        if self.ctx.pages:
+            self._fail("the context already had a page at prepare()")
+        bs = self._bs = await self.browser.new_browser_cdp_session()
+        kids = self._route(bs)
+        self._listen(bs, "Fetch.requestPaused", lambda ev: self._spawn(self._browser_paused(ev)))
+        self._listen(bs, "Target.attachedToTarget", lambda ev: self._shared_attached(kids, ev))
+        try:
+            await bs.send("Fetch.enable", FETCH_ALL)
+            await bs.send("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True,
+                                                   "flatten": True, "filter": [{"type": "shared_worker"}]})
+        except CDP_ERRORS as exc:
+            self._fail(f"browser-wide setup failed: {exc}")
+        self._prepared = True
+
+    async def start(self, page) -> CDPSession:
+        """The page's own session, set up on about:blank; before the first goto. Returns it."""
+        if not self._prepared:
+            self._fail("start() before prepare()")
+        if page.url not in ("", "about:blank"):
+            self._fail("start() after the first navigation")
+        cdp = self._cdp = await self.ctx.new_cdp_session(page)
+        self._watch_frame(cdp, "page")
+        try:
+            info = (await cdp.send("Target.getTargetInfo"))["targetInfo"]
+            self._ctx_id = info["browserContextId"]
+            self._frames.add(info["targetId"])
+            await self._arm_frame_session(cdp)
+        except (KeyError, TypeError, *CDP_ERRORS) as exc:
+            self._fail(f"page setup failed: {exc}")
+        self._started = True
+        return cdp
+
+    def arm(self) -> None:
+        """From now on every non-safe request is failed, and the proxy opens no new connection."""
+        self._armed = True
+        if self.proxy is not None:
+            self.proxy.refuse_all()
+
+    async def close(self) -> None:
+        """Stop guarding: browser-wide Fetch off and its session detached, child sessions detached,
+        Fetch off on the page session (left attached: the load still uses it). Idempotent."""
+        if self._closed:
+            return
+        self._closed = True
+        for child in reversed(self._children):
+            await self._quietly(child.parent.send("Target.detachFromTarget", {"sessionId": child.session_id}))
+        if self._cdp is not None:
+            await self._quietly(self._cdp.send("Fetch.disable"))
+        if self._bs is not None:
+            await self._quietly(self._bs.send("Fetch.disable"))
+            await self._quietly(self._bs.send("Target.setAutoAttach", {
+                "autoAttach": False, "waitForDebuggerOnStart": False, "flatten": True}))
+        for session, event, handler in self._listeners:
+            session.remove_listener(event, handler)
+        self._listeners.clear()
+        if self._bs is not None:
+            await self._quietly(self._bs.detach())
+        if self._tasks:
+            await asyncio.wait(list(self._tasks), timeout=LOOKUP_TIMEOUT_S)
+
+    # ---------- sessions and targets
+
+    def _arrived_paused(self, event: dict) -> bool:
+        return event.get("waitingForDebugger") is True
+
+    def _fail(self, why: str) -> None:
+        if len(self.problems) < MAX_PROBLEMS:  # the rest only repeat that it isn't confirmed
+            print(f"[checkout-gate] not confirmed: {why[:300]}")
+            self.problems.append(why[:300])
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.ensure_future(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._task_done)
+
+    def _task_done(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:  # a bug: fail closed, say so
+            self._fail(f"internal error: {task.exception()!r}")
+
+    def _listen(self, session: Any, event: str, handler: Callable[[dict], None]) -> None:
+        session.on(event, handler)
+        if not isinstance(session, _Child):
+            self._listeners.append((session, event, handler))
+
+    async def _quietly(self, coro) -> None:
+        try:
+            await coro
+        except CDP_ERRORS as exc:
+            print(f"[checkout-gate] close: {str(exc)[:200]}")
+
+    def _route(self, parent: Any) -> Dict[str, _Child]:
+        """One router per parent: its non-flattened children's messages, by sessionId."""
+        kids: Dict[str, _Child] = {}
+
+        def received(ev: dict) -> None:
+            kid = kids.get(ev.get("sessionId") or "")
+            if kid is not None:
+                kid.deliver(ev.get("message") or "{}")
+
+        def detached(ev: dict) -> None:
+            kid = kids.pop(ev.get("sessionId") or "", None)
+            if kid is not None:
+                kid.gone()
+
+        self._listen(parent, "Target.receivedMessageFromTarget", received)
+        self._listen(parent, "Target.detachedFromTarget", detached)
+        return kids
+
+    def _remember(self, ids: Set[str], target_id: Any) -> None:
+        if isinstance(target_id, str) and target_id and len(ids) < MAX_KNOWN_IDS:
+            ids.add(target_id)
+
+    def _watch_frame(self, session: Any, kind: str) -> None:
+        """Handlers of a page or iframe session; registered before anything is enabled on it."""
+        kids = self._route(session)
+        self._frame_sessions.append(session)
+        self._listen(session, "Fetch.requestPaused", lambda ev: self._spawn(self._judge(session, kind, ev)))
+        self._listen(session, "Target.attachedToTarget", lambda ev: self._attached(session, kids, ev))
+        self._listen(session, "Page.frameAttached", lambda ev: self._remember(self._frames, ev.get("frameId")))
+        self._watch_sockets(session, kind)
+
+    async def _arm_frame_session(self, session: Any) -> None:
+        await session.send("Fetch.enable", FETCH_ALL)
+        await session.send("Page.enable")      # frameAttached: in-process frames' ids
+        await session.send("Network.enable")   # WebSocket frames
+        await session.send("Target.setAutoAttach", AUTO_ATTACH)
+
+    def _attached(self, parent: Any, kids: Dict[str, _Child], ev: dict) -> None:
+        """A target under a guarded page or iframe. Runs synchronously, so a frame's id is known
+        before any of its requests can pause."""
+        info, sid = ev.get("targetInfo") or {}, ev.get("sessionId")
+        if not sid:
+            return
+        child = kids[sid] = _Child(parent, sid)
+        self._children.append(child)
+        ttype = info.get("type")
+        if self._ctx_id is None or info.get("browserContextId") not in (None, self._ctx_id):
+            self._remember(self._others, info.get("targetId"))
+            self._spawn(self._release(child))
+            return
+        if ttype in ("page", "iframe"):
+            self._remember(self._frames, info.get("targetId"))
+            if not self._arrived_paused(ev):
+                self._fail(f"{ttype} target was already running when it attached: {str(info.get('url'))[:120]}")
+        self._spawn(self._set_up(child, ttype))
+
+    async def _set_up(self, child: _Child, ttype: str) -> None:
+        if ttype in ("page", "iframe"):
+            self._watch_frame(child, ttype)
+            try:
+                await self._arm_frame_session(child)
+            except CDP_ERRORS as exc:
+                self._fail(f"{ttype} setup failed: {exc}")
+        elif ttype == "worker":  # no Fetch domain; covered by its frame. Network: its WebSocket frames
+            self._watch_sockets(child, "worker")
+            try:
+                await child.send("Network.enable")
+            except CDP_ERRORS as exc:
+                print(f"[checkout-gate] worker Network.enable failed: {str(exc)[:200]}")
+        try:
+            await child.send("Runtime.runIfWaitingForDebugger")
+        except CDP_ERRORS as exc:
+            print(f"[checkout-gate] resume failed: {str(exc)[:200]}")
+
+    async def _release(self, child: _Child) -> None:
+        """Another context's target: resumed untouched, then let go."""
+        await self._quietly(child.send("Runtime.runIfWaitingForDebugger"))
+        await self._quietly(child.parent.send("Target.detachFromTarget", {"sessionId": child.session_id}))
+
+    def _shared_attached(self, kids: Dict[str, _Child], ev: dict) -> None:
+        """Browser-level (flat) attach of a shared worker: learn its context, then let it go."""
+        info, sid = ev.get("targetInfo") or {}, ev.get("sessionId")
+        tid = info.get("targetId")
+        if not sid or tid in self._watching or sid in kids:
+            return  # the echo of our own non-flattened attach below
+        if self._ctx_id is None or info.get("browserContextId") not in (None, self._ctx_id):
+            self._remember(self._others, tid)  # before start() no target can be the guarded context's
+            self._spawn(self._quietly(self._bs.send("Target.detachFromTarget", {"sessionId": sid})))
+            return
+        self._remember(self._shared, tid)
+        self._watching.add(tid)
+        if not info.get("browserContextId"):
+            self._fail("a shared worker's context can't be read")
+        if not self._arrived_paused(ev):
+            self._fail(f"shared worker was already running when it attached: {str(info.get('url'))[:120]}")
+        self._spawn(self._watch_shared(kids, tid, sid))
+
+    async def _watch_shared(self, kids: Dict[str, _Child], tid: str, flat_sid: str) -> None:
+        """Its requests are judged on the browser session; a non-flattened session records its
+        WebSocket frames (best effort: the worker isn't held while this is set up)."""
+        try:
+            sid = (await self._bs.send("Target.attachToTarget", {"targetId": tid, "flatten": False}))["sessionId"]
+            child = kids[sid] = _Child(self._bs, sid)
+            self._children.append(child)
+            self._watch_sockets(child, "shared_worker")
+            await child.send("Network.enable")
+        except (KeyError, TypeError, *CDP_ERRORS) as exc:
+            print(f"[checkout-gate] shared worker's WebSocket frames not recorded: {str(exc)[:200]}")
+        await self._quietly(self._bs.send("Target.detachFromTarget", {"sessionId": flat_sid}))
+
+    def _watch_sockets(self, session: Any, kind: str) -> None:
+        sockets: Dict[str, str] = {}
+
+        def created(ev: dict) -> None:
+            if len(sockets) < MAX_SOCKETS and isinstance(ev.get("url"), str):
+                sockets[str(ev.get("requestId"))] = ev["url"]
+
+        def sent(ev: dict) -> None:
+            frame = ev.get("response") or {}
+            data = frame.get("payloadData") if isinstance(frame.get("payloadData"), str) else ""
+            try:
+                body = _cut_b64(data) if frame.get("opcode") == 2 else data[:MAX_BODY_BYTES].encode("utf-8", "replace")
+            except ValueError:
+                body = b""
+            self._record(sockets.get(str(ev.get("requestId")), ""), "WEBSOCKET", body[:MAX_BODY_BYTES], kind,
+                         "WebSocket", None)
+
+        self._listen(session, "Network.webSocketCreated", created)
+        self._listen(session, "Network.webSocketFrameSent", sent)
+
+    # ---------- requests
+
+    def _record(self, url: str, method: str, body: bytes, kind: str, resource_type: str,
+                headers: Any) -> GateRequest:
+        url = url[:MAX_URL_CHARS]
+        rec = GateRequest(url=url, method=method[:20], body=body, phase="after" if self._armed else "before",
+                          target=kind, resource_type=str(resource_type)[:40],
+                          method_override=_method_override(url, headers))
+        if len(self.requests) < self.max_requests:
+            self.requests.append(rec)
+        else:
+            self.dropped += 1
+        return rec
+
+    async def _cached_host_allowed(self, host: str) -> bool:
+        if host not in self._verdicts:  # one lookup per host, shared by concurrent requests
+            self._verdicts[host] = asyncio.ensure_future(self.host_allowed(host))
+        return await self._verdicts[host]
+
+    async def _judge(self, session: Any, kind: str, ev: dict) -> None:
+        """Check the host, record, then fail (blocked host, or non-safe once armed) or continue."""
+        req = ev.get("request") or {}
+        url = req.get("url") if isinstance(req.get("url"), str) else ""
+        method = str(req.get("method") or "").upper()
+        fail, host_blocked = True, False
+        try:
+            host_blocked = not await url_is_allowed(url, self._cached_host_allowed)
+            armed = self._armed  # read after the await: a request paused before arm() is judged armed
+            fail = host_blocked or (armed and method not in SAFE_METHODS)
+            rec = self._record(url, method, _body(req), kind, ev.get("resourceType") or "", req.get("headers"))
+            if fail and armed and len(self.failed_after_arm) < self.max_requests:
+                self.failed_after_arm.append(rec)
+        except Exception as exc:  # never leave a request paused: fail it
+            print(f"[checkout-gate] judging {url[:200]!r} failed, blocking: {exc!r}")
+            fail = True
+        try:
+            if fail:
+                await session.send("Fetch.failRequest", {"requestId": ev.get("requestId"), "errorReason": "BlockedByClient"})
+                if host_blocked:
+                    host = urlparse(url).hostname or url[:100]  # record only a block that happened
+                    if host not in self.blocked_hosts:
+                        self.blocked_hosts.append(host)
+            else:
+                await session.send("Fetch.continueRequest", {"requestId": ev.get("requestId")})
+        except CDP_ERRORS as exc:  # the target or session is gone
+            print(f"[checkout-gate] could not settle {url[:200]!r}: {str(exc)[:200]}")
+
+    async def _browser_paused(self, ev: dict) -> None:
+        """Browser-wide Fetch: judge a guarded shared worker's request or an unattributed one,
+        continue a guarded frame's (judged on its own session) or another context's."""
+        try:
+            if self._ctx_id is None or self._closed:
+                owner, attributed = "other", True
+            else:
+                owner, attributed = await self._owner(ev.get("frameId") or "")
+        except Exception as exc:  # never leave a request paused
+            print(f"[checkout-gate] attribution failed: {exc!r}")
+            owner, attributed = "unknown", False
+        if owner in ("frame", "other"):
+            try:
+                await self._bs.send("Fetch.continueRequest", {"requestId": ev.get("requestId")})
+            except CDP_ERRORS as exc:
+                print(f"[checkout-gate] could not continue: {str(exc)[:200]}")
+            return
+        if not attributed:
+            req = ev.get("request") or {}
+            self._fail(f"unattributed request ({owner}): {str(req.get('method'))[:10]} {str(req.get('url'))[:160]} "
+                       f"frame={str(ev.get('frameId'))[:40]!r} type={str(ev.get('resourceType'))[:20]}")
+        await self._judge(self._bs, owner, ev)
+
+    async def _owner(self, frame: str) -> Tuple[str, bool]:
+        """(owner, attributed): 'frame', 'shared_worker' or 'other' when known or re-checked. A
+        guarded target the gate never saw attach is unattributed ('page', 'iframe' or
+        'shared_worker': its request beat its attach event), and so is an id nothing resolves."""
+        for owner, ids in (("frame", self._frames), ("shared_worker", self._shared), ("other", self._others)):
+            if frame in ids:
+                return owner, True
+        if not frame:
+            return "unknown", False
+        try:
+            info = (await asyncio.wait_for(self._bs.send("Target.getTargetInfo", {"targetId": frame}),
+                                           LOOKUP_TIMEOUT_S))["targetInfo"]
+        except (KeyError, TypeError, *CDP_ERRORS):
+            info = None
+        if info is not None:
+            if info.get("browserContextId") not in (None, self._ctx_id):
+                self._remember(self._others, frame)
+                return "other", True
+            if info.get("type") == "shared_worker":
+                self._remember(self._shared, frame)
+            return (info["type"] if info.get("type") in ("page", "iframe", "shared_worker") else "unknown"), False
+        for session in list(self._frame_sessions):  # an in-process frame we haven't heard of yet
+            try:
+                tree = await asyncio.wait_for(session.send("Page.getFrameTree"), LOOKUP_TIMEOUT_S)
+            except CDP_ERRORS:
+                continue
+            stack = [tree.get("frameTree") or {}]
+            while stack:
+                node = stack.pop()
+                self._remember(self._frames, (node.get("frame") or {}).get("id"))
+                stack.extend(node.get("childFrames") or [])
+        return ("frame", True) if frame in self._frames else ("unknown", False)
