@@ -137,16 +137,11 @@ def html_has_card_input(text: str) -> bool:
                 return True
     return False
 
-# __NAME__, __SELECTOR__, __HTML_RE__ and the limits are substituted by _init_script (no
-# %-formatting: the script is full of regex text).
-_INIT_SCRIPT = r"""
-(() => {
-  const send = window[__NAME__];
-  if (typeof send !== 'function') return;
-  try { delete window[__NAME__]; } catch (e) {}
-""" + HOOK_PRELUDE + r"""
-  try {
-    const doc = document;
+# The stack writer shared by the card hooks (card_watch here, card_read): the natives it saves,
+# the CallSite formatter and stackOf(fn). It sits inside the init script's try block, after
+# HOOK_PRELUDE, and expects `nest` ({depth}: our wrappers running their original right now) in
+# scope by the time stackOf runs. __FRAMES__ and __STACK__ are substituted by each init script.
+STACK_WRITER_JS = r"""
     const getDesc = Object.getOwnPropertyDescriptor;
     const defProp = Object.defineProperty;
     const ErrorCtor = Error;
@@ -160,24 +155,8 @@ _INIT_SCRIPT = r"""
     const hasOwn = uncurry(Object.prototype.hasOwnProperty);
     const exec = uncurry(RegExp.prototype.exec);
     const slice = uncurry(String.prototype.slice);
-    const matches = uncurry(Element.prototype.matches);
-    const elementQuery = uncurry(Element.prototype.querySelector);
-    const fragmentQuery = uncurry(DocumentFragment.prototype.querySelector);
-    const nodeType = getter(Node.prototype, 'nodeType');
-    const isConnected = getter(Node.prototype, 'isConnected');
-    const ownerDocument = getter(Node.prototype, 'ownerDocument');
-    const childCount = getter(Element.prototype, 'childElementCount');
-    const parentOf = getter(Node.prototype, 'parentNode');
-    const prevOf = getter(Node.prototype, 'previousSibling');
-    const nextOf = getter(Node.prototype, 'nextSibling');
-    const firstOf = getter(Node.prototype, 'firstChild');
-    const lastOf = getter(Node.prototype, 'lastChild');
     const HASH_RE = /^[0-9a-f]{64}$/;
     const FILE_RE = /^https?:\/\/[^\s()]+$/;  // what code_origin reads as a location; anything else is <anonymous>
-    const SELECTOR = __SELECTOR__;
-    const HTML_RE = new RegExp(__HTML_RE__, 'i');
-    const nest = { depth: 0 };  // our wrappers running their original right now
-    let hits = 0;
     let drop = 0;  // our wrapper frames under the stack being formatted
 
     // a stack property we may set: absent, or a plain writable and configurable value
@@ -280,6 +259,36 @@ _INIT_SCRIPT = r"""
       restore('stackTraceLimit', limit);
       return out;
     };
+"""
+
+# __NAME__, __SELECTOR__, __HTML_RE__ and the limits are substituted by _init_script (no
+# %-formatting: the script is full of regex text).
+_INIT_SCRIPT = r"""
+(() => {
+  const send = window[__NAME__];
+  if (typeof send !== 'function') return;
+  try { delete window[__NAME__]; } catch (e) {}
+""" + HOOK_PRELUDE + r"""
+  try {
+    const doc = document;
+""" + STACK_WRITER_JS + r"""
+    const matches = uncurry(Element.prototype.matches);
+    const elementQuery = uncurry(Element.prototype.querySelector);
+    const fragmentQuery = uncurry(DocumentFragment.prototype.querySelector);
+    const nodeType = getter(Node.prototype, 'nodeType');
+    const isConnected = getter(Node.prototype, 'isConnected');
+    const ownerDocument = getter(Node.prototype, 'ownerDocument');
+    const childCount = getter(Element.prototype, 'childElementCount');
+    const parentOf = getter(Node.prototype, 'parentNode');
+    const prevOf = getter(Node.prototype, 'previousSibling');
+    const nextOf = getter(Node.prototype, 'nextSibling');
+    const firstOf = getter(Node.prototype, 'firstChild');
+    const lastOf = getter(Node.prototype, 'lastChild');
+    const SELECTOR = __SELECTOR__;
+    const HTML_RE = new RegExp(__HTML_RE__, 'i');
+    const nest = { depth: 0 };  // our wrappers running their original right now
+    let hits = 0;
+
     const report = (via, fn) => {
       hits += 1;
       try {

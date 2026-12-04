@@ -696,3 +696,215 @@ async def test_site_load_reads_woocommerce_version(site_server, tmp_path):
     # a store whose page states no version, and a page that is not a store, give None
     assert (await _site_load(engine, f"{site_server}/woo/")).metadata["woocommerce_version"] is None
     assert (await _site_load(engine, f"{site_server}/plainshop/")).metadata["woocommerce_version"] is None
+
+
+# ---------- card-number reads, the checkout snapshot and the Place Order cover (card_read.py) ----------
+# A bare Playwright context (the engine wiring is Task 7): behavior's and card_watch's init scripts
+# first, then the card-read watcher, and an EvalCapture on the page's CDP session before goto.
+
+TEST_CARD = "5555555555554444"  # a published test number
+
+
+async def _card_read_load(url, fill=True, wait_for=1):
+    import asyncio
+
+    from playwright.async_api import async_playwright
+
+    from mandacaru.src.scanner.behavior import BehaviorRecorder
+    from mandacaru.src.scanner.card_read import CardReadWatcher, summarize_reads
+    from mandacaru.src.scanner.card_watch import CardWatcher
+    from mandacaru.src.scanner.engine import _document_charset
+    from mandacaru.src.scanner.eval_capture import EvalCapture
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch()
+        try:
+            ctx = await browser.new_context()
+            reads = CardReadWatcher()
+            await BehaviorRecorder().attach(ctx)
+            await CardWatcher().attach(ctx)
+            await reads.attach(ctx)
+            page = await ctx.new_page()
+            cdp = await ctx.new_cdp_session(page)
+            await cdp.send("Page.enable")
+            frame_id = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]["id"]
+            evals = EvalCapture()
+            await evals.attach(cdp, warm_up=lambda: reads.warm_up(page))
+            assert reads.events == [] and reads.dropped == 0  # the warm-up's own read is forgotten
+            resp = await page.goto(url)
+            served = await resp.body()
+            await asyncio.sleep(0.3)
+            before = [dict(e) for e in reads.events]
+            if fill:
+                await page.locator("#cardnum").fill(TEST_CARD)
+                assert await page.locator("#cardnum").input_value() == TEST_CARD
+            for _ in range(150):
+                if len({e["via"] for e in reads.events}) >= wait_for:
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.2)
+            charset = await _document_charset(cdp, frame_id)
+            summary = summarize_reads(reads.events, "127.0.0.1", page.url, served, evals.positions_at(page.url),
+                                      charset, dropped=reads.dropped)
+            await evals.drain()
+            reads.stages = len(evals.stages)  # runtime-built code seen: none on these pages
+            return before, reads, summary
+        finally:
+            await browser.close()
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_card_read_by_offsite_script_is_unknown(site_server):
+    before, reads, summary = await _card_read_load(f"{site_server}/card-read-skim")
+    assert before == []  # the timer read an empty input: under 12 digits, nothing reported
+    port = site_server.rsplit(":", 1)[1]
+    [read] = summary["reads"]
+    assert (read["via"], read["owner"], read["verified"]) == ("value", "unknown", True)
+    assert read["first_unknown"] == f"http://localhost:{port}/read.js"
+    assert read["frames"] == [f"http://localhost:{port}/read.js"]
+    assert read["count"] >= 2  # the timer keeps reading: one read, counted
+    assert TEST_CARD not in json.dumps(reads.events) and "4444" not in json.dumps(reads.events)
+    assert reads.stages == 0  # the warm-up sealed Playwright's binding delivery script
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_card_read_by_store_inline_is_store(site_server):
+    before, _reads, summary = await _card_read_load(f"{site_server}/card-read-store")
+    assert before == [] and summary["unverifiable"] is None
+    [read] = summary["reads"]
+    assert (read["via"], read["owner"], read["verified"], read["first_unknown"]) == ("value", "store", True, "")
+    assert read["frames"] == [f"{site_server}/card-read-store"] * 2
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_card_read_listener_and_formdata_are_recorded(site_server):
+    """A keyup listener on the card input is reported when it is added, whatever the input holds;
+    FormData of its form only once the input holds a card number."""
+    before, _reads, summary = await _card_read_load(f"{site_server}/card-read-listen", wait_for=2)
+    assert [e["via"] for e in before] == ["listener"]
+    port = site_server.rsplit(":", 1)[1]
+    assert sorted((r["via"], r["owner"], r["first_unknown"]) for r in summary["reads"]) == [
+        ("formdata", "unknown", f"http://localhost:{port}/listen.js"),
+        ("listener", "unknown", f"http://localhost:{port}/listen.js")]
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_card_read_hooks_are_invisible(site_server):
+    from playwright.async_api import async_playwright
+
+    from mandacaru.src.scanner.card_read import CardReadWatcher
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch()
+        ctx = await browser.new_context()
+        reads = CardReadWatcher()
+        await reads.attach(ctx)
+        page = await ctx.new_page()
+        await page.goto(f"{site_server}/card-read-listen")
+        assert [e["via"] for e in reads.events] == ["listener"]  # the hooks are installed and fired
+        for fn in ("HTMLInputElement.prototype.__lookupGetter__('value')",
+                   "HTMLInputElement.prototype.__lookupSetter__('value')",
+                   "EventTarget.prototype.addEventListener", "FormData", "Function.prototype.toString"):
+            assert "[native code]" in await page.evaluate(f"({fn}).toString()"), fn
+        assert await page.evaluate(
+            "(() => { const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');"
+            " return [d.get.name, d.get.length, d.enumerable, d.configurable,"
+            " EventTarget.prototype.addEventListener.name, EventTarget.prototype.addEventListener.length,"
+            " FormData.name, FormData.length]; })()") == ["get value", 0, True, True, "addEventListener", 2,
+                                                         "FormData", 0]
+        # FormData still behaves as the native one
+        assert await page.evaluate(
+            "(() => { const f = document.getElementById('payform'); const d = new FormData(f);"
+            " class Sub extends FormData {} const s = new Sub(f);"
+            " let threw = false; try { FormData(f); } catch (e) { threw = e instanceof TypeError; }"
+            " return [d instanceof FormData, d.constructor === FormData, Object.getPrototypeOf(d) === FormData.prototype,"
+            " d.has('cardnumber'), s instanceof Sub, s instanceof FormData, threw,"
+            " Object.getOwnPropertyDescriptor(FormData, 'prototype').writable,"
+            " Object.getOwnPropertyDescriptor(window, 'FormData').enumerable]; })()") \
+            == [True, True, True, True, True, True, True, False, False]
+        ours = await page.evaluate("Object.keys(window).filter(k => k.startsWith('__') "
+                                   "&& !k.startsWith('__playwright') && !k.startsWith('__pw'))")
+        assert ours == []
+        assert await page.evaluate(f"Object.getOwnPropertyNames(window).includes({reads.binding!r})") is False
+        assert await page.evaluate("['prepareStackTrace' in Error, Error.stackTraceLimit]") == [False, 10]
+        await browser.close()
+
+
+async def _probe_page(url, fn, route_https=False):
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch()
+        try:
+            ctx = await browser.new_context(viewport={"width": 1280, "height": 900})
+            if route_https:  # provider frames: never fetch the real hosts
+                await ctx.route(lambda u: u.startswith("https://"),
+                                lambda route: route.fulfill(status=200, content_type="text/html", body="<p>frame</p>"))
+            page = await ctx.new_page()
+            await page.goto(url)
+            cdp = await ctx.new_cdp_session(page)
+            frame_id = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]["id"]
+            out = await fn(cdp, frame_id)
+            scroll = await page.evaluate("[scrollX, scrollY]")
+            return out, scroll
+        finally:
+            await browser.close()
+
+
+@requires_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,by", [("/place-order-overlay", "div#fx-layer.skim.layer"),
+                                     ("/place-order-ghost", "div#ghost")])
+async def test_place_order_cover_detects_overlay(site_server, path, by):
+    from mandacaru.src.scanner.card_read import place_order_cover
+
+    out, scroll = await _probe_page(f"{site_server}{path}", lambda cdp, f: place_order_cover(cdp, f, "#place_order"))
+    assert out["covered"] is True and out["by"] == by
+    assert isinstance(out["point"], list) and len(out["point"]) == 2
+    assert scroll == [0, 0]
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_place_order_cover_clear_button(site_server):
+    from mandacaru.src.scanner.card_read import place_order_cover
+
+    async def probe(cdp, frame_id):
+        return [await place_order_cover(cdp, frame_id, sel)
+                for sel in ("#place_order", "#no-such-button", "button[name='x\"]); alert(1); (\"']")]
+    (clear, missing, odd), scroll = await _probe_page(f"{site_server}/card-read-skim", probe)
+    assert clear["covered"] is False and clear["by"] == ""
+    x, y = clear["point"]
+    assert 0 < x < 1280 and 0 < y < 900
+    assert missing == odd == {"point": None, "covered": False, "by": ""}
+    assert scroll == [0, 0]
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_place_order_cover_offscreen_button(site_server):
+    import _support
+
+    from mandacaru.src.scanner.card_read import place_order_cover
+
+    _support.DYNAMIC_PAGES["/place-order-far"] = ("<html><body><div style='height:3000px'>spacer</div>"
+                                                  "<button id='place_order'>Place order</button></body></html>")
+    out, scroll = await _probe_page(f"{site_server}/place-order-far",
+                                    lambda cdp, f: place_order_cover(cdp, f, "#place_order"))
+    assert out == {"point": None, "covered": False, "by": "offscreen"} and scroll == [0, 0]
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_checkout_snapshot_counts_hidden_provider_frame(site_server):
+    from mandacaru.src.scanner.card_read import checkout_snapshot
+
+    out, _ = await _probe_page(f"{site_server}/checkout-frames", checkout_snapshot, route_https=True)
+    assert out == {"card_inputs": 1, "provider_frames": [
+        {"host": "js.stripe.com", "visible": False},
+        {"host": "www.paypal.com", "visible": True},
+        {"host": "m.stripe.network", "visible": False}]}

@@ -209,6 +209,14 @@ WP_PAGES = {
                    + "</body></html>"),
 }
 
+# card_read.py: a served card number input in its own form, and the store's inline jQuery-shaped reader
+_PAY_FORM = ("<form id='payform' action='#' onsubmit='return false'>"
+             "<label>Card number <input id='cardnum' name='cardnumber' autocomplete='cc-number'></label></form>")
+_STORE_READ = ("<script>\n(function () {\n"
+               "  var $ = function (sel) { var el = document.querySelector(sel);\n"
+               "    return { val: function () { return el.value; } }; };\n"
+               "  setInterval(function () { $('#cardnum').val(); }, 50);\n})();\n</script>")
+
 CARD_PAGES = {
     # the store's own script builds a card form (detached, then attached: one insertion)
     "/card-store": _checkout("<script src='/js/form.js'></script>"),
@@ -288,8 +296,36 @@ CARD_PAGES = {
     "/card-handler-copy-sx": ("<html><head><meta charset='utf-8'><title>Checkout</title></head><body><h1>Checkout</h1>"
                               f"<script>{_STOCK_LOADER_SX}</script>"
                               + _load_script("http://localhost:{port}/handler-copy-sx.js") + "</body></html>"),
+    # ---- card-number reads (card_read.py): a served card input in its own form ----
+    # a cross-site script's timer reads the card input's value
+    "/card-read-skim": _checkout(_load_script("http://localhost:{port}/read.js"), extra=_PAY_FORM),
+    # the store's own served inline, jQuery-shaped code reads it on a timer
+    "/card-read-store": _checkout(_STORE_READ, extra=_PAY_FORM).replace("<head>", "<head><meta charset='utf-8'>"),
+    # a cross-site script listens to keyup on the card input and builds FormData from its form
+    "/card-read-listen": _checkout(_load_script("http://localhost:{port}/listen.js"), extra=_PAY_FORM),
+    # ---- the Place Order cover check and the checkout snapshot (card_read.py) ----
+    # a transparent full-viewport layer over everything, Place Order included
+    "/place-order-overlay": _checkout("", extra="<div id='fx-layer' class='skim layer' style='position:fixed;top:0;"
+                                                "left:0;width:100vw;height:100vh;z-index:999999;"
+                                                "background:rgba(0,0,0,0.01)'></div>"),
+    # the same layer letting clicks through (pointer-events:none): only the z-index scan sees it
+    "/place-order-ghost": _checkout("", extra="<div id='ghost' style='position:fixed;top:0;left:0;width:100vw;"
+                                              "height:100vh;z-index:150;pointer-events:none'></div>"),
+    # payment provider frames: hidden, visible, hidden through an ancestor's opacity; plus a
+    # same-site frame and another site's frame, which are not providers
+    "/checkout-frames": _checkout("", extra=_PAY_FORM
+                                  + "<iframe src='https://js.stripe.com/v3/inner.html' style='display:none'></iframe>"
+                                  "<iframe src='https://www.paypal.com/smart/buttons' width='300' height='100'></iframe>"
+                                  "<div style='opacity:0'><iframe src='https://m.stripe.network/inner.html' width='300'"
+                                  " height='100'></iframe></div>"
+                                  "<iframe src='/about' width='300' height='100'></iframe>"
+                                  "<iframe src='https://evil.example/stripe.com/' width='300' height='100'></iframe>"),
 }
 CARD_SCRIPTS = {
+    "/read.js": ("setInterval(function () {\n"
+                 "  var v = document.getElementById('cardnum').value; window.readLength = v.length;\n}, 50);\n"),
+    "/listen.js": ("document.getElementById('cardnum').addEventListener('keyup', function () {});\n"
+                   "setInterval(function () { new FormData(document.getElementById('payform')); }, 50);\n"),
     "/eval-copy.js": f"setTimeout(function () {{ eval({json.dumps(_SERVED_SX)}); }}, 50);\n",
     "/handler-copy-sx.js": _handler_copy(_STOCK_LOADER_SX),
     "/js/form.js": ("var f = document.createElement('form'); var i = document.createElement('input');\n"
