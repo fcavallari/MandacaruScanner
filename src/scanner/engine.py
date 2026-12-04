@@ -21,9 +21,10 @@ from .static_analyzer import StaticAnalyst, SIGNATURE_MECHANISMS, MAX_CONTENT_CH
 from .artifacts import ArtifactManager
 from .behavior import BehaviorRecorder
 from .card_match import card_hits
-from .card_read import CardReadWatcher
+from .card_read import CardReadWatcher, summarize_reads
 from .card_watch import CARD_SELECTOR, CardWatcher, summarize as summarize_card_inputs
 from .checkout_gate import CheckoutGate
+from .checkout_scripts import script_list
 from .eval_capture import EvalCapture
 from .snippets import cut_snippet
 from .yara_scan import YARA_MECHANISM, ScriptCollector, load_rules, scan_buffers, MAX_BUFFER_BYTES, MAX_FRAMES
@@ -388,7 +389,11 @@ class MandacaruEngine:
         BehaviorRecorder, goto loads driver.checkout_url, driver.exercise(page, cdp, gate,
         main_frame_id) runs after the settle, the click probe is skipped, and
         metadata["checkout_requests"] holds the gate's requests reduced to card_match.card_hits
-        plus counts (never a body). The context closes before gate.close().
+        plus counts (never a body). metadata["card_reads"] is card_read.summarize_reads of the
+        watcher's events (record["card_reads_incomplete"] when some were dropped), and
+        metadata["checkout_scripts"] / ["checkout_scripts_more"] are checkout_scripts.script_list
+        of the tracer's records with the collected bodies' hashes (driver.method_from marks the
+        records after the first method selection). The context closes before gate.close().
         """
         profile = PROFILES[profile_name]
         result = ScanResult(target_url=target_url)
@@ -673,6 +678,7 @@ class MandacaruEngine:
             # The checkout run's own steps, on the settled page and before the analysis half.
             if driver is not None and gate is not None and not page.is_closed():
                 driver.landing_status = main_status
+                driver.tracer = tracer  # its record count marks the scripts loaded after a method was chosen
                 try:
                     await driver.exercise(page, cdp, gate, main_frame_id)
                 except BROWSER_ERRORS as e:
@@ -800,8 +806,22 @@ class MandacaruEngine:
                 "hits": hits, "hits_more": more, "requests": len(gate.requests), "dropped": gate.dropped,
                 "blocked_after_arm": len(gate.failed_after_arm),
             }
+            if driver.record.get("guard") is not None:  # the count at the context's end, as above
+                driver.record["guard"]["blocked_after_arm"] = len(gate.failed_after_arm)
 
         served_url = str(served_resp.url) if served_resp is not None else final_url
+        if driver is not None and gate is not None and reads is not None:
+            # Who read the typed card number, judged against the checkout page as served.
+            card_reads = summarize_reads(reads.events, driver.store_host, served_url, served,
+                                         evals.positions_at(served_url), cards_charset, dropped=reads.dropped)
+            result.metadata["card_reads"] = card_reads
+            if card_reads["dropped"] > 0:
+                driver.record["card_reads_incomplete"] = True  # some reads weren't kept: not fully checked
+            # The checkout's scripts with their body hashes: the bodies exist only here, never in the result.
+            entries, left_out = script_list(tracer.records if tracer else [], scripts.scripts if scripts else [],
+                                            driver.store_host, served_url, driver.method_from)
+            result.metadata["checkout_scripts"] = entries
+            result.metadata["checkout_scripts_more"] = left_out
         if scripts and scripts.flagged:
             # Scripts the CDN refused as malware on the visitor's behalf (no body to scan).
             result.metadata["flagged_scripts"] = list(scripts.flagged)

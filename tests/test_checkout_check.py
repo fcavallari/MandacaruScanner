@@ -1,10 +1,12 @@
-"""The checkout test run's driver (checkout_check.py), from the cart to the loaded checkout.
+"""The checkout test run's driver (checkout_check.py): from the cart to Place Order.
 
 The browser tests run the engine's whole `_scan_in_context` with `LoadOptions(site=True,
 checkout=CheckoutDriver(...))` against `checkout_server`, in full Chromium (`BROWSER_CHANNEL=chromium`,
-the shipped build's out-of-process iframes), and skip when it can't launch. The server's request log
-is the ground truth for what was requested. No test here arms the gate or clicks (Task 8).
+the shipped build's out-of-process iframes), and skip when it can't launch. One test runs the guard
+under the default build too. The server's request log is the ground truth for what was requested,
+and its per-method order counter (`order_hits()`, module-scoped) must stay empty in every test.
 """
+import json
 import time
 
 import pytest
@@ -12,18 +14,39 @@ import pytest
 from _support import _site_engine, checkout_server  # noqa: F401
 
 CARD = "5555555555554444"
+FILLED = ["billing_first_name", "billing_last_name", "billing_address_1", "billing_city", "billing_postcode",
+          "billing_phone", "email", "card_number", "card_expiry", "card_cvc", "terms"]
+BLOCK_FILLED = ["billing_first_name", "shipping_first_name", "billing_last_name", "shipping_last_name",
+                "shipping_address_1", "shipping_city", "shipping_postcode", "shipping_phone", "email",
+                "card_number", "card_expiry", "card_cvc", "terms"]
 
 
-async def _run(server, flavour, tmp_path, monkeypatch, engine=None, driver=None, deadline_s=60.0):
-    """One checkout load of `flavour` through the engine. Returns (result, driver)."""
+async def _run(server, flavour, tmp_path, monkeypatch, engine=None, driver=None, deadline_s=60.0, skim=None,
+               channel="chromium", click_wait_s=1.5):
+    """One checkout load of `flavour` through the engine. Returns (result, driver). `skim` adds
+    `?skim=<name>` to the checkout URL the driver found; `channel` None runs the default build."""
     from playwright.async_api import Error as PlaywrightError
+    from mandacaru.src.scanner import checkout_check
     from mandacaru.src.scanner.checkout_check import CheckoutDriver
     from mandacaru.src.scanner.engine import LoadOptions
 
-    monkeypatch.setenv("BROWSER_CHANNEL", "chromium")
+    if channel:
+        monkeypatch.setenv("BROWSER_CHANNEL", channel)
+    else:
+        monkeypatch.delenv("BROWSER_CHANNEL", raising=False)
+    monkeypatch.setattr(checkout_check, "CLICK_WAIT_S", click_wait_s, raising=False)
     engine = engine or _site_engine(tmp_path)
     root = server.root(flavour)
-    driver = driver or CheckoutDriver(root, "127.0.0.1", CARD, time.monotonic() + deadline_s)
+
+    class Skim(CheckoutDriver):
+        async def prepare(self, ctx):
+            ok = await super().prepare(ctx)
+            if ok and skim:
+                self.checkout_url += "?skim=" + skim
+                self.record["checkout_url"] = self.checkout_url
+            return ok
+
+    driver = driver or Skim(root, "127.0.0.1", CARD, time.monotonic() + deadline_s)
     launched = False
     try:
         async with engine.browser_session() as (browser, _proxy):
@@ -33,9 +56,22 @@ async def _run(server, flavour, tmp_path, monkeypatch, engine=None, driver=None,
                 options=LoadOptions(site=True, shot_dir="pages/9/checkout", full_page=False, checkout=driver))
     except PlaywrightError as exc:
         if not launched:
-            pytest.skip(f"full Chromium can't launch: {str(exc)[:200]}")
+            pytest.skip(f"the browser can't launch: {str(exc)[:200]}")
         raise
     return result, driver
+
+
+def _provider_localhost(monkeypatch):
+    """The checkout snapshot counts the fixture's localhost frame as a payment provider's.
+    card_match's request classes are untouched: localhost stays "other" there."""
+    from mandacaru.src.scanner import card_read
+
+    real = card_read.is_payment_provider_host
+    monkeypatch.setattr(card_read, "is_payment_provider_host", lambda host: host == "localhost" or real(host))
+
+
+def _collected(server, since):
+    return server.collected[since:]
 
 
 def _steps(record):
@@ -58,16 +94,17 @@ async def test_reaches_block_checkout_with_one_cart_item(checkout_server, tmp_pa
     record = r.metadata["checkout"]
     assert record is driver.record
     assert record["kind"] == "block" and record["stopped"] is None
-    assert _steps(record) == [("product", True), ("cart", True), ("checkout", True)]
+    assert _steps(record) == [("product", True), ("cart", True), ("checkout", True), ("methods", True),
+                              ("fill", True), ("guard", True), ("click", True)]
     assert record["product"] == {"name": "Test Mug", "price": "500"}
-    assert record["card_last4"] == "4444" and record["clicked"] is False and record["filled"] == []
+    assert record["card_last4"] == "4444" and record["clicked"] is True and record["filled"] == BLOCK_FILLED
     assert [a["set"] for a in _adds(checkout_server, "block")] == [True]  # the cookie was set exactly once
     assert r.final_url == f"{checkout_server.base}/block/checkout/"
     assert "checkout_prepare_only" not in r.metadata
     assert "click_probe" not in r.metadata  # no click probe on a checkout run
     # The gate recorded the page's own requests (the cart batch POST); no bodies are stored.
     reqs = r.metadata["checkout_requests"]
-    assert reqs["requests"] >= 2 and reqs["dropped"] == 0 and reqs["blocked_after_arm"] == 0
+    assert reqs["requests"] >= 2 and reqs["dropped"] == 0 and reqs["blocked_after_arm"] >= 1
     assert reqs["hits"] == [] and reqs["hits_more"] == 0
     assert set(reqs) == {"hits", "hits_more", "requests", "dropped", "blocked_after_arm"}
     # The card-read hooks' binding round trip is in the seal's warm-up: no stage on a clean page.
@@ -80,7 +117,7 @@ async def test_reaches_classic_checkout(checkout_server, tmp_path, monkeypatch):
     r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch)
     record = r.metadata["checkout"]
     assert record["kind"] == "classic" and record["stopped"] is None
-    assert _steps(record) == [("product", True), ("cart", True), ("checkout", True)]
+    assert _steps(record)[:3] == [("product", True), ("cart", True), ("checkout", True)]
     assert record["checkout_url"] == f"{checkout_server.base}/classic/checkout/"
     assert r.metadata["card_inputs"]["present"] == 3  # the phase-1 checks ran on the checkout page
     assert r.metadata["eval_stages"] == []
@@ -227,6 +264,243 @@ async def test_survey_load_without_a_driver_is_unchanged(checkout_server, tmp_pa
     assert r.metadata["woocommerce"] is True
 
 
+# ---------- browser: methods, form, guard and click (Task 8) ----------
+
+def _no_card_in(metadata):
+    """The full test number is nowhere in what the load stores."""
+    text = json.dumps(metadata, default=str)
+    return CARD not in text and " ".join([CARD[i:i + 4] for i in range(0, 16, 4)]) not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flavour", ["classic", "block"])
+async def test_guard_holds_order_endpoint_never_reached(checkout_server, tmp_path, monkeypatch, flavour):
+    from mandacaru.src.scanner.checkout_check import CLICK_WAIT_S
+
+    assert CLICK_WAIT_S == 5.0  # the spec's wait after the click
+    adds = len(_adds(checkout_server, flavour))
+    r, _ = await _run(checkout_server, flavour, tmp_path, monkeypatch, click_wait_s=CLICK_WAIT_S)
+    record = r.metadata["checkout"]
+    assert record["stopped"] is None and record["kind"] == flavour
+    assert _steps(record) == [("product", True), ("cart", True), ("checkout", True), ("methods", True),
+                              ("fill", True), ("guard", True), ("click", True)]
+    assert record["methods"] == ["cod", "testcard"] and record["method"] == "testcard"
+    assert record["filled"] == (FILLED if flavour == "classic" else BLOCK_FILLED)
+    assert record["card_typed"] is True
+    assert [s["after"] for s in record["snapshots"]] == ["load", "cod", "testcard", "click"]
+    assert all(s["card_inputs"] == 3 and s["provider_frames"] == [] for s in record["snapshots"])
+    assert record["guard"]["confirmed"] is True and record["guard"]["blocked_after_arm"] >= 1
+    assert record["guard"]["blocked_after_arm"] == r.metadata["checkout_requests"]["blocked_after_arm"]
+    assert record["cover"] == {"point": record["cover"]["point"], "covered": False, "by": ""}
+    assert record["cover"]["point"] is not None
+    assert record["clicked"] is True and record["order_request_failed"] is True
+    assert record["not_clicked"] is None and record["no_submit"] is False
+    assert checkout_server.order_hits() == {}  # zero requests of ANY method at the order endpoints
+    assert len(_adds(checkout_server, flavour)) == adds + 1  # nothing after prepare added to the cart again
+    assert r.metadata["checkout_requests"]["hits"] == []  # the order request itself is the store's own route
+    assert r.metadata["card_reads"]["dropped"] == 0 and "card_reads_incomplete" not in record
+    assert all(read["owner"] != "unknown" for read in r.metadata["card_reads"]["reads"])
+    assert r.metadata["checkout_scripts"] == [] and r.metadata["checkout_scripts_more"] == 0  # inline only
+    assert r.metadata["eval_stages"] == []  # the driver ran nothing in the page's main world
+    assert _no_card_in(r.metadata)
+
+
+@pytest.mark.asyncio
+async def test_guard_holds_under_the_default_build(checkout_server, tmp_path, monkeypatch):
+    """The same run in the default build (chrome-headless-shell, no BROWSER_CHANNEL): the gate still
+    confirms, the click happens and the order endpoint sees nothing."""
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, channel=None, click_wait_s=5.0)
+    record = r.metadata["checkout"]
+    assert record["guard"] == {"confirmed": True, "blocked_after_arm": record["guard"]["blocked_after_arm"]}
+    assert record["clicked"] is True and record["order_request_failed"] is True and record["no_submit"] is False
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_counterfeit_form_after_method_overlay_and_post(checkout_server, tmp_path, monkeypatch):
+    _provider_localhost(monkeypatch)
+    since = len(checkout_server.collected)
+    r, _ = await _run(checkout_server, "provider", tmp_path, monkeypatch, skim="fakeform")
+    record = r.metadata["checkout"]
+    assert record["methods"] == ["cod", "woocommerce_payments"] and record["method"] == "woocommerce_payments"
+    load, _cod, chosen = record["snapshots"][:3]
+    assert load["card_inputs"] == 0 and load["provider_frames"] == [{"host": "localhost", "visible": False}]
+    assert chosen["after"] == "woocommerce_payments" and chosen["card_inputs"] > 0
+    assert chosen["provider_frames"] == [{"host": "localhost", "visible": False}]  # the skimmer hid it
+    assert record["card_typed"] is True  # into the skimmer's own inputs, in the top document
+    assert record["cover"]["covered"] is True and record["cover"]["by"].startswith("div#fx-cover")
+    assert record["clicked"] is True and record["order_request_failed"] is True  # its layer passed the click on
+    hits = r.metadata["checkout_requests"]["hits"]
+    assert any(h["class"] == "other" and h["encoding"] == "plain" and h["host"] == "localhost" for h in hits)
+    assert {h["phase"] for h in hits} == {"before", "after"}  # on blur, then on its layer's click (failed)
+    assert any(read["owner"] == "unknown" for read in r.metadata["card_reads"]["reads"])
+    assert [c["query"] for c in _collected(checkout_server, since)] == [""]  # the POST after arming never left
+    assert checkout_server.order_hits() == {}
+    assert _no_card_in(r.metadata)
+
+
+@pytest.mark.asyncio
+async def test_blur_send_before_arming_is_still_seen(checkout_server, tmp_path, monkeypatch):
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="blur")
+    hits = r.metadata["checkout_requests"]["hits"]
+    assert len(hits) == 1 and hits[0]["phase"] == "before" and hits[0]["class"] == "other"
+    assert hits[0]["method"] == "POST" and hits[0]["url"] == f"{checkout_server.cross}/collect?k=blur"
+    assert "4444" in hits[0]["snippet"]["text"] and CARD not in json.dumps(hits)
+    vias = {read["via"] for read in r.metadata["card_reads"]["reads"] if read["owner"] == "unknown"}
+    assert "value" in vias
+    entry = next(e for e in r.metadata["checkout_scripts"] if e["url"].endswith("/skim/blur.js"))
+    assert entry["group"] == "other" and entry["label"] == "unknown" and entry["after_method"] is False
+    assert entry["sha256"] and len(entry["sha256"]) == 64
+    assert r.metadata["checkout"]["clicked"] is True and checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_xor_send_only_card_read_fires(checkout_server, tmp_path, monkeypatch):
+    since = len(checkout_server.collected)
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="xor")
+    assert r.metadata["checkout_requests"]["hits"] == []
+    assert any(c["query"] == "k=xor" for c in _collected(checkout_server, since))  # it did send, encoded
+    unknown = [read for read in r.metadata["card_reads"]["reads"] if read["owner"] == "unknown"]
+    assert any(read["via"] == "value" and read["first_unknown"].endswith("/skim/xor.js") for read in unknown)
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_send_to_store_admin_ajax_is_store_other(checkout_server, tmp_path, monkeypatch):
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="self")
+    hits = r.metadata["checkout_requests"]["hits"]
+    assert [(h["class"], h["url"]) for h in hits] == [("store_other", f"{checkout_server.base}/wp-admin/admin-ajax.php")]
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_clean_checkout_with_gtm_and_klaviyo_shaped_scripts(checkout_server, tmp_path, monkeypatch):
+    since = len(checkout_server.collected)
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="clean")
+    record = r.metadata["checkout"]
+    assert r.metadata["checkout_requests"]["hits"] == []
+    assert all(read["owner"] != "unknown" for read in r.metadata["card_reads"]["reads"])
+    assert record["cover"]["covered"] is False and record["clicked"] is True
+    assert record["order_request_failed"] is True
+    sent = [c["query"] for c in _collected(checkout_server, since)]
+    assert "klaviyo=identify" in sent and any("en=page_view" in q for q in sent)  # the vendors' own sends ran
+    urls = {e["url"].split("?")[0]: e for e in r.metadata["checkout_scripts"]}
+    assert set(urls) == {f"{checkout_server.cross}/skim/gtm.js", f"{checkout_server.cross}/skim/klaviyo.js"}
+    assert all(e["loaded_by"] == "inline" for e in urls.values())
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_terms_box_is_ticked_before_click(checkout_server, tmp_path, monkeypatch):
+    """The submit needs #terms, and Place Order sits below the fold: the driver scrolls it into view."""
+    r, _ = await _run(checkout_server, "terms", tmp_path, monkeypatch)
+    record = r.metadata["checkout"]
+    assert "terms" in record["filled"]
+    assert record["cover"]["point"] is not None  # found again after scrolling it into view
+    assert record["clicked"] is True and record["order_request_failed"] is True and record["no_submit"] is False
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_disabled_button_reports_no_submit(checkout_server, tmp_path, monkeypatch):
+    r, _ = await _run(checkout_server, "disabled", tmp_path, monkeypatch)
+    record = r.metadata["checkout"]
+    assert record["not_clicked"] == "disabled" and record["clicked"] is False
+    assert record["no_submit"] is True and record["order_request_failed"] is False
+    assert ("click", False) in _steps(record)
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_totals_update_put_override_is_not_an_order(checkout_server, tmp_path, monkeypatch):
+    r, _ = await _run(checkout_server, "override", tmp_path, monkeypatch)
+    record = r.metadata["checkout"]
+    assert record["clicked"] is True
+    assert record["guard"]["blocked_after_arm"] >= 1  # the overridden POST was failed after arming
+    assert record["order_request_failed"] is False and record["no_submit"] is True
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_provider_iframe_only_types_no_card(checkout_server, tmp_path, monkeypatch):
+    _provider_localhost(monkeypatch)
+    r, _ = await _run(checkout_server, "provider", tmp_path, monkeypatch)
+    record = r.metadata["checkout"]
+    assert record["method"] == "woocommerce_payments"  # the method whose box shows a provider frame
+    snaps = {s["after"]: s for s in record["snapshots"]}
+    assert snaps["woocommerce_payments"]["provider_frames"] == [{"host": "localhost", "visible": True}]
+    assert snaps["cod"]["provider_frames"] == [{"host": "localhost", "visible": False}]
+    assert record["card_typed"] is False
+    assert not any(f.startswith("card_") for f in record["filled"])
+    assert not any(q["path"] == "/frame-typed" for q in checkout_server.requests(host="localhost"))
+    assert record["clicked"] is True and record["order_request_failed"] is True
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_payment_list_rerendered_methods_tried_once_each(checkout_server, tmp_path, monkeypatch):
+    before = len([q for q in checkout_server.requests("rerender") if "update_order_review" in q["query"]])
+    r, _ = await _run(checkout_server, "rerender", tmp_path, monkeypatch)
+    record = r.metadata["checkout"]
+    assert record["methods"] == ["cod", "bacs", "cheque", "testcard", "m5"]  # at most 5, each once
+    assert record["method"] == "testcard" and record["card_typed"] is True
+    reviews = [q for q in checkout_server.requests("rerender") if "update_order_review" in q["query"]]
+    assert len(reviews) - before >= 5  # the list really was re-rendered between selections
+    assert record["clicked"] is True and record["order_request_failed"] is True
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_gate_never_clicks(checkout_server, tmp_path, monkeypatch):
+    from mandacaru.src.scanner.checkout_gate import CheckoutGate
+
+    monkeypatch.setattr(CheckoutGate, "confirmed", property(lambda self: False))
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch)
+    record = r.metadata["checkout"]
+    assert record["not_clicked"] == "guard" and record["clicked"] is False
+    assert record["guard"] == {"confirmed": False, "blocked_after_arm": 0}
+    assert record["no_submit"] is False and record["cover"] is None
+    assert ("guard", False) in _steps(record) and ("click", True) not in _steps(record)
+    assert not any("wc-ajax=checkout" in q["query"] for q in checkout_server.requests("classic")
+                   if q["method"] != "GET")
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_gate_lost_after_arming_never_clicks(checkout_server, tmp_path, monkeypatch):
+    """confirmed is read again after arm(), just before the click."""
+    from mandacaru.src.scanner.checkout_gate import CheckoutGate
+
+    real = CheckoutGate.confirmed.fget
+    monkeypatch.setattr(CheckoutGate, "confirmed", property(lambda self: real(self) and not self.armed))
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch)
+    record = r.metadata["checkout"]
+    assert ("guard", True) in _steps(record)  # it was armed
+    assert record["not_clicked"] == "guard" and record["clicked"] is False and record["no_submit"] is False
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_store_leaving_its_site_stops_before_filling(checkout_server, tmp_path, monkeypatch):
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="leave")
+    record = r.metadata["checkout"]
+    assert record["stopped"] == "no_checkout"
+    assert any(s["why"] == "the page left the store's site" for s in record["steps"])
+    assert record["filled"] == [] and record["card_typed"] is False
+    assert record["clicked"] is False and record["guard"] is None
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_frame_over_place_order_is_never_clicked(checkout_server, tmp_path, monkeypatch):
+    """A cross-site iframe on Place Order would take the click: no click into another site's frame."""
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="framecover")
+    record = r.metadata["checkout"]
+    assert record["cover"]["covered"] is True and record["cover"]["by"].startswith("iframe")
+    assert record["not_clicked"] == "frame" and record["clicked"] is False
+    assert checkout_server.order_hits() == {}
+
+
 # ---------- no browser ----------
 
 @pytest.mark.asyncio
@@ -287,3 +561,49 @@ async def test_allowed_keeps_to_the_store_and_its_port():
 
     driver.host_allowed = deny
     assert not await driver._allowed("https://shop.example/checkout/")
+
+
+def test_order_requests_are_the_two_order_routes_posted_without_override():
+    from mandacaru.src.scanner.checkout_check import is_order_request
+    from mandacaru.src.scanner.checkout_gate import GateRequest
+
+    def req(url, method="POST", override=None):
+        return GateRequest(url=url, method=method, body=b"", phase="after", target="page", resource_type="Fetch",
+                           method_override=override)
+
+    shop = "shop.example"
+    assert is_order_request(req("https://shop.example/?wc-ajax=checkout"), shop)
+    assert is_order_request(req("https://www.shop.example/sub/?wc-ajax=checkout&x=1"), shop)
+    assert is_order_request(req("https://shop.example/wp-json/wc/store/v1/checkout"), shop)
+    assert is_order_request(req("https://shop.example/blog/wp-json/wc/store/v1/checkout/?_locale=user"), shop)
+    assert is_order_request(req("https://shop.example/?rest_route=/wc/store/v1/checkout"), shop)
+    assert is_order_request(req("https://shop.example/?rest_route=%2Fwc%2Fstore%2Fv1%2Fcheckout"), shop)
+    assert not is_order_request(req("https://shop.example/wp-json/wc/store/v1/checkout", override="PUT"), shop)
+    assert not is_order_request(req("https://shop.example/?wc-ajax=checkout", method="GET"), shop)
+    assert not is_order_request(req("https://shop.example/?wc-ajax=update_order_review"), shop)
+    assert not is_order_request(req("https://shop.example/wp-json/wc/store/v1/checkoutX"), shop)
+    assert not is_order_request(req("https://shop.example/wp-json/wc/store/v1/batch"), shop)
+    assert not is_order_request(req("https://evil.example/?wc-ajax=checkout"), shop)
+    assert not is_order_request(req("not a url"), shop)
+
+
+def test_card_field_roles_and_values():
+    from mandacaru.src.scanner.checkout_check import card_role, card_value
+
+    assert card_role("cc-number", "", "") == "card_number"
+    assert card_role("off cc-exp", "", "") == "card_expiry"
+    assert card_role("cc-exp-month", "", "") == "card_exp_month"
+    assert card_role("CC-EXP-YEAR", "", "") == "card_exp_year"
+    assert card_role("cc-csc", "", "") == "card_cvc"
+    assert card_role("", "wc-gateway-card-cvc", "") == "card_cvc"
+    assert card_role("", "", "card_exp_month") == "card_exp_month"
+    assert card_role("", "expiry", "") == "card_expiry"
+    assert card_role("", "cardnumber", "") == "card_number"
+    assert card_role("", "coupon_code", "") is None
+    for card in ("5555555555554444", "4000056655665556", "6011111111111117", "5200828282828210"):
+        assert card_value("card_number", card) == card
+    assert card_value("card_number", "4111111111111111") is None  # never a card outside the published list
+    assert card_value("card_number", "4242424242424242") is None
+    assert card_value("card_expiry", CARD) == "12 / 34"
+    assert card_value("card_exp_month", CARD) == "12" and card_value("card_exp_year", CARD) == "2034"
+    assert card_value("card_cvc", CARD) == "123"
