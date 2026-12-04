@@ -14,8 +14,11 @@ from .models import ScanResult
 from .challenge import VENDORS
 from .profiles import PROFILES
 from .script_trace import MAX_URL_CHARS  # 300, the external-scripts rule
+from .checkout_check import STOP_REASONS
+from .checkout_scripts import compare, order
 from .code_origin import KNOWN_VENDORS
-from .site_findings import (Load, build_blocks_and_overflow, cap_findings, card_insertions, ended_off_site, own_score,
+from .site_findings import (CARD_READS_INCOMPLETE, CHECKOUT_KINDS, CHECKOUT_PROFILE, NO_SUBMIT, NOT_CLICKED, Load,
+                            build_blocks_and_overflow, cap_findings, card_insertions, ended_off_site, own_score,
                             usable_load)
 from .site_identity import on_site, same_domain
 
@@ -43,7 +46,20 @@ COULDNT_CHECK = {
 }
 
 
+# The checkout test run's skip lines (global constraints), by woo.version_allows_checkout's reason.
+VERSION_SKIP = {
+    "old_version": "Skipped: this check runs on WooCommerce 10.8 or later",
+    "no_version": "Skipped: couldn't read the WooCommerce version",
+}
+NO_CARD_THEFT = "No card theft was seen under these conditions."
+
 NOTE_YARA_BUDGET = "Some page content was too large to check in full for malware patterns"
+
+
+def survey_loads(loads: List[Load]) -> List[Load]:
+    """The survey's own page loads: the checkout test run's load is reported in its own section,
+    never as a page and never in a "not checked" count."""
+    return [l for l in loads if l.profile != CHECKOUT_PROFILE]
 
 
 def _yara_cut(load: Load) -> bool:
@@ -115,7 +131,7 @@ def external_scripts(loads: List[Load], site_host: str, blocks: List[dict]) -> d
     site's, so those loads are skipped, and so are loads that were not checked or that ended
     on another site (that page's scripts are not the site's either).
     """
-    usable = sorted((l for l in loads if usable_load(l) and not ended_off_site(l.result, site_host)),
+    usable = sorted((l for l in survey_loads(loads) if usable_load(l) and not ended_off_site(l.result, site_host)),
                     key=lambda l: l.page_index)
     profiles_by_page = {}  # type: Dict[str, set]
     for load in usable:
@@ -213,6 +229,7 @@ def site_verdict(blocks: List[dict], loads: List[Load], rules_loaded: bool, find
     ``cards_unchecked`` (a checked page's ``card_fields_unchecked``) keeps a would-be Clean
     verdict at Partly checked: unchecked must never read as Clean."""
     severities = [f.get("severity") for b in blocks for f in b.get("findings") or []]
+    loads = survey_loads(loads)
     not_checked = [l for l in loads if l.state == "not_checked"]
     homepage = [l for l in loads if l.page_index == 0]
     default = next((l for l in homepage if l.profile == "default"), None)
@@ -314,6 +331,7 @@ def _checkout_landing(page_url: str, page_loads: List[Load]) -> dict:
 
 def _checked(loads: List[Load], rules_count: int, probe: Optional[int], site_host: str,
              checkout: Optional[int] = None) -> dict:
+    loads = survey_loads(loads)
     by_page = {}  # type: Dict[int, List[Load]]
     for load in loads:
         by_page.setdefault(load.page_index, []).append(load)
@@ -363,6 +381,7 @@ def _checked(loads: List[Load], rules_count: int, probe: Optional[int], site_hos
 def challenge_summary(loads: List[Load]) -> Optional[dict]:
     """The bot-check alert: how many loads a CDN challenge kept out, whether the homepage was one,
     and the vendor most of them named (only a known name; the page supplied it). None if none."""
+    loads = survey_loads(loads)
     blocked = [l for l in loads if l.state == "not_checked" and l.reason == "challenge"]
     if not blocked:
         return None
@@ -376,10 +395,98 @@ def challenge_summary(loads: List[Load]) -> Optional[dict]:
     }
 
 
+def _finding_script_urls(blocks: List[dict]) -> set:
+    """Script URLs a finding names: a script location, the code that loaded it or what it loaded,
+    and the first outside frame of a card insertion or read."""
+    urls = _finding_urls(blocks)
+    for block in blocks:
+        for finding in block.get("findings") or []:
+            urls.update(u for u in finding.get("loaded_by") or [] if isinstance(u, str))
+            details = finding.get("details")
+            if isinstance(details, dict) and isinstance(details.get("first_unknown"), str) and details["first_unknown"]:
+                urls.add(details["first_unknown"])
+    return urls
+
+
+def _count_of(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def checkout_section(checkout: dict, loads: List[Load], blocks: List[dict]) -> dict:
+    """``report["checkout"]``: what the checkout test run did and saw.
+
+    ``checkout`` is the site engine's account of the run before it started: ``state``
+    (``skipped`` or ``not_woocommerce`` when the run never began, else None), ``why`` (a
+    ``woo.version_allows_checkout`` reason for ``skipped``) and ``version``
+    (``woocommerce_version``). Once the run began its state comes from its load (profile
+    ``checkout``): no result (the site budget cut it, or the browser failed) is ``not_finished``;
+    a ``STOP_REASONS`` stop (``checkout_prepare_only`` included) is ``stopped``; anything else
+    ``ran``. ``record`` is the driver's record without ``snapshots``; ``scripts`` the run's
+    ``checkout_scripts`` marked ``first`` by ``compare`` (the worker compares them with the last
+    run, Task 10), ``finding`` where a finding names them, then ``order``ed; ``scripts_raw`` the
+    run's own list, unmarked, to store for the next run's comparison. ``notes`` are the lines that
+    say why Place Order wasn't clicked or didn't submit and that the card-read check is
+    incomplete; ``summary`` is the no-theft line, only for a run that ran with no checkout finding.
+    """
+    state = checkout.get("state")
+    reason = VERSION_SKIP.get(checkout.get("why")) if state == "skipped" else None
+    run = next((l for l in loads if l.profile == CHECKOUT_PROFILE), None)
+    result = run.result if run is not None else None
+    meta = result.metadata if result is not None else {}
+    record = meta.get("checkout") if isinstance(meta.get("checkout"), dict) else None
+    if state is None:
+        stopped = record.get("stopped") if record is not None else None
+        if result is None:
+            state = "not_finished"
+        elif meta.get("checkout_prepare_only") or stopped:
+            state, reason = "stopped", STOP_REASONS.get(stopped) if isinstance(stopped, str) else None
+        else:
+            state = "ran"
+
+    raw = [e for e in meta.get("checkout_scripts") or [] if isinstance(e, dict)] if result is not None else []
+    tied = _finding_script_urls(blocks)
+    marked = [dict(e, finding=e.get("url") in tied) for e in compare(raw, None)[0]]
+    notes = []  # type: List[str]
+    if record is not None:
+        if record.get("not_clicked") in NOT_CLICKED:
+            notes.append(NOT_CLICKED[record["not_clicked"]])
+        if record.get("no_submit") is True:
+            notes.append(NO_SUBMIT)
+        if record.get("card_reads_incomplete") is True:
+            notes.append(CARD_READS_INCOMPLETE)
+    found = any(f.get("kind") in CHECKOUT_KINDS for b in blocks for f in b.get("findings") or [])
+    requests = meta.get("checkout_requests") if isinstance(meta.get("checkout_requests"), dict) else {}
+    typed = bool(record and record.get("card_typed") is True)
+    last4 = record.get("card_last4") if typed else None
+    return {
+        "requested": True,
+        "state": state,
+        "reason": reason,
+        "version": checkout.get("version") if isinstance(checkout.get("version"), dict) else None,
+        "record": {k: v for k, v in record.items() if k != "snapshots"} if record is not None else None,
+        "scripts": order(marked),
+        "scripts_more": _count_of(meta.get("checkout_scripts_more")),
+        "scripts_raw": raw,
+        "changes": None,
+        "compared_with": None,
+        "conditions": {
+            "visitor": "default",
+            "method": (record.get("method") or "") if record is not None else "",
+            "card_typed": typed,
+            "card_last4": last4 if isinstance(last4, str) else None,
+            "clicked": bool(record and record.get("clicked") is True),
+        },
+        "blocked_requests": _count_of(requests.get("blocked_after_arm")),
+        "notes": notes,
+        "summary": NO_CARD_THEFT if state == "ran" and not found else None,
+    }
+
+
 def build_report(entered_host: str, site_host: str, offsite_domain: Optional[str], loads: List[Load],
                  rules_count: int, blocked_hosts: List[str], notes: List[str],
-                 checkout_index: Optional[int] = None) -> dict:
-    """The site report stored in the result's metadata_json."""
+                 checkout_index: Optional[int] = None, checkout: Optional[dict] = None) -> dict:
+    """The site report stored in the result's metadata_json. ``checkout`` is the checkout test
+    run's account (``checkout_section``); None when the run wasn't requested."""
     blocks, blocks_more = build_blocks_and_overflow(loads, site_host, offsite_domain)
     blocks, emptied, findings_more_total = cap_findings(blocks)
     blocks_more += emptied
@@ -404,4 +511,5 @@ def build_report(entered_host: str, site_host: str, offsite_domain: Optional[str
         "blocked_hosts": list(dict.fromkeys(h[:253] for h in blocked_hosts if isinstance(h, str)))[:MAX_BLOCKED_HOSTS],
         "notes": list(notes),
         "challenge": challenge_summary(loads),  # a CDN bot check kept some loads out
+        "checkout": checkout_section(checkout, loads, blocks) if checkout is not None else None,
     }

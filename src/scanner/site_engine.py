@@ -13,16 +13,18 @@ import os
 import secrets
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
+from .card_match import TEST_CARDS
+from .checkout_check import CheckoutDriver
 from .engine import BROWSER_ERRORS, LoadOptions, MandacaruEngine
 from .models import ScanResult
 from .page_picker import pick_pages, probe_url
-from .site_findings import Load
+from .site_findings import CHECKOUT_PROFILE, Load
 from .site_identity import on_site, resolve_site_host
 from .site_report import build_report, classify_load
-from .woo import checkout_url
+from .woo import checkout_url, version_allows_checkout
 
 HOMEPAGE_PROFILES = ("default", "mobile-ios", "googlebot", "search-clicker")
 PAGE_PROFILES = ("default", "mobile-ios", "googlebot")
@@ -31,6 +33,9 @@ CHECKOUT_PROFILES = ("default",)
 
 NOTE_HTTP = "Checked over http"
 NOTE_OFFSITE = "No pages could be picked because the homepage left the site"
+
+# The checkout test run's own deadline, inside the site budget (global constraints).
+CHECKOUT_RUN_S = 90.0
 
 MAX_ERROR_CHARS = 256
 # After cancelling the loads still running at the deadline, how long to wait for their
@@ -128,6 +133,27 @@ class SiteScanner:
         self.grace_s = grace_s
         self.page_limit = page_limit
 
+    @staticmethod
+    def _checkout_gate(default: Optional[ScanResult], default_state: str,
+                       site_host: str) -> Tuple[dict, Optional[str]]:
+        """Whether the checkout run may start, from the default homepage load: ``(state, root)``.
+        ``state`` is the report's account before the run (``checkout_section``); ``root`` is the
+        store's post-redirect root (the landing's scheme, host and port, path ``/``), None when
+        the run must not start. A default load that wasn't checked says nothing about the store:
+        the run doesn't start and the report says it didn't finish."""
+        if default is None or default_state == "not_checked":
+            return {"state": "not_finished", "why": None, "version": None}, None
+        version = default.metadata.get("woocommerce_version")
+        version = version if isinstance(version, dict) else None
+        landing = default.final_url or ""
+        if default.metadata.get("woocommerce") is not True or not on_site(_host(landing), site_host):
+            return {"state": "not_woocommerce", "why": None, "version": version}, None
+        allowed, why = version_allows_checkout(version)
+        if not allowed:
+            return {"state": "skipped", "why": why, "version": version}, None
+        parts = urlsplit(landing)
+        return {"state": None, "why": None, "version": version}, urlunsplit((parts.scheme, parts.netloc, "/", "", ""))
+
     async def _load(self, browser, task_folder: str, job: _Job, sem: asyncio.Semaphore,
                     deadline: float) -> _Outcome:
         index, url, profile = job
@@ -144,12 +170,42 @@ class SiteScanner:
                 return None, _error(e) or "load_failed", _shot(task_folder, shot_dir, since)
             return result, None, _shot(task_folder, shot_dir, since)
 
+    async def _checkout_run(self, task_folder: str, index: int, root: str, site_host: str, card: str,
+                            guess: Optional[str], sem: asyncio.Semaphore, deadline: float,
+                            blocked: List[str]) -> Tuple[_Outcome, Optional[CheckoutDriver]]:
+        """The checkout test run: one job holding one semaphore slot, in a browser session of its
+        own (its own egress proxy and gate: an armed gate holds every context of its browser).
+        The driver's deadline is taken once the slot is held: at most CHECKOUT_RUN_S, never past
+        the site's. The session closes after the load (page and context, then the gate, inside
+        the load; then the browser and its proxy), also when the site budget cancels the job."""
+        async with sem:
+            if time.monotonic() >= deadline:
+                return (None, "budget", None), None
+            driver = CheckoutDriver(root, site_host, card, min(deadline, time.monotonic() + CHECKOUT_RUN_S),
+                                    checkout_url=guess)
+            shot_dir = os.path.join("pages", str(index), CHECKOUT_PROFILE)
+            options = LoadOptions(site=True, shot_dir=shot_dir, full_page=False, checkout=driver)
+            since = time.time()
+            try:
+                async with self.engine.browser_session() as (browser, proxy):
+                    try:
+                        result = await self.engine._scan_in_context(browser, root, "default", task_folder,
+                                                                    primary=False, options=options)
+                    finally:
+                        blocked.extend(proxy.blocked_hosts)
+            except BROWSER_ERRORS as e:
+                return (None, _error(e) or "load_failed", _shot(task_folder, shot_dir, since)), driver
+            return (result, None, _shot(task_folder, shot_dir, since)), driver
+
     async def _run(self, browser, task_folder: str, jobs: List[_Job], sem: asyncio.Semaphore,
-                   deadline: float) -> List[_Outcome]:
-        """Run the jobs under the semaphore until the deadline, then the grace period, then cancel."""
-        if not jobs:
+                   deadline: float, first: Optional[Awaitable] = None) -> List[Any]:
+        """Run the jobs under the semaphore until the deadline, then the grace period, then cancel.
+        ``first`` (the checkout run) is started before the jobs, so it is first in line for a
+        slot; its outcome is the first one returned, ``((None, "budget", None), None)`` when cut."""
+        if not jobs and first is None:
             return []
-        tasks = [asyncio.ensure_future(self._load(browser, task_folder, job, sem, deadline)) for job in jobs]
+        tasks = [asyncio.ensure_future(first)] if first is not None else []
+        tasks += [asyncio.ensure_future(self._load(browser, task_folder, job, sem, deadline)) for job in jobs]
         cut = set()  # type: set
         try:
             _, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - time.monotonic()),
@@ -169,9 +225,16 @@ class SiteScanner:
             for task in tasks:
                 if not task.done():
                     task.cancel()
-        return [(None, "budget", None) if task in cut or task.cancelled() else task.result() for task in tasks]
+        cut_outcome = (None, "budget", None)  # type: _Outcome
+        out = [cut_outcome if task in cut or task.cancelled() else task.result() for task in tasks]
+        if first is not None and out[0] is cut_outcome:
+            out[0] = (cut_outcome, None)
+        return out
 
-    async def scan(self, homepage_url: str) -> SiteOutcome:
+    async def scan(self, homepage_url: str, checkout: bool = False, checkout_card: str = TEST_CARDS[0]) -> SiteOutcome:
+        """Survey the site from ``homepage_url``. ``checkout`` (opt-in, off by default) adds the
+        checkout test run (checkout_check.py) on a WooCommerce store whose version allows it; it
+        is the only way a survey touches a cart. ``checkout_card`` is the published test number."""
         engine = self.engine
         task_folder = engine.artifacts.create_task_folder(engine.task_id)
         deadline = time.monotonic() + self.budget_s
@@ -238,20 +301,35 @@ class SiteScanner:
             if any(isinstance(result, ScanResult) and state != "not_checked"
                    and result.metadata.get("woocommerce") is True and on_site(_host(result.final_url), site_host)
                    for (result, _, _), (state, _) in zip(home, states)):
-                checkout = checkout_url(links or [], site_host, root)
-                key = _page_key(checkout)
+                checkout_page = checkout_url(links or [], site_host, root)
+                key = _page_key(checkout_page)
                 same = [i for i, url in enumerate(picked, start=1) if _page_key(url) == key]
                 if same:
                     checkout_index = same[0]
-                elif await engine.host_allowed(_host(checkout)):
-                    extra_checkout = checkout
+                elif await engine.host_allowed(_host(checkout_page)):
+                    extra_checkout = checkout_page
                     checkout_index = len(picked) + 1
-            urls = picked + ([extra_checkout] if extra_checkout else []) + [probe_url(root, secrets.token_hex(6))]
+            # The checkout test run (opt-in): only on a store whose default homepage load was checked,
+            # stayed on the site and read as WooCommerce, at a version that allows it. Nothing
+            # touches a cart unless every gate passes.
+            run_state = None  # type: Optional[dict]
+            run_root = None  # type: Optional[str]
+            if checkout:
+                run_state, run_root = self._checkout_gate(default, states[0][0], site_host)
+            base = picked + ([extra_checkout] if extra_checkout else [])
+            run_index = len(base) + 1 if run_root is not None else None
+            probe_index = len(base) + 1 + (1 if run_index is not None else 0)
 
-            # Stage 2: every picked page and the 404 probe in every page profile; an unpicked checkout in one.
-            page_jobs = [(i, url, p) for i, url in enumerate(urls, start=1)
+            # Stage 2: every picked page and the 404 probe in every page profile; an unpicked checkout
+            # in one; the checkout run (its own browser) first in line for a slot.
+            page_jobs = [(i, url, p) for i, url in enumerate(base, start=1)
                          for p in (CHECKOUT_PROFILES if i == checkout_index and extra_checkout else PAGE_PROFILES)]
-            pages = await self._run(browser, task_folder, page_jobs, sem, deadline)
+            page_jobs += [(probe_index, probe_url(root, secrets.token_hex(6)), p) for p in PAGE_PROFILES]
+            guess = checkout_url(links or [], site_host, root) if run_index is not None else None
+            first = (self._checkout_run(task_folder, run_index, run_root, site_host, checkout_card, guess, sem,
+                                        deadline, blocked) if run_index is not None else None)
+            pages = await self._run(browser, task_folder, page_jobs, sem, deadline, first=first)
+            run_outcome, driver = pages.pop(0) if first is not None else (None, None)
             blocked += proxy.blocked_hosts
 
         jobs = home_jobs + page_jobs
@@ -266,6 +344,19 @@ class SiteScanner:
                 engine.scorer.score(result, site_host=site_host)
             state, reason = classify_load(result, error)
             loads.append(Load(page_index=index, page_url=url, profile=profile, state=state,
+                              reason=reason, result=result, shot=shot))
+        if run_outcome is not None:
+            # The run's Load sits just before the probe; its page is the checkout URL it loaded.
+            result, error, shot = run_outcome
+            if result is not None:
+                own_blocked = result.metadata.pop("guard_blocked_hosts", [])
+                if own_blocked:
+                    result.metadata["blocked_hosts"] = own_blocked
+                    blocked += own_blocked
+                engine.scorer.score(result, site_host=site_host)
+            state, reason = classify_load(result, error)
+            page = (driver.checkout_url if driver is not None and driver.checkout_url else None) or guess or run_root
+            loads.append(Load(page_index=run_index, page_url=page, profile=CHECKOUT_PROFILE, state=state,
                               reason=reason, result=result, shot=shot))
 
         # Fold each page's other checked profiles into its default load (cloaking, worst score).
@@ -283,7 +374,8 @@ class SiteScanner:
 
         rules = engine.yara_rules
         report = build_report(entered_host, site_host, offsite_domain, loads,
-                              rules.count if rules else 0, blocked, notes, checkout_index=checkout_index)
+                              rules.count if rules else 0, blocked, notes, checkout_index=checkout_index,
+                              checkout=run_state)
         default_error = home[0][1]
         if default is not None:
             raw_error = default.metadata.get("raw_error")

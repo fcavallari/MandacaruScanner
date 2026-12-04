@@ -215,6 +215,58 @@ def test_site_worker_writes_report_and_is_idempotent(db, fake_site_scanner):
     assert run_site_scan_worker("s1", "https://s.com/").startswith("Already completed")
 
 
+def test_site_report_checkout_section_reaches_the_api_without_card_numbers(db, fake_site_scanner):
+    """report["checkout"] is built by build_report and stored inside metadata_json["site"]; the
+    worker stores it and serialize_result hands it over whole. Hits keep only masked snippets."""
+    import json
+
+    from _support import _load
+    from mandacaru.src.api import main
+    from mandacaru.src.database import models
+    from mandacaru.src.scanner.site_engine import SiteOutcome
+    from mandacaru.src.scanner.site_report import build_report
+    from mandacaru.src.workers.celery_app import run_site_scan_worker
+
+    card = "5555555555554444"
+    run = _load(1, "https://s.com/checkout/", "checkout")
+    hit = {"class": "other", "host": "evil.example", "url": "https://evil.example/c", "method": "POST",
+           "phase": "after", "encoding": "plain", "body": "cc=" + card,
+           "snippet": {"text": "cc=\u2022\u2022\u2022\u20224444", "match_start": 3, "match_end": 19, "line": 1}}
+    run.result.metadata.update({
+        "checkout": {"stopped": None, "method": "cod", "card_typed": True, "card_last4": "4444", "clicked": True,
+                     "not_clicked": None, "no_submit": False, "card_reads_incomplete": True, "methods": ["cod"],
+                     "snapshots": [{"after": "load", "card_inputs": 1, "provider_frames": []}], "cover": None},
+        "checkout_requests": {"hits": [hit], "hits_more": 0, "requests": 5, "dropped": 0, "blocked_after_arm": 1},
+        "card_reads": {"reads": [], "dropped": 3, "unverifiable": None},
+        "checkout_scripts": [{"url": "https://evil.example/s.js", "host": "evil.example", "group": "other",
+                              "label": "unknown", "vendor": None, "loaded_by": "html", "after_method": True,
+                              "sha256": None}],
+        "checkout_scripts_more": 0,
+    })
+    report = build_report("s.com", "s.com", None, [_load(0, "https://s.com/", "default"), run], 0, [], [],
+                          checkout={"state": None, "why": None, "version": {"version": "10.8.0", "parts": [10, 8, 0]}})
+    fake_site_scanner.behaviour = lambda url: SiteOutcome(report=report, homepage_url=url, final_url=url,
+                                                          worst_score=1.0, redirect_chain=False,
+                                                          artifact_manifest={}, raw_error=None)
+    _engine, Session = db
+    _add_job(Session, "s9", "queued", kind="site")
+    assert run_site_scan_worker("s9", "https://s.com/") == "Success: s9"
+    s = Session()
+    row = s.query(models.ScanResult).filter_by(job_id="s9").one()
+    s.close()
+    out = json.loads(json.dumps(main.serialize_result(row)))
+    checkout = out["site"]["checkout"]
+    assert set(checkout) >= {"requested", "state", "reason", "version", "record", "scripts", "scripts_more",
+                             "scripts_raw", "changes", "compared_with", "conditions", "blocked_requests", "notes"}
+    assert checkout["state"] == "ran" and checkout["record"]["card_reads_incomplete"] is True
+    assert checkout["notes"] == ["Some card-field reads weren't recorded, so this check isn't complete"]
+    assert checkout["scripts"][0]["finding"] is False and checkout["scripts_raw"][0]["url"] == "https://evil.example/s.js"
+    [finding] = [f for b in out["site"]["blocks"] for f in b["findings"]]
+    assert finding["kind"] == "card_exfil" and finding["snippet"]["text"].endswith("4444")
+    text = json.dumps(out)
+    assert card not in text and '"body"' not in text and "snapshots" not in json.dumps(checkout)
+
+
 def test_site_worker_failure_marks_job_failed_with_truncated_error(db, fake_site_scanner):
     from mandacaru.src.workers.celery_app import run_site_scan_worker
 

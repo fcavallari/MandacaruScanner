@@ -824,7 +824,7 @@ class CheckoutDriver:
             value = next((v for v in await self._method_values(main) if v not in attempted), None)
             if value is None:
                 break
-            selected = await self._select(main, value, mark=not attempted)
+            selected = await self._select(main, value, mark=self.method_from is None)
             attempted.append(value)
             if not selected:
                 continue  # not listed, no snapshot: it was never the page's state

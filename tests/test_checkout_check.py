@@ -696,3 +696,64 @@ async def test_settle_never_waits_past_the_deadline():
     await driver._settle(NeverIdle(), Quiet())
     assert time.monotonic() - start < 1.5
     assert len(calls) == 1 and 1 <= calls[0] <= 300
+
+
+@pytest.mark.asyncio
+async def test_method_from_is_marked_when_the_first_method_left_the_list():
+    """The first value read can be gone by the time it is selected (a re-rendered list): the next
+    selection still marks ``method_from``, so the scripts loaded after a method was chosen are flagged."""
+    from mandacaru.src.scanner.checkout_check import CheckoutDriver
+
+    class Tracer:
+        records = [{}, {}, {}]
+
+    class Radio:
+        async def check(self, timeout):
+            Tracer.records.append({})
+
+    class Radios:
+        def nth(self, i):
+            return Radio()
+
+    class Main:
+        def locator(self, selector):
+            return Radios()
+
+    class Page:
+        main_frame = Main()
+
+    reads = [["a", "b"], ["b"]]  # the loop's read, then _select("a")'s: "a" has left the list
+
+    driver = CheckoutDriver("https://shop.example/", "shop.example", CARD, time.monotonic() + 30)
+    driver.tracer = Tracer()
+    driver.record["kind"] = "classic"
+
+    async def method_values(main):
+        return reads.pop(0) if len(reads) > 1 else reads[0]
+
+    async def snapshot(cdp, frame_id, after):
+        entry = {"after": after, "card_inputs": 0, "provider_frames": []}
+        driver.record["snapshots"].append(entry)
+        return entry
+
+    async def true(*args, **kwargs):
+        return True
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    async def zero(*args, **kwargs):
+        return 0
+
+    async def stop(*args, **kwargs):
+        return False
+
+    driver._method_values = method_values
+    driver._snapshot = snapshot
+    driver._ready = true
+    driver._settle = nothing
+    driver._visible_cards = zero
+    driver._fill_form = stop  # end the run after the methods
+    await driver._checkout(Page(), None, None, "f", None)
+    assert driver.record["methods"] == ["b"]
+    assert driver.method_from == 3

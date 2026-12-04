@@ -608,3 +608,165 @@ def test_unseen_card_fields_without_the_whole_served_body_are_unchecked_not_outs
         assert kinds == (["card_inputs"] if finding else []), served is None
         [p] = report["checked"]["pages"]
         assert (p["card_fields"], p["card_fields_unchecked"]) == (True, not finding)
+
+
+# ---------- the checkout test run's section ----------
+
+CHECKOUT = "https://s.com/checkout/"
+
+
+def _survey(state="checked"):
+    """A clean survey: the homepage in four profiles, one page in three, the probe."""
+    from _support import _load
+
+    home = [_load(0, "https://s.com/", p, state=state) for p in ("default", "mobile-ios", "googlebot", "search-clicker")]
+    page = [_load(1, "https://s.com/about/", p) for p in ("default", "mobile-ios", "googlebot")]
+    probe = [_load(3, "https://s.com/mandacaru-0123456789ab/", p) for p in ("default", "mobile-ios", "googlebot")]
+    return home + page + probe
+
+
+def _run(record=None, state="checked", reason=None, result=True, **metadata):
+    from _support import _load
+
+    load = _load(2, CHECKOUT, "checkout", state=state, reason=reason)
+    if not result:
+        load.result = None
+        return load
+    base = {"steps": [], "product": None, "kind": "classic", "methods": ["stripe"], "method": "stripe", "filled": [],
+            "card_last4": "4444", "card_typed": True, "clicked": True, "order_request_failed": True, "no_submit": False,
+            "not_clicked": None, "stopped": None, "snapshots": [{"after": "load", "card_inputs": 0, "provider_frames": []}],
+            "cover": None, "guard": {"confirmed": True, "blocked_after_arm": 2}, "checkout_url": CHECKOUT}
+    load.result.metadata.update({
+        "checkout": dict(base, **(record or {})),
+        "checkout_requests": {"hits": [], "hits_more": 0, "requests": 12, "dropped": 0, "blocked_after_arm": 2},
+        "card_reads": {"reads": [], "dropped": 0, "unverifiable": None},
+        "checkout_scripts": [
+            {"url": "https://s.com/app.js", "host": "s.com", "group": "own", "label": "own", "vendor": None,
+             "loaded_by": "html", "after_method": False, "sha256": "a" * 64},
+            {"url": "https://cdn.evil.example/k.js", "host": "cdn.evil.example", "group": "other", "label": "unknown",
+             "vendor": None, "loaded_by": "html", "after_method": True, "sha256": None},
+        ],
+        "checkout_scripts_more": 3,
+        **metadata,
+    })
+    return load
+
+
+VERSION = {"version": "10.8.1", "parts": [10, 8, 1], "source": "generator"}
+
+
+def _report(loads, checkout):
+    from mandacaru.src.scanner.site_report import build_report
+
+    return build_report("s.com", "s.com", None, loads, 1, [], [], checkout=checkout)
+
+
+def test_checkout_section_states():
+    from mandacaru.src.scanner.checkout_check import STOP_REASONS
+
+    assert _report(_survey(), None)["checkout"] is None
+
+    ran = _report(_survey() + [_run()], {"state": None, "why": None, "version": VERSION})["checkout"]
+    assert (ran["requested"], ran["state"], ran["reason"], ran["version"]) == (True, "ran", None, VERSION)
+    assert ran["summary"] == "No card theft was seen under these conditions."
+    assert ran["conditions"] == {"visitor": "default", "method": "stripe", "card_typed": True, "card_last4": "4444",
+                                 "clicked": True}
+    assert ran["blocked_requests"] == 2 and ran["scripts_more"] == 3 and ran["notes"] == []
+    assert "snapshots" not in ran["record"] and ran["record"]["order_request_failed"] is True
+    assert (ran["changes"], ran["compared_with"]) == (None, None)
+    # scripts: compared against nothing, other sites first; scripts_raw is the run's own list, unmarked
+    assert [s["url"] for s in ran["scripts"]] == ["https://cdn.evil.example/k.js", "https://s.com/app.js"]
+    assert all(s["change"] == "first" and s["finding"] is False for s in ran["scripts"])
+    assert [s["url"] for s in ran["scripts_raw"]] == ["https://s.com/app.js", "https://cdn.evil.example/k.js"]
+    assert all("change" not in s and "finding" not in s for s in ran["scripts_raw"])
+
+    stopped = _report(_survey() + [_run({"stopped": "login", "clicked": False})],
+                      {"state": None, "why": None, "version": VERSION})["checkout"]
+    assert (stopped["state"], stopped["reason"], stopped["summary"]) == ("stopped", STOP_REASONS["login"], None)
+    prepare = _report(_survey() + [_run({"stopped": "no_product"}, checkout_prepare_only=True)],
+                      {"state": None, "why": None, "version": VERSION})["checkout"]
+    assert (prepare["state"], prepare["reason"]) == ("stopped", "No purchasable product")
+
+    cut = _report(_survey() + [_run(state="not_checked", reason="budget", result=False)],
+                  {"state": None, "why": None, "version": VERSION})["checkout"]
+    assert (cut["state"], cut["reason"], cut["record"], cut["scripts"], cut["summary"]) == ("not_finished", None, None, [], None)
+    assert cut["conditions"]["card_last4"] is None
+
+    old = _report(_survey(), {"state": "skipped", "why": "old_version", "version": {"version": "10.7.0", "parts": [10, 7, 0]}})
+    assert (old["checkout"]["state"], old["checkout"]["reason"]) == ("skipped", "Skipped: this check runs on WooCommerce 10.8 or later")
+    none = _report(_survey(), {"state": "skipped", "why": "no_version", "version": None})["checkout"]
+    assert (none["state"], none["reason"], none["version"]) == ("skipped", "Skipped: couldn't read the WooCommerce version", None)
+    notwoo = _report(_survey(), {"state": "not_woocommerce", "why": None, "version": None})["checkout"]
+    assert (notwoo["state"], notwoo["reason"], notwoo["summary"]) == ("not_woocommerce", None, None)
+
+
+def test_checkout_section_notes_explain_every_way_place_order_wasnt_clicked():
+    from mandacaru.src.scanner.site_findings import NOT_CLICKED
+
+    checkout = {"state": None, "why": None, "version": VERSION}
+    for reason, line in NOT_CLICKED.items():
+        section = _report(_survey() + [_run({"not_clicked": reason, "clicked": False,
+                                             "no_submit": reason == "disabled"})], checkout)["checkout"]
+        assert section["notes"][0] == line and section["conditions"]["clicked"] is False
+    disabled = _report(_survey() + [_run({"not_clicked": "disabled", "clicked": False, "no_submit": True})], checkout)
+    assert disabled["checkout"]["notes"] == [NOT_CLICKED["disabled"], "Place Order didn't submit"]
+    no_submit = _report(_survey() + [_run({"no_submit": True})], checkout)["checkout"]
+    assert no_submit["notes"] == ["Place Order didn't submit"]
+    incomplete = _report(_survey() + [_run({"card_reads_incomplete": True})], checkout)
+    assert incomplete["checkout"]["notes"] == ["Some card-field reads weren't recorded, so this check isn't complete"]
+    # an incomplete card-read check doesn't change the verdict on its own
+    assert incomplete["verdict"]["verdict"] == "clean"
+    untyped = _report(_survey() + [_run({"card_typed": False})], checkout)["checkout"]
+    assert (untyped["conditions"]["card_typed"], untyped["conditions"]["card_last4"]) == (False, None)
+
+
+def test_checkout_load_not_listed_as_a_page():
+    report = _report(_survey() + [_run(state="not_checked", reason="budget", result=False)],
+                     {"state": None, "why": None, "version": VERSION})
+    checked = report["checked"]
+    assert [p["index"] for p in checked["pages"]] == [0, 1, 3]
+    assert CHECKOUT not in [p["url"] for p in checked["pages"]]
+    assert (checked["not_checked"], checked["total"]) == (0, 10)
+    assert checked["pages"][-1]["probe"] is True
+    assert report["external_scripts"]["hosts"] == [] and report["challenge"] is None
+
+
+def test_unfinished_checkout_never_downgrades_clean():
+    from _support import _card, _cards
+
+    checkout = {"state": None, "why": None, "version": VERSION}
+    for run in (_run(state="not_checked", reason="budget", result=False),
+                _run(state="not_checked", reason="load_failed", result=False),
+                _run(state="not_checked", reason="challenge", challenge=True),
+                _run({"stopped": "deadline"}, card_inputs=_cards(_card("unknown", ["https://s.com/checkout/"], verified=False)))):
+        v = _report(_survey() + [run], checkout)["verdict"]
+        assert (v["verdict"], v["summary"]) == ("clean", "Clean")
+    # nor does it turn a Partly checked survey into anything else
+    partly = _survey()
+    partly[1].state, partly[1].reason, partly[1].result = "not_checked", "budget", None
+    assert _report(partly + [_run(state="not_checked", reason="budget", result=False)], checkout)["verdict"]["verdict"] == "partly_checked"
+
+
+def test_compromised_card_exfil_makes_site_compromised():
+    hit = {"class": "other", "host": "cdn.evil.example", "url": "https://cdn.evil.example/c", "method": "POST",
+           "phase": "after", "encoding": "base64", "snippet": {"text": "x", "match_start": 0, "match_end": 1, "line": 1}}
+    report = _report(_survey() + [_run(checkout_requests={"hits": [hit], "hits_more": 0, "requests": 3, "dropped": 0,
+                                                           "blocked_after_arm": 1})],
+                     {"state": None, "why": None, "version": VERSION})
+    assert report["verdict"]["verdict"] == "compromised"
+    assert report["verdict"]["summary"] == "Compromised · 1 finding on 1 of 3 pages"
+    [block] = report["blocks"]
+    assert (block["location"], block["findings"][0]["kind"]) == (CHECKOUT, "card_exfil")
+    assert report["checkout"]["summary"] is None and report["checkout"]["blocked_requests"] == 1
+
+
+def test_checkout_scripts_tied_to_a_finding_are_marked_and_listed_first():
+    from _support import _card
+
+    read = dict(_card("unknown", ["https://cdn.evil.example/k.js"]), count=1)
+    report = _report(_survey() + [_run(card_reads={"reads": [read], "dropped": 0, "unverifiable": None})],
+                     {"state": None, "why": None, "version": VERSION})
+    scripts = report["checkout"]["scripts"]
+    assert [(s["url"], s["finding"]) for s in scripts] == [("https://cdn.evil.example/k.js", True),
+                                                           ("https://s.com/app.js", False)]
+    assert report["verdict"]["verdict"] == "suspicious" and report["checkout"]["summary"] is None
