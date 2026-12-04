@@ -873,3 +873,250 @@ def gate_server():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield srv.gate
     srv.shutdown()
+
+
+# ---------- the checkout test run (checkout_check.py) against a fake WooCommerce store ----------
+# The store is 127.0.0.1:<port>, each flavour under /<flavour>/; `localhost:<port>` is another site
+# (its iframe page and the /collect endpoint). The cart is a `cart=<id>` cookie.
+#
+# classic, block: the two checkout shapes. old (generator 10.7.0) and noversion (no generator)
+# are classic stores for the version gate (Task 9). login: the checkout redirects to /my-account/.
+# soldout: the only product is out of stock. variable: no simple product. soon: the checkout page's
+# body class is coming-soon. cf: the checkout answers a Cloudflare challenge. kasse: there is no
+# /checkout/ route; the cart's checkout button goes to /kasse/kasse/. offsite: the cart's checkout
+# button points to another site (never followed; /offsite/checkout/ is the fallback). extras: the
+# classic checkout plus a localhost iframe and one eval (for the all-layers engine test).
+
+CHECKOUT_FLAVOURS = ("classic", "block", "old", "noversion", "login", "soldout", "variable", "soon", "cf",
+                     "kasse", "offsite", "extras")
+
+_CLASSIC_CHECKOUT = """<!doctype html><html><head><title>Checkout</title></head>
+<body class="woocommerce-checkout woocommerce-page woocommerce-js">
+<form name="checkout" method="post" class="checkout woocommerce-checkout" action="{base}/{f}/checkout/">
+<input id="billing_first_name" name="billing_first_name"><input id="billing_last_name" name="billing_last_name">
+<input id="billing_address_1" name="billing_address_1"><input id="billing_city" name="billing_city">
+<input id="billing_postcode" name="billing_postcode"><input id="billing_phone" name="billing_phone">
+<input id="billing_email" name="billing_email" type="email">
+<div id="payment"><ul class="wc_payment_methods payment_methods methods">
+<li class="wc_payment_method payment_method_cod"><input id="payment_method_cod" type="radio" name="payment_method" value="cod" checked>
+<label for="payment_method_cod">Cash on delivery</label><div class="payment_box payment_method_cod"><p>Pay on delivery.</p></div></li>
+<li class="wc_payment_method payment_method_testcard"><input id="payment_method_testcard" type="radio" name="payment_method" value="testcard">
+<label for="payment_method_testcard">Card</label><div class="payment_box payment_method_testcard">
+<input id="testcard-card-number" name="testcard-card-number" autocomplete="cc-number" inputmode="numeric">
+<input id="testcard-card-expiry" name="testcard-card-expiry" autocomplete="cc-exp">
+<input id="testcard-card-cvc" name="testcard-card-cvc" autocomplete="cc-csc"></div></li>
+</ul>
+<p><input type="checkbox" id="terms" name="terms"> <label for="terms">I accept the terms</label></p>
+<button type="submit" class="button alt" name="woocommerce_checkout_place_order" id="place_order" value="Place order">Place order</button>
+</div></form>
+{extras}
+<script>
+fetch('/{f}/?wc-ajax=update_order_review', {{method: 'POST', body: 'payment_method=cod'}}).catch(() => {{}});
+document.querySelector('form.checkout').addEventListener('submit', (e) => {{
+  e.preventDefault();
+  fetch('/{f}/?wc-ajax=checkout', {{method: 'POST', body: new FormData(e.target)}}).catch(() => {{}});
+}});
+</script></body></html>"""
+
+_BLOCK_CHECKOUT = """<!doctype html><html><head><title>Checkout</title></head>
+<body class="woocommerce-checkout woocommerce-page woocommerce-js">
+<div class="wp-block-woocommerce-checkout wc-block-checkout">
+<input id="email" type="email" autocomplete="email">
+<input id="shipping-first_name" autocomplete="given-name"><input id="shipping-last_name" autocomplete="family-name">
+<input id="shipping-address_1"><input id="shipping-city"><input id="shipping-postcode"><input id="shipping-phone">
+<input id="billing-first_name"><input id="billing-last_name">
+<div class="wc-block-components-radio-control">
+<input type="radio" id="radio-control-wc-payment-method-options-cod" name="radio-control-wc-payment-method-options" value="cod" checked>
+<label for="radio-control-wc-payment-method-options-cod">Cash on delivery</label>
+<input type="radio" id="radio-control-wc-payment-method-options-testcard" name="radio-control-wc-payment-method-options" value="testcard">
+<label for="radio-control-wc-payment-method-options-testcard">Card</label>
+<div class="wc-block-components-radio-control-accordion-content">
+<input id="testcard-card-number" autocomplete="cc-number" inputmode="numeric">
+<input id="testcard-card-expiry" autocomplete="cc-exp"><input id="testcard-card-cvc" autocomplete="cc-csc"></div>
+</div>
+<div class="wc-block-checkout__terms"><input type="checkbox" id="terms-block"></div>
+<button type="button" class="wc-block-components-button wc-block-components-checkout-place-order-button">Place Order</button>
+</div>
+<script>
+fetch('/{f}/wp-json/wc/store/v1/batch', {{method: 'POST', body: '{{"requests":[]}}'}}).catch(() => {{}});
+document.querySelector('.wc-block-components-checkout-place-order-button').addEventListener('click', () => {{
+  fetch('/{f}/wp-json/wc/store/v1/checkout', {{method: 'POST', body: JSON.stringify({{payment_method: 'testcard'}})}})
+    .catch(() => {{}});
+}});
+</script></body></html>"""
+
+_LOGIN_PAGE = """<!doctype html><html><head><title>My account</title></head><body class="woocommerce-account">
+<form class="woocommerce-form woocommerce-form-login login" method="post"><input name="username"><input name="password" type="password">
+<button type="submit">Log in</button></form></body></html>"""
+
+_CF_PAGE = """<!doctype html><html><head><title>Just a moment...</title></head><body>
+<div id="challenge-body-text">Verifying you are human.</div>
+<script>window._cf_chl_opt = {cvId: '3', cType: 'managed'};</script></body></html>"""
+
+_FRAME_PAGE = "<!doctype html><html><body>frame on another site<script>fetch('/collect?from=frame').catch(() => {})</script></body></html>"
+
+
+class CheckoutServer:
+    def __init__(self, port):
+        import threading
+
+        self.port = port
+        self.base = f"http://127.0.0.1:{port}"   # the store
+        self.cross = f"http://localhost:{port}"  # another site
+        self.lock = threading.Lock()
+        self.log = []          # {"host", "method", "path", "query"} of every request
+        self.adds = []         # {"flavour", "id", "set": bool}: every add-to-cart request
+        self.orders = {}       # method -> count, every request to an order endpoint
+        self.collected = []    # {"method", "query", "body"} at localhost/collect
+
+    def root(self, flavour):
+        return f"{self.base}/{flavour}/"
+
+    def order_hits(self):
+        with self.lock:
+            return dict(self.orders)
+
+    def requests(self, flavour=None, host="127.0.0.1"):
+        with self.lock:
+            return [r for r in self.log if r["host"] == host
+                    and (flavour is None or r["path"].startswith(f"/{flavour}/"))]
+
+
+@pytest.fixture(scope="module")
+def checkout_server():
+    import json as _json
+    import threading
+    from http.cookies import SimpleCookie
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlsplit
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+
+    product = {"id": 11, "name": "Test Mug", "type": "simple", "is_in_stock": True, "is_purchasable": True,
+               "prices": {"price": "500", "currency_code": "USD"}}
+    sold_out = dict(product, id=12, name="Sold-out Mug", is_in_stock=False)
+    variable = dict(product, id=13, name="Variable Mug", type="variable")
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def _send(self, status, body=b"", ctype="text/html", headers=()):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for name, value in headers:
+                self.send_header(name, value)
+            self.end_headers()
+            if body and self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _home(self, f, note=""):
+            gs = self.server.store
+            generator = {"old": "10.7.0", "noversion": None}.get(f, "10.8.2")
+            meta = f'<meta name="generator" content="WooCommerce {generator}">' if generator else ""
+            cart_url = _json.dumps(f"{gs.base}/{f}/cart/")  # JSON-escaped, slashes as \/ like wp_json_encode
+            cart_url = cart_url.replace("/", "\\/")
+            return (f"<!doctype html><html><head><title>Shop {f}</title>{meta}"
+                    f"<script>var wc_add_to_cart_params = {{\"ajax_url\":\"\\/wp-admin\\/admin-ajax.php\","
+                    f"\"cart_url\":{cart_url},\"is_cart\":\"\"}};</script></head>"
+                    f"<body class=\"home woocommerce-js\"><h1>Shop</h1>{note}</body></html>").encode()
+
+        def _handle(self):
+            gs = self.server.store
+            parts = urlsplit(self.path)
+            q = parse_qs(parts.query)
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(min(n, 200000)) if n else b""
+            with gs.lock:
+                gs.log.append({"host": host, "method": self.command, "path": parts.path, "query": parts.query})
+            cookie = SimpleCookie(self.headers.get("Cookie") or "")
+            in_cart = "cart" in cookie
+
+            if host == "localhost":
+                if parts.path == "/collect":
+                    with gs.lock:
+                        gs.collected.append({"method": self.command, "query": parts.query, "body": body})
+                    return self._send(204)
+                if parts.path == "/frame.html":
+                    return self._send(200, _FRAME_PAGE.encode())
+                return self._send(404, b"not found")
+
+            # Order endpoints: every request counted, whatever its method.
+            if q.get("wc-ajax") == ["checkout"] or parts.path.endswith("/wp-json/wc/store/v1/checkout"):
+                with gs.lock:
+                    gs.orders[self.command] = gs.orders.get(self.command, 0) + 1
+                return self._send(200, b'{"result":"success"}', "application/json")
+            if q.get("wc-ajax") == ["update_order_review"] or parts.path.endswith("/wp-json/wc/store/v1/batch"):
+                return self._send(200, b"{}", "application/json")
+
+            segments = [s for s in parts.path.split("/") if s]
+            if not segments or segments[0] not in CHECKOUT_FLAVOURS:
+                return self._send(404, b"not found")
+            f, rest = segments[0], "/".join(segments[1:])
+
+            if rest == "" and "add-to-cart" in q:
+                pid = q["add-to-cart"][0]
+                ok = not in_cart and f not in ("soldout", "variable")
+                with gs.lock:
+                    gs.adds.append({"flavour": f, "id": pid, "set": ok})
+                note = (f'<div class="woocommerce-message">Added. <a href="{gs.base}/{f}/cart/" tabindex="1" '
+                        f'class="button wc-forward">View cart</a></div>') if ok else ""
+                headers = [("Set-Cookie", f"cart={pid}; Path=/")] if ok else []
+                return self._send(200, self._home(f, note), headers=headers)
+            if rest == "":
+                return self._send(200, self._home(f))
+            if rest == "wp-json/wc/store/v1/products":
+                if f == "soldout":
+                    items = [sold_out]
+                elif f == "variable":
+                    items = [] if q.get("type") == ["simple"] else [variable]
+                else:
+                    items = [product]
+                return self._send(200, _json.dumps(items).encode(), "application/json")
+            if rest == "wp-json/wc/store/v1/cart":
+                count = 1 if in_cart else 0
+                return self._send(200, _json.dumps({"items_count": count, "items": []}).encode(), "application/json")
+            if rest == "cart":
+                if f == "block":
+                    link = f'<a href="/{f}/checkout/" class="wc-block-cart__submit-button contained">Proceed to Checkout</a>'
+                else:
+                    target = {"kasse": f"{gs.base}/kasse/kasse/", "offsite": f"{gs.cross}/offsite/checkout/"}.get(
+                        f, f"{gs.base}/{f}/checkout/")
+                    link = f'<a href="{target}" class="checkout-button button alt wc-forward">Proceed to checkout</a>'
+                return self._send(200, (f"<!doctype html><html><head><title>Cart</title></head>"
+                                        f"<body class=\"woocommerce-cart\">{link}</body></html>").encode())
+            checkout_path = "kasse" if f == "kasse" else "checkout"
+            if rest == checkout_path:
+                if not in_cart:
+                    return self._send(302, headers=[("Location", f"/{f}/cart/")])
+                if f == "login":
+                    return self._send(302, headers=[("Location", f"/{f}/my-account/")])
+                if f == "cf":
+                    return self._send(403, _CF_PAGE.encode())
+                if f == "soon":
+                    return self._send(200, (b"<!doctype html><html><head><title>Shop</title></head>"
+                                            b"<body class=\"coming-soon\"><h1>Opening shortly</h1></body></html>"))
+                if f == "block":
+                    return self._send(200, _BLOCK_CHECKOUT.format(f=f, base=gs.base).encode())
+                extras = ""
+                if f == "extras":
+                    extras = (f'<iframe id="x" src="{gs.cross}/frame.html"></iframe>'
+                              "<script>eval('window.__extras = 6 * 7;');</script>")
+                return self._send(200, _CLASSIC_CHECKOUT.format(f=f, base=gs.base, extras=extras).encode())
+            if rest == "my-account":
+                return self._send(200, _LOGIN_PAGE.encode())
+            return self._send(404, b"not found")
+
+        do_GET = do_POST = do_PUT = do_HEAD = do_OPTIONS = _handle
+
+    srv = Server(("127.0.0.1", 0), Handler)
+    srv.store = CheckoutServer(srv.server_address[1])
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv.store
+    srv.shutdown()
