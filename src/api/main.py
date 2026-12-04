@@ -20,6 +20,7 @@ from ..database import models
 from ..scanner.artifacts import task_folder_for
 from ..scanner.netguard import url_is_allowed
 from ..scanner.profiles import PROFILES
+from ..scanner.site_engine import _host as _site_host  # how the survey reads the entered host
 from ..scanner.site_identity import normalize_site_input
 from ..workers.celery_app import run_scan_worker, run_site_scan_worker  # The Celery tasks
 
@@ -77,6 +78,7 @@ class ScanRequest(BaseModel):
 
 class SiteScanRequest(BaseModel):
     site: str = Field(..., min_length=1, max_length=2048)  # a bare host or a URL; normalised below
+    checkout: bool = False  # opt in to the checkout test run (adds to a cart on a WooCommerce store)
 
 
 async def _assert_public_host(url: str) -> None:
@@ -211,7 +213,7 @@ async def start_scan(req: ScanRequest):
     return await run_in_threadpool(_create_and_dispatch, req)  # sync DB + broker publish
 
 
-def _create_and_dispatch_site(homepage_url: str) -> dict:
+def _create_and_dispatch_site(homepage_url: str, checkout: bool = False) -> dict:
     job_id = str(uuid.uuid4())
     db = SessionLocal()
     try:
@@ -220,13 +222,14 @@ def _create_and_dispatch_site(homepage_url: str) -> dict:
             target_url=homepage_url,
             profile="default",
             kind="site",
+            site_host=_site_host(homepage_url) or None,  # as report["site"] reads it; the worker confirms it
             status="queued",
         )
         db.add(new_job)
         db.commit()
 
         try:
-            run_site_scan_worker.delay(job_id, homepage_url)
+            run_site_scan_worker.delay(job_id, homepage_url, checkout=checkout)
         except Exception as exc:  # broker down etc. - don't leave a phantom "queued" job
             new_job.status = "failed"
             new_job.error = f"Could not dispatch site scan: {exc}"[:500]
@@ -245,7 +248,7 @@ async def start_site_scan(req: SiteScanRequest):
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     await _assert_public_host(homepage)  # async DNS lookup; normalising accepts private hosts
-    return await run_in_threadpool(_create_and_dispatch_site, homepage)
+    return await run_in_threadpool(_create_and_dispatch_site, homepage, req.checkout)
 
 
 @app.get("/tasks/{task_id}/status")

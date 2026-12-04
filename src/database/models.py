@@ -21,6 +21,9 @@ class ScanJob(Base):
     # "url" (one URL, run_scan_worker) or "site" (a site quick check, run_site_scan_worker).
     # server_default so rows created before the column existed read as "url".
     kind = Column(String, nullable=False, default="url", server_default="url")
+    # The host a site survey is about (the report's "site"), so the next checkout run can find the
+    # previous one. NULL for URL probes and for surveys from before the column existed.
+    site_host = Column(String, nullable=True, index=True)
     status = Column(String, index=True)  # queued, running, completed, failed
     error = Column(Text, nullable=True)  # populated when status == "failed"
     created_at = Column(DateTime(timezone=True), default=utcnow)

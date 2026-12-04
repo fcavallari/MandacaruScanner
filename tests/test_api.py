@@ -171,11 +171,13 @@ def fake_site_scanner(monkeypatch):
     class _FakeSiteScanner:
         behaviour = None
         engines = []
+        scans = []
 
         def __init__(self, engine, *args, **kwargs):
             _FakeSiteScanner.engines.append(engine)
 
-        async def scan(self, url):
+        async def scan(self, url, **kwargs):
+            _FakeSiteScanner.scans.append(kwargs)
             if _FakeSiteScanner.behaviour is not None:
                 return _FakeSiteScanner.behaviour(url)
             return SiteOutcome(report={"verdict": {"verdict": "clean"}, "blocked_hosts": ["db"]},
@@ -184,6 +186,7 @@ def fake_site_scanner(monkeypatch):
 
     _FakeSiteScanner.behaviour = None
     _FakeSiteScanner.engines = []
+    _FakeSiteScanner.scans = []
     monkeypatch.setattr(site_engine, "SiteScanner", _FakeSiteScanner)
     monkeypatch.setattr(engine_mod, "MandacaruEngine", _FakeEngine)
     _FakeEngine.calls = []
@@ -300,6 +303,258 @@ def test_scan_job_kind_defaults_to_url(db):
     s.close()
 
 
+# ---------- checkout flag, site_host and the comparison with the previous checkout run ----------
+
+def _script(url, **extra):
+    host = url.split("/")[2]
+    return dict({"url": url, "host": host, "group": "other", "label": "unknown", "vendor": None,
+                 "loaded_by": "html", "after_method": False, "sha256": None}, **extra)
+
+
+def _checkout_report(site, raw, state="ran", finding_urls=()):
+    """The shape Task 9's report["checkout"] has: ``scripts`` is compare(raw, None) then order,
+    with a ``finding`` flag on each entry; ``scripts_raw`` is the unmarked list."""
+    from mandacaru.src.scanner.checkout_scripts import compare, order
+
+    marked = [dict(e, finding=e["url"] in finding_urls) for e in compare(raw, None)[0]]
+    return {"site": site, "verdict": {"verdict": "clean"}, "checkout": {
+        "requested": True, "state": state, "reason": None, "version": None, "record": None,
+        "scripts": order(marked), "scripts_more": 0, "scripts_raw": raw,
+        "changes": {"new": 0, "changed": 0, "gone": 0, "first_check": True}, "compared_with": None,
+        "conditions": {}, "blocked_requests": 0, "notes": [], "summary": None}}
+
+
+def _run_site(db, fake_site_scanner, job_id, report, created_at=None, kind="site"):
+    """Queue a site job and run the worker on it with a fake scan that returns ``report``."""
+    from mandacaru.src.scanner.site_engine import SiteOutcome
+    from mandacaru.src.workers.celery_app import run_site_scan_worker
+
+    _engine, Session = db
+    _add_job(Session, job_id, "queued", created_at=created_at, kind=kind)
+    fake_site_scanner.behaviour = lambda url: SiteOutcome(report=report, homepage_url=url, final_url=url,
+                                                          worst_score=0.0, redirect_chain=False,
+                                                          artifact_manifest={}, raw_error=None)
+    assert run_site_scan_worker(job_id, "https://s.com/", checkout=True) == "Success: " + job_id
+    return _result_site(Session, job_id)
+
+
+def _result_site(Session, job_id):
+    from mandacaru.src.database import models
+
+    s = Session()
+    try:
+        return s.query(models.ScanResult).filter_by(job_id=job_id).one().metadata_json["site"]
+    finally:
+        s.close()
+
+
+def _seed_checkout_job(Session, job_id, created_at, site_host="s.com", status="completed", kind="site",
+                       state="ran", raw=None, report=None):
+    """A finished job with a stored site report, written directly (no worker)."""
+    from mandacaru.src.database import models
+
+    raw = raw if raw is not None else [_script("https://old.example/a.js")]
+    report = report if report is not None else _checkout_report(site_host, raw, state=state)
+    s = Session()
+    s.add(models.ScanJob(id=job_id, target_url="https://s.com/", status=status, kind=kind,
+                         site_host=site_host, created_at=created_at, updated_at=created_at))
+    s.add(models.ScanResult(id="res_" + job_id, job_id=job_id, target_url="https://s.com/",
+                            metadata_json={"kind": kind, "site": report}))
+    s.commit()
+    s.close()
+
+
+def _at(minutes_ago):
+    return datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+
+
+def test_site_scan_checkout_defaults_false_and_is_passed_through(client, monkeypatch):
+    from mandacaru.src.api import main
+
+    sent = []
+
+    class FakeTask:
+        @staticmethod
+        def delay(*args, **kwargs):
+            sent.append((args, kwargs))
+
+    monkeypatch.setattr(main, "run_site_scan_worker", FakeTask)
+
+    async def _noop_async(*a, **k):
+        return None
+
+    monkeypatch.setattr(main, "_assert_public_host", _noop_async)
+    first = client.post("/site-scan", json={"site": "example.com"}).json()["task_id"]
+    second = client.post("/site-scan", json={"site": "example.com", "checkout": True}).json()["task_id"]
+    assert sent == [((first, "https://example.com/"), {"checkout": False}),
+                    ((second, "https://example.com/"), {"checkout": True})]
+    assert client.post("/site-scan", json={"site": "example.com", "checkout": "maybe"}).status_code == 422
+
+
+def test_site_scan_sets_site_host(client, db, monkeypatch):
+    from mandacaru.src.api import main
+
+    class FakeTask:
+        @staticmethod
+        def delay(*args, **kwargs):
+            pass
+
+    monkeypatch.setattr(main, "run_site_scan_worker", FakeTask)
+
+    async def _noop_async(*a, **k):
+        return None
+
+    monkeypatch.setattr(main, "_assert_public_host", _noop_async)
+    _engine, Session = db
+    # Normalised as report["site"] is: lower case, no port, no path; "www." is kept.
+    for text, host in (("Example.COM/blog", "example.com"), ("https://WWW.Shop.Example:8443/x?y=1", "www.shop.example")):
+        task_id = client.post("/site-scan", json={"site": text}).json()["task_id"]
+        assert _job(Session, task_id).site_host == host
+
+
+def test_old_queued_site_message_without_checkout_still_runs(db, fake_site_scanner):
+    from mandacaru.src.scanner.card_match import TEST_CARDS
+    from mandacaru.src.workers.celery_app import run_site_scan_worker
+
+    _engine, Session = db
+    _add_job(Session, "old1", "queued", kind="site")
+    assert run_site_scan_worker("old1", "https://s.com/") == "Success: old1"  # two positional arguments
+    [kwargs] = fake_site_scanner.scans
+    assert kwargs["checkout"] is False and kwargs["checkout_card"] in TEST_CARDS
+    assert _job(Session, "old1").status == "completed"
+
+
+def test_worker_passes_the_checkout_flag_and_a_rotated_test_card(db, fake_site_scanner):
+    from mandacaru.src.scanner.card_match import pick_test_card
+    from mandacaru.src.workers.celery_app import run_site_scan_worker
+
+    _engine, Session = db
+    _add_job(Session, "fl1", "queued", kind="site")
+    assert run_site_scan_worker("fl1", "https://s.com/", checkout=True) == "Success: fl1"
+    assert fake_site_scanner.scans == [{"checkout": True, "checkout_card": pick_test_card("fl1")}]
+
+
+def test_worker_sets_site_host_from_the_report(db, fake_site_scanner):
+    _engine, Session = db
+    _run_site(db, fake_site_scanner, "h1", {"site": "www.s.com", "verdict": {"verdict": "clean"}})
+    assert _job(Session, "h1").site_host == "www.s.com"
+
+
+def test_worker_compares_with_previous_checkout_run_of_same_host(db, fake_site_scanner):
+    _engine, Session = db
+    kept = _script("https://cdn.example/kept.js", sha256="a" * 64)
+    _run_site(db, fake_site_scanner, "c1", _checkout_report("s.com", [kept]), created_at=_at(30))
+    new = _script("https://evil.example/skim.js")
+    site = _run_site(db, fake_site_scanner, "c2", _checkout_report("s.com", [kept, new],
+                                                                   finding_urls={new["url"]}),
+                     created_at=_at(20))
+    checkout = site["checkout"]
+    assert checkout["compared_with"] == "c1"
+    assert checkout["changes"] == {"new": 1, "changed": 0, "gone": 0, "first_check": False}
+    assert [(e["url"], e["change"]) for e in checkout["scripts"]] == [
+        (new["url"], "new"), (kept["url"], "unchanged")]
+    # The finding flags Task 9 set are carried over by URL, so order() still puts them first.
+    assert [e["finding"] for e in checkout["scripts"]] == [True, False]
+    # The raw list is stored as the survey made it, ready for the next run's comparison.
+    assert checkout["scripts_raw"] == [kept, new]
+    assert all("change" not in e and "finding" not in e for e in checkout["scripts_raw"])
+
+
+def test_comparison_uses_the_raw_list_so_a_gone_script_does_not_come_back(db, fake_site_scanner):
+    _engine, Session = db
+    keep, drop = _script("https://cdn.example/keep.js"), _script("https://cdn.example/drop.js")
+    _run_site(db, fake_site_scanner, "g1", _checkout_report("s.com", [keep, drop]), created_at=_at(30))
+    second = _run_site(db, fake_site_scanner, "g2", _checkout_report("s.com", [keep]), created_at=_at(20))
+    assert second["checkout"]["changes"] == {"new": 0, "changed": 0, "gone": 1, "first_check": False}
+    assert {(e["url"], e["change"]) for e in second["checkout"]["scripts"]} == {
+        (keep["url"], "unchanged"), (drop["url"], "gone")}
+    third = _run_site(db, fake_site_scanner, "g3", _checkout_report("s.com", [keep]), created_at=_at(10))
+    assert third["checkout"]["compared_with"] == "g2"
+    assert third["checkout"]["changes"] == {"new": 0, "changed": 0, "gone": 0, "first_check": False}
+    assert [(e["url"], e["change"]) for e in third["checkout"]["scripts"]] == [(keep["url"], "unchanged")]
+
+
+def test_first_checkout_run_has_no_comparison(db, fake_site_scanner):
+    raw = [_script("https://cdn.example/a.js"), _script("https://evil.example/b.js")]
+    report = _checkout_report("s.com", raw, finding_urls={"https://evil.example/b.js"})
+    expected = [dict(e) for e in report["checkout"]["scripts"]]
+    site = _run_site(db, fake_site_scanner, "f1", report)
+    checkout = site["checkout"]
+    assert checkout["compared_with"] is None
+    assert checkout["changes"] == {"new": 0, "changed": 0, "gone": 0, "first_check": True}
+    assert checkout["scripts"] == expected and all(e["change"] == "first" for e in checkout["scripts"])
+    assert checkout["scripts_raw"] == raw
+
+
+def test_previous_lookup_ignores_other_hosts_and_failed_jobs(db, fake_site_scanner):
+    _engine, Session = db
+    old = _script("https://cdn.example/old.js")
+    _seed_checkout_job(Session, "valid", _at(100), raw=[old])  # the only usable one
+    _seed_checkout_job(Session, "failed", _at(10), status="failed", raw=[_script("https://x.example/f.js")])
+    _seed_checkout_job(Session, "running", _at(11), status="running")
+    _seed_checkout_job(Session, "other", _at(12), site_host="other.com")
+    _seed_checkout_job(Session, "probe", _at(13), kind="url")
+    _seed_checkout_job(Session, "stopped", _at(14), state="stopped")
+    _seed_checkout_job(Session, "nocheckout", _at(15), report={"site": "s.com", "checkout": None})
+    site = _run_site(db, fake_site_scanner, "now", _checkout_report("s.com", [old]), created_at=_at(1))
+    assert site["checkout"]["compared_with"] == "valid"
+    assert site["checkout"]["changes"] == {"new": 0, "changed": 0, "gone": 0, "first_check": False}
+
+
+def test_previous_lookup_skips_runs_without_a_raw_list_and_reads_at_most_twenty_jobs(db, fake_site_scanner):
+    _engine, Session = db
+    _seed_checkout_job(Session, "legacy", _at(40),
+                       report={"site": "s.com", "checkout": {"state": "ran",
+                                                            "scripts": [_script("https://a.example/a.js")]}})  # no scripts_raw
+    site = _run_site(db, fake_site_scanner, "n1", _checkout_report("s.com", [_script("https://a.example/a.js")]),
+                     created_at=_at(30))
+    assert site["checkout"]["compared_with"] is None and site["checkout"]["changes"]["first_check"] is True
+
+    for i in range(20):  # twenty newer jobs of the same host, none of them usable
+        _seed_checkout_job(Session, "stop%d" % i, _at(20 - i * 0.5 - 1), state="stopped")
+    _seed_checkout_job(Session, "deep", _at(500))  # a usable one, but 21 jobs back
+    site = _run_site(db, fake_site_scanner, "n2", _checkout_report("s.com", [_script("https://a.example/a.js")]),
+                     created_at=_at(0))
+    assert site["checkout"]["compared_with"] is None
+
+
+def test_unreadable_previous_data_never_fails_the_job(db, fake_site_scanner, monkeypatch):
+    _engine, Session = db
+    for index, bad in enumerate(("garbage", [1, 2], [{"url": 5}, "x"])):
+        _seed_checkout_job(Session, "bad%d" % index, _at(60 - index), raw=bad)
+    cur = [_script("https://a.example/a.js")]
+    site = _run_site(db, fake_site_scanner, "u1", _checkout_report("s.com", cur), created_at=_at(1))
+    assert site["checkout"]["compared_with"] is None and site["checkout"]["scripts_raw"] == cur
+    assert _job(Session, "u1").status == "completed"
+
+    # And a comparison that raises is logged, not fatal: the report keeps what the survey built.
+    from mandacaru.src.scanner import checkout_scripts
+
+    _seed_checkout_job(Session, "good", _at(50), raw=cur)
+
+    def boom(*a, **k):
+        raise ValueError("bad previous data")
+
+    report = _checkout_report("s.com", cur)  # built with the real compare
+    before = [dict(e) for e in report["checkout"]["scripts"]]
+    monkeypatch.setattr(checkout_scripts, "compare", boom)
+    site = _run_site(db, fake_site_scanner, "u2", report, created_at=_at(0))
+    assert site["checkout"]["compared_with"] is None and site["checkout"]["scripts"] == before
+    assert _job(Session, "u2").status == "completed"
+
+
+def test_worker_handles_a_report_with_no_checkout_run(db, fake_site_scanner):
+    _engine, Session = db
+    site = _run_site(db, fake_site_scanner, "r1", {"site": "s.com", "checkout": None})
+    assert site["checkout"] is None and _job(Session, "r1").site_host == "s.com"
+    site = _run_site(db, fake_site_scanner, "r2", {"site": "s.com"})  # no key at all
+    assert "checkout" not in site and _job(Session, "r2").site_host == "s.com"
+    _seed_checkout_job(Session, "prev", _at(5))
+    for state in ("skipped", "stopped", "not_finished"):  # only a run that ran is compared
+        site = _run_site(db, fake_site_scanner, "s_" + state, _checkout_report("s.com", [], state=state))
+        assert site["checkout"]["compared_with"] is None
+
+
 # ---------- HTTP endpoints ----------
 
 @pytest.fixture
@@ -404,8 +659,8 @@ def test_site_scan_dispatches_and_lists_kind(client, monkeypatch):
 
     class FakeTask:
         @staticmethod
-        def delay(*args):
-            sent.append(args)
+        def delay(*args, **kwargs):
+            sent.append((args, kwargs))
 
     monkeypatch.setattr(main, "run_site_scan_worker", FakeTask)
 
@@ -417,7 +672,7 @@ def test_site_scan_dispatches_and_lists_kind(client, monkeypatch):
     assert resp.status_code == 201
     body = resp.json()
     assert body["status"] == "queued" and body["artifact_dir"].endswith(body["task_id"])
-    assert sent == [(body["task_id"], "https://example.com/")]
+    assert sent == [((body["task_id"], "https://example.com/"), {"checkout": False})]
     listed = client.get("/tasks").json()["tasks"][0]
     assert listed["kind"] == "site" and listed["profile"] == "default"
     assert listed["target_url"] == "https://example.com/"
@@ -435,7 +690,7 @@ def test_site_scan_marks_job_failed_when_dispatch_fails(client, db, monkeypatch)
 
     class BrokenTask:
         @staticmethod
-        def delay(*args):
+        def delay(*args, **kwargs):
             raise RuntimeError("broker down")
 
     monkeypatch.setattr(main, "run_site_scan_worker", BrokenTask)

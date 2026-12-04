@@ -1,9 +1,13 @@
 import asyncio
+import logging
 import os
 import traceback
 from typing import Optional
 
 from celery import Celery
+from celery.exceptions import SoftTimeLimitExceeded
+
+logger = logging.getLogger(__name__)
 
 # Initialize Redis Connection
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -118,11 +122,77 @@ def run_scan_worker(job_id: str, url: str, profile: str, task_folder: Optional[s
         db.close()
 
 
+PREVIOUS_RUN_LOOKUP = 20  # how many of the site's latest jobs are read to find its previous checkout run
+
+
+def _previous_checkout_run(db, job):
+    """``(job_id, scripts_raw)`` of the site's previous checkout run, or None.
+
+    Reads at most ``PREVIOUS_RUN_LOOKUP`` jobs, newest first: completed, ``kind == "site"``, the
+    same ``site_host``, another id. The first whose stored report has a checkout that ``ran`` and
+    a ``scripts_raw`` list of dicts is the one; the others (a stopped or skipped run, no checkout,
+    an older report without ``scripts_raw``, unreadable data) are passed over."""
+    from mandacaru.src.database import models
+    from sqlalchemy.orm import joinedload
+
+    jobs = (db.query(models.ScanJob).options(joinedload(models.ScanJob.results))
+            .filter(models.ScanJob.kind == "site", models.ScanJob.status == "completed",
+                    models.ScanJob.site_host == job.site_host, models.ScanJob.id != job.id)
+            .order_by(models.ScanJob.created_at.desc(), models.ScanJob.id.desc())
+            .limit(PREVIOUS_RUN_LOOKUP).all())
+    for candidate in jobs:
+        meta = candidate.results.metadata_json if candidate.results is not None else None
+        site = meta.get("site") if isinstance(meta, dict) else None
+        checkout = site.get("checkout") if isinstance(site, dict) else None
+        if not isinstance(checkout, dict) or checkout.get("state") != "ran":
+            continue
+        raw = checkout.get("scripts_raw")
+        if isinstance(raw, list) and all(isinstance(entry, dict) for entry in raw):
+            return candidate.id, raw
+    return None
+
+
+def _compare_checkout(db, job, report) -> None:
+    """Mark the checkout run's scripts against the site's previous checkout run, in place.
+
+    Compares ``scripts_raw`` with the previous run's ``scripts_raw`` (never the display list,
+    whose ``gone`` entries would come back on every run), then sets ``scripts`` (ordered),
+    ``changes`` and ``compared_with``; ``scripts_raw`` stays as the survey made it. The ``finding``
+    flags on the survey's ``scripts`` are carried over by URL. With no previous run the survey's
+    own account (``first_check``) stands. Never raises (but the soft time limit): a failure is
+    logged and the report is left as the survey built it."""
+    from mandacaru.src.scanner import checkout_scripts
+
+    checkout = report.get("checkout") if isinstance(report, dict) else None
+    if not isinstance(checkout, dict) or checkout.get("state") != "ran" or not job.site_host:
+        return
+    try:
+        current = checkout.get("scripts_raw")
+        previous = _previous_checkout_run(db, job)
+        if previous is None or not isinstance(current, list):
+            return
+        previous_id, previous_raw = previous
+        compared, summary = checkout_scripts.compare(current, previous_raw)
+        tied = {e.get("url") for e in checkout.get("scripts") or [] if isinstance(e, dict) and e.get("finding") is True}
+        marked = [dict(e, finding=e.get("url") in tied) for e in compared]
+        ordered = checkout_scripts.order(marked)
+        checkout["scripts"], checkout["changes"], checkout["compared_with"] = ordered, summary, previous_id
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception:
+        logger.warning("Checkout comparison failed [JOB:%s]; the report keeps the survey's own account",
+                       job.id, exc_info=True)
+
+
 @celery_app.task(name="mandacaru.site_scan", soft_time_limit=240, time_limit=300)
-def run_site_scan_worker(job_id: str, homepage_url: str):
-    """Quick-check a whole site from its homepage; same lifecycle and idempotency as run_scan_worker."""
+def run_site_scan_worker(job_id: str, homepage_url: str, checkout: bool = False):
+    """Quick-check a whole site from its homepage; same lifecycle and idempotency as run_scan_worker.
+
+    ``checkout`` (default False, so a message queued before the flag existed still runs) adds the
+    checkout test run; its scripts are then compared with the site's previous checkout run."""
     # Import INSIDE task to prevent serialization errors in Celery workers
     from mandacaru.src.scanner.engine import MandacaruEngine
+    from mandacaru.src.scanner.card_match import pick_test_card
     from mandacaru.src.scanner.site_engine import SiteScanner
     from mandacaru.src.database.session import SessionLocal
     from mandacaru.src.database import models, ScanResult
@@ -144,7 +214,12 @@ def run_site_scan_worker(job_id: str, homepage_url: str):
         db.commit()
 
         engine = MandacaruEngine(task_id=job_id)  # artifacts land in ARTIFACTS_DIR/<job_id>
-        outcome = run_async(SiteScanner(engine).scan(homepage_url))
+        outcome = run_async(SiteScanner(engine).scan(homepage_url, checkout=checkout,
+                                                     checkout_card=pick_test_card(job_id)))
+        site = outcome.report.get("site")
+        if isinstance(site, str) and site:
+            job.site_host = site  # the host the report is about; the next run's lookup key
+        _compare_checkout(db, job, outcome.report)
 
         # Delete any stale row first so a re-queued message (acks_late) can't collide on the PK.
         db.query(ScanResult).filter_by(job_id=job.id).delete()
