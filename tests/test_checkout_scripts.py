@@ -139,6 +139,52 @@ def test_compare_does_not_mutate_its_inputs():
     assert cur == cur_before
 
 
+def test_a_second_script_on_the_same_path_is_new_not_dropped():
+    from mandacaru.src.scanner.checkout_scripts import compare
+
+    prev = [_s("https://s.test/x.php?f=ok.js")]
+    cur = [_s("https://s.test/x.php?f=ok.js"), _s("https://s.test/x.php?f=evil.js")]
+    out, summary = compare(cur, prev)
+    assert [(e["url"], e["change"]) for e in out] == [("https://s.test/x.php?f=ok.js", "unchanged"),
+                                                       ("https://s.test/x.php?f=evil.js", "new")]
+    assert summary == {"new": 1, "changed": 0, "gone": 0, "first_check": False}
+    # and in the other order the exact match still wins the pairing
+    out, _ = compare(list(reversed(cur)), prev)
+    assert [e["change"] for e in out] == ["new", "unchanged"]
+
+
+def test_two_current_entries_against_one_previous_on_a_path_give_unchanged_plus_new():
+    from mandacaru.src.scanner.checkout_scripts import compare
+
+    out, summary = compare([_s("https://s.test/g.js?id=1"), _s("https://s.test/g.js?id=2")],
+                           [_s("https://s.test/g.js?id=2")])
+    assert [(e["url"], e["change"]) for e in out] == [("https://s.test/g.js?id=1", "new"),
+                                                       ("https://s.test/g.js?id=2", "unchanged")]
+    assert summary["gone"] == 0
+
+
+def test_unpaired_entries_without_an_exact_match_pair_in_list_order():
+    from mandacaru.src.scanner.checkout_scripts import compare
+
+    out, summary = compare([_s("https://s.test/g.js?id=1"), _s("https://s.test/g.js?id=2")],
+                           [_s("https://s.test/g.js?id=7"), _s("https://s.test/g.js?id=8"), _s("https://s.test/g.js?id=9")])
+    assert [e["change"] for e in out] == ["changed", "changed", "gone"]
+    assert out[2]["url"] == "https://s.test/g.js?id=9"
+    assert summary == {"new": 0, "changed": 2, "gone": 1, "first_check": False}
+
+
+def test_a_previous_entry_marked_gone_is_ignored():
+    from mandacaru.src.scanner.checkout_scripts import compare
+
+    prev = [_s("https://s.test/a.js"), _s("https://s.test/old.js", change="gone")]
+    out, summary = compare([_s("https://s.test/a.js")], prev)
+    assert [e["change"] for e in out] == ["unchanged"] and summary["gone"] == 0
+    # it doesn't pair with a current entry either: the script is new (and a.js is gone)
+    out, summary = compare([_s("https://s.test/old.js")], prev)
+    assert [(e["url"], e["change"]) for e in out] == [("https://s.test/old.js", "new"), ("https://s.test/a.js", "gone")]
+    assert summary["new"] == 1 and summary["gone"] == 1
+
+
 # --- order -----------------------------------------------------------------------------
 
 def test_order_other_before_own_then_finding_new_unknown_rest():
@@ -223,17 +269,24 @@ def test_sha256_comes_from_the_body_with_the_same_url():
     assert out[1]["sha256"] is None
 
 
-def test_same_identity_keeps_the_first_entry_and_drops_the_rest():
-    recs = [_rec("https://s.test/a.js?ver=1"), _rec("https://s.test/b.js"), _rec("https://s.test/a.js?ver=2")]
+def test_different_queries_on_one_path_are_separate_entries():
+    recs = [_rec("https://s.test/x.php?f=ok.js"), _rec("https://s.test/x.php?f=evil.js"),
+            _rec("https://www.googletagmanager.com/gtag/js?id=G-1"), _rec("https://www.googletagmanager.com/gtag/js?id=G-2")]
+    out, left_out = _list(recs)
+    assert [e["url"] for e in out] == [r["url"] for r in recs] and left_out == 0
+
+
+def test_an_exact_duplicate_url_is_listed_once():
+    recs = [_rec("https://s.test/a.js?ver=1"), _rec("https://s.test/b.js"), _rec("https://s.test/a.js?ver=1")]
     out, left_out = _list(recs)
     assert [e["url"] for e in out] == ["https://s.test/a.js?ver=1", "https://s.test/b.js"]
-    assert left_out == 0  # dropped duplicates are not "left out past the cap"
+    assert left_out == 0  # a dropped duplicate is not "left out past the cap"
 
 
-def test_duplicates_are_dropped_before_the_cap():
+def test_exact_duplicates_are_dropped_before_the_cap():
     from mandacaru.src.scanner.checkout_scripts import MAX_SCRIPTS
 
-    recs = [_rec("https://o.test/same.js?n=%d" % i) for i in range(MAX_SCRIPTS + 20)]
+    recs = [_rec("https://o.test/same.js")] * (MAX_SCRIPTS + 20)
     out, left_out = _list(recs)
     assert len(out) == 1 and left_out == 0
 
@@ -265,7 +318,7 @@ def test_after_method_flag():
 
 def test_after_method_uses_the_index_in_records_not_in_the_list():
     # an inline/data: record and a duplicate sit before the method click; indexes still count them
-    recs = [{"url": "data:,x"}, _rec("https://o.test/a.js"), _rec("https://o.test/a.js?v=2"), _rec("https://o.test/b.js")]
+    recs = [{"url": "data:,x"}, _rec("https://o.test/a.js"), _rec("https://o.test/a.js"), _rec("https://o.test/b.js")]
     out, _ = _list(recs, method_from=3)
     assert [(e["url"], e["after_method"]) for e in out] == [("https://o.test/a.js", False), ("https://o.test/b.js", True)]
 

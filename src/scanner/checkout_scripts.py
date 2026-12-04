@@ -9,10 +9,16 @@ Everything in the records is page-supplied: URLs are cut to ``MAX_URL_CHARS`` an
 to ``MAX_SCRIPTS`` entries, the overflow is counted. Only hashes and URLs are kept, never a
 body.
 
-A script's identity across runs is its URL without the query and fragment. A changed query
-(``?ver=`` bumps, usually) or a changed body hash on the same identity is "changed". An
-identity that is not in the other list is "new" or "gone": the two are never paired by a
-looser rule, because a skimmer renaming its file must read as a new script, not as an update.
+``script_list`` drops only exact duplicates of the full URL: ``x.php?f=ok.js`` and
+``x.php?f=evil.js`` are two scripts.
+
+Across runs, ``compare`` groups entries by identity (the URL without query and fragment) and
+pairs current and previous entries one to one inside each group: exactly equal URLs first,
+then the rest in list order. A pair whose query or body hash differs is "changed" (a query
+that differs only in ``ver=`` also gets ``ver_from``/``ver_to``). A current entry with no
+partner is "new", a previous one is "gone". Entries of different identities are never paired
+by a looser rule, because a skimmer renaming its file must read as a new script, not as an
+update.
 """
 import hashlib
 from typing import Any, Dict, List, Optional, Tuple
@@ -89,15 +95,14 @@ def script_list(records: List[dict], bodies: List[Tuple[str, bytes]], store_host
     """The checkout page's scripts, labelled. ``method_from`` is the index in ``records`` of
     the first tracer record made after the first payment-method selection (None: none).
 
-    Scripts with the same identity (URL without query and fragment) are listed once, the
-    first one wins. Returns ``(entries, left_out)``: at most ``MAX_SCRIPTS`` entries and how
+    A URL that appears more than once is listed once (the first). Returns ``(entries, left_out)``: at most ``MAX_SCRIPTS`` entries and how
     many more there were."""
     hashes = {}  # type: Dict[str, str]
     for url, body in bodies or []:
         if isinstance(url, str) and isinstance(body, (bytes, bytearray)):
             hashes.setdefault(_cut(url), hashlib.sha256(bytes(body)).hexdigest())
     entries = []  # type: List[dict]
-    seen = set()
+    seen = set()  # URLs already listed
     for index, record in enumerate(records or []):
         if not isinstance(record, dict):
             continue
@@ -105,10 +110,9 @@ def script_list(records: List[dict], bodies: List[Tuple[str, bytes]], store_host
         if not url.lower().startswith(("http://", "https://")):
             continue  # data:/blob: scripts are runtime code, reported by the eval capture
         host = _host(url)
-        identity = _identity(url)
-        if not host or identity in seen:
+        if not host or url in seen:
             continue
-        seen.add(identity)
+        seen.add(url)
         group, label, vendor = _label(host, store_host)
         entries.append({
             "url": url,
@@ -146,10 +150,15 @@ def _clean(entry: Dict[str, Any]) -> Dict[str, Any]:
     return {key: value for key, value in entry.items() if key not in _CHANGE_KEYS}
 
 
+def _url_of(entry: Dict[str, Any]) -> str:
+    return entry["url"] if isinstance(entry.get("url"), str) else ""
+
+
 def compare(current: List[dict], previous: Optional[List[dict]]) -> Tuple[List[dict], dict]:
     """Mark each current entry against the previous run's list. New dicts are returned; the
     inputs are left alone. ``previous`` that is not a list of dicts counts as no previous run
-    (``first``). Entries that were there before and are not now are appended as ``gone``."""
+    (``first``). Previous entries with no partner are appended as ``gone``; previous entries
+    already marked ``gone`` are ignored."""
     current = [entry for entry in current or [] if isinstance(entry, dict)]
     if not isinstance(previous, list) or not all(isinstance(entry, dict) for entry in previous):
         previous = None
@@ -157,37 +166,56 @@ def compare(current: List[dict], previous: Optional[List[dict]]) -> Tuple[List[d
         out = [dict(entry, change="first") for entry in current]
         return out, {"new": 0, "changed": 0, "gone": 0, "first_check": True}
 
-    before = {}  # type: Dict[str, dict]
-    for entry in previous:
-        if isinstance(entry.get("url"), str):
-            before.setdefault(_identity(entry["url"]), entry)
+    # Pair current and previous entries one to one inside each identity: exactly equal URLs
+    # first, then the rest in list order. A previous entry marked "gone" is ignored, so an old
+    # compare output fed back in can't make a script go "gone" forever.
+    old_by_identity = {}  # type: Dict[str, List[int]]
+    for index, old in enumerate(previous):
+        if isinstance(old.get("url"), str) and old.get("change") != "gone":
+            old_by_identity.setdefault(_identity(old["url"]), []).append(index)
+    new_by_identity = {}  # type: Dict[str, List[int]]
+    for index, entry in enumerate(current):
+        new_by_identity.setdefault(_identity(_url_of(entry)), []).append(index)
+    partner = {}  # type: Dict[int, int]  # current index -> previous index
+    paired_old = set()
+    for identity, new_indexes in new_by_identity.items():
+        free_old = list(old_by_identity.get(identity, []))
+        rest = []
+        for index in new_indexes:
+            match = next((o for o in free_old if previous[o]["url"] == _url_of(current[index])), None)
+            if match is None:
+                rest.append(index)
+            else:
+                free_old.remove(match)
+                partner[index] = match
+        for index, match in zip(rest, free_old):
+            partner[index] = match
+        paired_old.update(partner[index] for index in new_indexes if index in partner)
+
     out = []
-    now = set()
     counts = {"new": 0, "changed": 0, "gone": 0}
-    for entry in current:
-        url = entry.get("url") if isinstance(entry.get("url"), str) else ""
-        identity = _identity(url)
-        now.add(identity)
-        old = before.get(identity)
+    for index, entry in enumerate(current):
+        url = _url_of(entry)
         marked = dict(entry)
-        if old is None:
+        if index not in partner:
             change = "new"
-        elif _defrag(url) != _defrag(old["url"]):
-            change = "changed"
-            ver = _ver_change(url, old["url"])
-            if ver is not None:
-                marked["ver_from"], marked["ver_to"] = ver
         else:
-            cur_hash, old_hash = entry.get("sha256"), old.get("sha256")
-            changed = bool(cur_hash and old_hash and cur_hash != old_hash)
-            change = "changed" if changed else "unchanged"
+            old = previous[partner[index]]
+            if _defrag(url) != _defrag(old["url"]):
+                change = "changed"
+                ver = _ver_change(url, old["url"])
+                if ver is not None:
+                    marked["ver_from"], marked["ver_to"] = ver
+            else:
+                cur_hash, old_hash = entry.get("sha256"), old.get("sha256")
+                change = "changed" if cur_hash and old_hash and cur_hash != old_hash else "unchanged"
         marked["change"] = change
         if change in counts:
             counts[change] += 1
         out.append(marked)
-    for identity, old in before.items():
-        if identity not in now:
-            out.append(dict(_clean(old), change="gone"))
+    for index in sorted(i for indexes in old_by_identity.values() for i in indexes):
+        if index not in paired_old:
+            out.append(dict(_clean(previous[index]), change="gone"))
             counts["gone"] += 1
     counts["first_check"] = False
     return out, counts
