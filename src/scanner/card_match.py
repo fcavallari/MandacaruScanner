@@ -1,0 +1,263 @@
+"""Find the checkout run's test card number in recorded requests, and say where each request went.
+
+Pure: no I/O. Requests are attacker-controlled, so every search is ``bytes.find`` over at most
+``MAX_SCAN_BYTES`` (linear), and a snippet is a bounded window with the number masked to its last
+four digits: neither the report nor a log ever holds the whole number.
+
+The number is looked for as plain digits, as four groups of four (space, ``%20`` or ``+``
+between them) and inside base64 (standard or URL-safe alphabet, any of the three alignments, plain
+or grouped). A number sent through anything else (XOR, a cipher, per-digit escapes) is not found.
+"""
+import base64
+import hashlib
+from typing import Dict, List, Optional, Sequence, Tuple
+from urllib.parse import parse_qsl, urlsplit
+
+from .code_origin import PAYMENT_PROVIDERS, _owner_key
+from .site_identity import on_site
+from .snippets import cut_snippet
+
+# Published test numbers only (never 4111111111111111 or 4242424242424242), rotated by job.
+TEST_CARDS = ("5555555555554444", "4000056655665556", "6011111111111117", "5200828282828210")  # type: Tuple[str, ...]
+
+MAX_SCAN_BYTES = 65_536  # of a URL; the gate already caps a body at the same size
+MAX_URL_CHARS = 300      # a URL or host kept in a report
+MASK_CHAR = "•"
+
+# Store routes whose requests legitimately carry the card number (the order itself, the cart
+# and the classic checkout's refresh): not card theft whatever they contain.
+_EXEMPT_ROUTES = frozenset(("/wc/store/v1/checkout", "/wc/store/v1/batch", "/wc/store/v1/cart"))
+_EXEMPT_ROUTE_TREE = "/wc/store/v1/cart/"
+_EXEMPT_AJAX = frozenset(("checkout", "update_order_review"))
+
+
+def pick_test_card(seed: str) -> str:
+    """One of ``TEST_CARDS``, by a SHA-256 of ``seed`` (the job id): the same in every process."""
+    digest = hashlib.sha256(str(seed).encode("utf-8", "replace")).digest()
+    return TEST_CARDS[int.from_bytes(digest, "big") % len(TEST_CARDS)]
+
+
+# --- the number in its forms ---------------------------------------------------------------------
+
+def _valid(number: object) -> bool:
+    return isinstance(number, str) and number.isascii() and number.isdigit() and len(number) >= 12
+
+
+def _groups(number: str) -> List[str]:
+    return [number[i:i + 4] for i in range(0, len(number), 4)]
+
+
+def _b64_cores(text: bytes) -> List[bytes]:
+    """The base64 characters that depend on ``text`` alone, for each of the three alignments
+    (0, 1 or 2 bytes ahead of it in the stream), in both alphabets. Output character j covers
+    bits 6j..6j+5, so it is fixed by ``text`` when those bits all lie inside bytes k..k+len-1."""
+    cores = []  # type: List[bytes]
+    for lead in range(3):
+        first = -(-8 * lead // 6)                        # ceil(8*lead / 6)
+        last = (8 * (lead + len(text))) // 6             # one past the last fully covered character
+        std = base64.b64encode(b"\x00" * lead + text).rstrip(b"=")[first:last]
+        url = base64.urlsafe_b64encode(b"\x00" * lead + text).rstrip(b"=")[first:last]
+        for core in (std, url):
+            if core and core not in cores:
+                cores.append(core)
+    return cores
+
+
+def _needles(number: str) -> List[Tuple[str, bytes]]:
+    """``(encoding, bytes)`` for every form searched, in the order a match is reported."""
+    if not _valid(number):
+        return []
+    groups = _groups(number)
+    plain = number.encode("ascii")
+    spaced = " ".join(groups).encode("ascii")
+    out = [("plain", plain), ("spaced", spaced),
+           ("url", "%20".join(groups).encode("ascii")), ("url", "+".join(groups).encode("ascii"))]
+    for text in (plain, spaced):
+        out.extend(("base64", core) for core in _b64_cores(text))
+    return out
+
+
+def _find(data: bytes, number: str) -> Optional[Tuple[str, int, int]]:
+    """``(encoding, offset, length)`` of the first form found, in the order of ``_needles``."""
+    if not isinstance(data, (bytes, bytearray)):
+        return None
+    data = bytes(data)
+    for encoding, needle in _needles(number):
+        offset = data.find(needle)
+        if offset >= 0:
+            return encoding, offset, len(needle)
+    return None
+
+
+def find_card(data: bytes, number: str) -> Optional[Tuple[str, int]]:
+    """``(encoding, offset)`` of the first form of ``number`` found in ``data``, else None.
+
+    Encoding is ``plain``, ``spaced``, ``url`` or ``base64``; the offset is where the match starts
+    (for base64, where the matching core starts). Forms are tried in that order."""
+    found = _find(data, number)
+    return None if found is None else (found[0], found[1])
+
+
+# --- masking --------------------------------------------------------------------------------------
+
+def _mask_text(number: str) -> str:
+    return MASK_CHAR * 12 + number[-4:]
+
+
+def _occurrences(data: bytes, number: str) -> List[Tuple[int, int]]:
+    """Every occurrence of every form as non-overlapping ``(start, end)``, in order."""
+    spans = []  # type: List[Tuple[int, int]]
+    for _, needle in _needles(number):
+        pos = data.find(needle)
+        while pos >= 0:
+            spans.append((pos, pos + len(needle)))
+            pos = data.find(needle, pos + 1)
+    spans.sort()
+    merged = []  # type: List[Tuple[int, int]]
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _masked(data: bytes, number: str) -> Tuple[bytes, List[Tuple[int, int]]]:
+    """``data`` with every occurrence replaced by the mask, and the spans that were replaced."""
+    spans = _occurrences(data, number)
+    if not spans:
+        return data, spans
+    mask = _mask_text(number).encode("utf-8")
+    out, last = [], 0
+    for start, end in spans:
+        out.append(data[last:start])
+        out.append(mask)
+        last = end
+    out.append(data[last:])
+    return b"".join(out), spans
+
+
+def _shift(pos: int, spans: Sequence[Tuple[int, int]], mask_len: int, end: bool) -> int:
+    """Where ``pos`` of the original data lands once the spans are masked. A position inside a
+    span moves to the start of its mask (``end`` False) or to the end of it (``end`` True)."""
+    moved = 0
+    for start, stop in spans:
+        if stop <= pos:
+            moved += mask_len - (stop - start)
+        elif start < pos:
+            return start + moved + (mask_len if end else 0)
+        else:
+            break
+    return pos + moved
+
+
+def masked_window(data: bytes, offset: int, length: int, number: str) -> dict:
+    """A ``cut_snippet`` window around ``data[offset:offset + length]`` with every occurrence of
+    ``number`` in the data (any of the four forms, a base64 core included) replaced by twelve
+    bullets and the number's last four digits. The data is masked before the window is cut, so
+    an occurrence at the window's edge is never left half-shown."""
+    if not isinstance(data, (bytes, bytearray)) or not _valid(number):
+        return cut_snippet(b"", 0, 0)
+    masked, spans = _masked(bytes(data), number)
+    mask_len = len(_mask_text(number).encode("utf-8"))
+    start = _shift(offset, spans, mask_len, False)
+    end = _shift(offset + max(0, length), spans, mask_len, True)
+    return cut_snippet(masked, start, end)
+
+
+# --- where a request went -------------------------------------------------------------------------
+
+def _host(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def _bare_host(site_host: str) -> str:
+    """``site_host`` without a port, lower-case."""
+    try:
+        return (urlsplit("//" + (site_host or "")).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _exempt_route(route: str) -> bool:
+    route = route.rstrip("/")
+    return route in _EXEMPT_ROUTES or route.startswith(_EXEMPT_ROUTE_TREE)
+
+
+def _is_store_route(path: str, query: str) -> bool:
+    """The path or query names one of the exempt store routes. Segments are matched whole
+    (``/wc/store/v1/checkoutX`` is not the checkout) and ``rest_route`` is read URL-decoded."""
+    segments = path.split("/")
+    if "wp-json" in segments:  # also a WordPress install in a subdirectory
+        rest = "/" + "/".join(segments[segments.index("wp-json") + 1:])
+        if _exempt_route(rest):
+            return True
+    params = parse_qsl(query, keep_blank_values=True)
+    last = {}  # type: Dict[str, str]
+    for key, value in params:  # PHP keeps the last of a repeated key
+        last[key] = value
+    return _exempt_route(last.get("rest_route", "")) or last.get("wc-ajax") in _EXEMPT_AJAX
+
+
+def request_class(url: str, store_host: str) -> str:
+    """``provider`` (a known payment provider's host), ``store_checkout`` (the store's own
+    order, cart or checkout-refresh route), ``store_other`` (anything else on the store's site)
+    or ``other`` (everything else, an unparseable URL included). Ports are ignored."""
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower().rstrip(".")
+    except (ValueError, AttributeError):
+        return "other"
+    if not host:
+        return "other"
+    if _owner_key(host) in PAYMENT_PROVIDERS:
+        return "provider"
+    if on_site(host, _bare_host(store_host)):
+        return "store_checkout" if _is_store_route(parts.path, parts.query) else "store_other"
+    return "other"
+
+
+# --- hits -----------------------------------------------------------------------------------------
+
+def _mask_url(url: bytes, number: str) -> str:
+    return _masked(url, number)[0].decode("utf-8", "replace").replace("\x00", "")
+
+
+def card_hits(requests: list, number: str, store_host: str, limit: int = 20) -> Tuple[List[dict], int]:
+    """The requests that carry ``number``, at most ``limit`` of them, and how many more there were.
+
+    Each request counts once: the first match in its URL, else in its body. Requests to a payment
+    provider or on a store checkout route are skipped (not counted). A hit is ``class``, ``host``,
+    ``url`` (masked, at most 300 characters), ``method``, ``phase``, ``encoding`` and a masked
+    ``snippet`` of the matching text. Only the first 65 536 bytes of a URL are read."""
+    hits = []  # type: List[dict]
+    beyond = 0
+    for request in requests:
+        url = str(request.url or "")
+        klass = request_class(url, store_host)
+        if klass in ("provider", "store_checkout"):
+            continue
+        url_bytes = url.encode("utf-8", "replace")[:MAX_SCAN_BYTES]
+        data, found = url_bytes, _find(url_bytes, number)
+        if found is None:
+            data = request.body if isinstance(request.body, (bytes, bytearray)) else b""
+            found = _find(data, number)
+        if found is None:
+            continue
+        if len(hits) >= limit:
+            beyond += 1
+            continue
+        encoding, offset, length = found
+        hits.append({
+            "class": klass,
+            "host": _host(url)[:MAX_URL_CHARS],
+            "url": _mask_url(url_bytes, number)[:MAX_URL_CHARS],
+            "method": request.method,
+            "phase": request.phase,
+            "encoding": encoding,
+            "snippet": masked_window(bytes(data), offset, length, number),
+        })
+    return hits, beyond
