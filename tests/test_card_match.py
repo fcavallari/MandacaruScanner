@@ -303,7 +303,29 @@ def test_card_hits_cut_host_and_url_and_never_store_the_number_in_the_url():
     assert len(hits) == 2
     assert len(hits[0]["host"]) == 300 and len(hits[0]["url"]) == 300
     assert hits[1]["url"] == "https://evil.test/c.php?cc=" + "•" * 12 + "4444"
-    assert all(n not in h["url"] for h in hits)
+    assert all(n not in h["url"] and n not in h["host"] for h in hits)
+
+
+def test_card_hits_never_store_the_number_in_the_host():
+    from mandacaru.src.scanner.card_match import card_hits
+
+    n = "5555555555554444"
+    mask = "\u2022" * 12 + "4444"
+    b64 = base64.b64encode(("cc=" + n).encode()).decode().rstrip("=")  # case-sensitive: the host parse must not lower it first
+    urls = ["https://%s.evil.test/x" % n,
+            "https://a.%s.evil.test/?q=1" % n,
+            "https://%s.evil.test:8443/x" % n,
+            "https://%s.evil.test/x" % b64,
+            "https://5555%205555%205555%204444.evil.test/x"]
+    hits, _ = card_hits([_request(u) for u in urls], n, "shop.test")
+    assert len(hits) == 5
+    assert hits[0]["host"] == mask + ".evil.test"
+    assert hits[1]["host"] == "a." + mask + ".evil.test"
+    assert hits[2]["host"] == mask + ".evil.test"
+    for h in hits:
+        for form in (n, b64, "5555%205555%205555%204444"):
+            assert form not in h["host"].lower() and form not in h["url"] and form not in h["snippet"]["text"]
+        assert h["host"].endswith(".evil.test")
 
 
 def test_card_hits_tolerates_garbage_requests():

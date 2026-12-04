@@ -230,8 +230,8 @@ def card_hits(requests: list, number: str, store_host: str, limit: int = 20) -> 
     """The requests that carry ``number``, at most ``limit`` of them, and how many more there were.
 
     Each request counts once: the first match in its URL, else in its body. Requests to a payment
-    provider or on a store checkout route are skipped (not counted). A hit is ``class``, ``host``,
-    ``url`` (masked, at most 300 characters), ``method``, ``phase``, ``encoding`` and a masked
+    provider or on a store checkout route are skipped (not counted). A hit is ``class``,
+    ``host`` and ``url`` (both masked, at most 300 characters each), ``method``, ``phase``, ``encoding`` and a masked
     ``snippet`` of the matching text. Only the first 65 536 bytes of a URL are read."""
     hits = []  # type: List[dict]
     beyond = 0
@@ -251,10 +251,11 @@ def card_hits(requests: list, number: str, store_host: str, limit: int = 20) -> 
             beyond += 1
             continue
         encoding, offset, length = found
+        masked_url = _mask_url(url_bytes, number)  # the host is read from this: a label can carry the number
         hits.append({
             "class": klass,
-            "host": _host(url)[:MAX_URL_CHARS],
-            "url": _mask_url(url_bytes, number)[:MAX_URL_CHARS],
+            "host": _host(masked_url)[:MAX_URL_CHARS],
+            "url": masked_url[:MAX_URL_CHARS],
             "method": request.method,
             "phase": request.phase,
             "encoding": encoding,
