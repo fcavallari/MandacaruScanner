@@ -501,6 +501,60 @@ async def test_frame_over_place_order_is_never_clicked(checkout_server, tmp_path
     assert checkout_server.order_hits() == {}
 
 
+@pytest.mark.asyncio
+async def test_frame_in_a_shadow_root_over_place_order_is_never_clicked(checkout_server, tmp_path, monkeypatch):
+    """elementFromPoint names the shadow host, not the frame: the frames' own boxes catch it."""
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="shadowframe")
+    record = r.metadata["checkout"]
+    assert record["cover"]["covered"] is True and record["cover"]["by"].startswith("div#sf-host")
+    assert record["not_clicked"] == "frame" and record["clicked"] is False
+    assert ("click", False) in _steps(record)
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_focus_moved_into_a_frame_gets_nothing_typed(checkout_server, tmp_path, monkeypatch):
+    """No keyboard input: a focus handler that sends focus to a provider-shaped frame (whose window
+    focuses its own card field) receives nothing, and the store's field still gets the number."""
+    since_log = len(checkout_server.requests(host="localhost"))
+    since = len(checkout_server.collected)
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="focussteal")
+    record = r.metadata["checkout"]
+    assert record["card_typed"] is True and "card_number" in record["filled"]
+    assert any(q["path"] == "/provider-frame.html" for q in checkout_server.requests(host="localhost")[since_log:])
+    assert not any(q["path"] == "/frame-typed" for q in checkout_server.requests(host="localhost")[since_log:])
+    sent = [c["body"] for c in _collected(checkout_server, since) if c["query"] == "k=steal"]
+    assert sent == [b"num=" + CARD.encode()]  # the field's own value, set once
+    assert record["clicked"] is True and record["order_request_failed"] is True
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_methods_that_fail_to_select_are_not_listed_and_reselection_failure_stops(
+        checkout_server, tmp_path, monkeypatch):
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="lockcard")
+    record = r.metadata["checkout"]
+    assert record["methods"] == ["cod", "testcard", "bacs"]  # the hidden "ghost" couldn't be selected
+    assert [s["after"] for s in record["snapshots"]] == ["load", "cod", "testcard", "bacs"]
+    assert ("methods", True) in _steps(record)
+    assert record["steps"][-1] == {"step": "methods", "ok": False,
+                                   "why": "the card-taking method couldn't be selected again"}
+    assert record["method"] is None and record["filled"] == [] and record["card_typed"] is False
+    assert record["guard"] is None and record["clicked"] is False
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_page_never_network_idle_stops_at_the_deadline(checkout_server, tmp_path, monkeypatch):
+    start = time.monotonic()
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="busy", deadline_s=8.0)
+    record = r.metadata["checkout"]
+    assert record["stopped"] == "deadline"
+    assert record["guard"] is None and record["clicked"] is False
+    assert time.monotonic() - start < 40  # the engine's own steps after the run included
+    assert checkout_server.order_hits() == {}
+
+
 # ---------- no browser ----------
 
 @pytest.mark.asyncio
@@ -579,6 +633,12 @@ def test_order_requests_are_the_two_order_routes_posted_without_override():
     assert is_order_request(req("https://shop.example/?rest_route=/wc/store/v1/checkout"), shop)
     assert is_order_request(req("https://shop.example/?rest_route=%2Fwc%2Fstore%2Fv1%2Fcheckout"), shop)
     assert not is_order_request(req("https://shop.example/wp-json/wc/store/v1/checkout", override="PUT"), shop)
+    # the effective method: the override, in whatever case the gate recorded it
+    assert is_order_request(req("https://shop.example/wp-json/wc/store/v1/checkout", override="POST"), shop)
+    assert is_order_request(req("https://shop.example/?wc-ajax=checkout", override="post"), shop)
+    assert is_order_request(req("https://shop.example/?wc-ajax=checkout&_method=POST", method="GET",
+                                override="POST"), shop)
+    assert not is_order_request(req("https://shop.example/?wc-ajax=checkout", override="put"), shop)
     assert not is_order_request(req("https://shop.example/?wc-ajax=checkout", method="GET"), shop)
     assert not is_order_request(req("https://shop.example/?wc-ajax=update_order_review"), shop)
     assert not is_order_request(req("https://shop.example/wp-json/wc/store/v1/checkoutX"), shop)
@@ -607,3 +667,32 @@ def test_card_field_roles_and_values():
     assert card_value("card_expiry", CARD) == "12 / 34"
     assert card_value("card_exp_month", CARD) == "12" and card_value("card_exp_year", CARD) == "2034"
     assert card_value("card_cvc", CARD) == "123"
+
+
+@pytest.mark.asyncio
+async def test_settle_never_waits_past_the_deadline():
+    """Playwright reads timeout=0 as no timeout: with no time left nothing is awaited at all, and
+    a load-state wait that never returns is bounded by the time left."""
+    import asyncio
+
+    from mandacaru.src.scanner.checkout_check import CheckoutDriver, _OutOfTime
+
+    calls = []
+
+    class NeverIdle:
+        async def wait_for_load_state(self, state, timeout):
+            calls.append(timeout)
+            await asyncio.sleep(3600)
+
+    class Quiet:
+        open = set()
+
+    driver = CheckoutDriver("https://shop.example/", "shop.example", CARD, time.monotonic() - 1)
+    with pytest.raises(_OutOfTime):
+        await driver._settle(NeverIdle(), Quiet())
+    assert calls == []
+    driver.deadline = time.monotonic() + 0.3
+    start = time.monotonic()
+    await driver._settle(NeverIdle(), Quiet())
+    assert time.monotonic() - start < 1.5
+    assert len(calls) == 1 and 1 <= calls[0] <= 300

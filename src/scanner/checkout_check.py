@@ -14,7 +14,8 @@ The engine runs it through ``LoadOptions(checkout=CheckoutDriver(...))`` (engine
   (at most 5, a ``checkout_snapshot`` after each), selects the card-taking one, fills the fixed
   test details and the test card (card inputs of the top document only: never a provider's or any
   other frame), ticks the terms box, and, only while ``gate.confirmed`` holds, arms the gate and
-  clicks Place Order with the mouse at the point ``place_order_cover`` gave. ``confirmed`` is read
+  clicks Place Order with the mouse at the point ``place_order_cover`` gave, unless a child frame's
+  box holds that point (the click would go into the frame). ``confirmed`` is read
   before arming and again as the last thing before the click; the page's URL is checked to be on
   the store's site before every method, every fill and the click. After the click it waits
   ``CLICK_WAIT_S`` and reads the gate's failed requests: an order request among them means the
@@ -29,8 +30,10 @@ Everything the store returns is attacker input: bodies are read up to ``MAX_FETC
 Content-Length) and searched over their first ``MAX_CHARS`` characters with bounded regexes, and
 stored text is cut. DOM work goes through Playwright locators (its utility world), never the
 page's main world, so the eval capture's seal stays valid and no main-world read of a card input
-is ever made by the scanner (fill, check and the visibility tests are Playwright's own utility-world
-actions; the snapshot and cover probes run in isolated worlds). After ``prepare`` nothing is
+is ever made by the scanner (check and the visibility tests are Playwright's own utility-world
+actions; the snapshot and cover probes run in isolated worlds). Fields are filled without any
+keyboard input: from an isolated world, the native value setter and then input, change and blur
+events, so no focus handler can steer the test card into a frame. After ``prepare`` nothing is
 requested or navigated to by the driver: no ``goto`` and no ``ctx.request``, so no add-to-cart URL.
 ``deadline`` is absolute ``time.monotonic()`` seconds, checked before each step, each method and
 each field.
@@ -111,6 +114,62 @@ CARD_EXPIRY, CARD_EXP_MONTH, CARD_EXP_YEAR, CARD_CVC = "12 / 34", "12", "2034", 
 FRAME_TAGS = ("iframe", "frame", "object", "embed", "fencedframe", "portal")
 
 ORDER_ROUTE = "/wc/store/v1/checkout"
+MAX_FRAMES_CHECKED = 200  # child frames whose box is checked against the click point; more: no click
+
+# The form, read and set without the keyboard, in a fresh isolated world of the top document (where
+# the page's scripts can't redefine what is called, and the value getters it hooks aren't used):
+# the fields matching each selector (in the document and its open shadow roots, not in frames) are
+# kept in that world only, and described. __GROUPS__ is [[selector, cap], ...].
+_FIELDS_JS = r"""
+(() => {
+  const roots = [document];
+  let walked = 0;
+  for (let r = 0; r < roots.length && r < 50; r++) {
+    const all = roots[r].querySelectorAll('*');
+    for (let i = 0; i < all.length && walked < 20000; i++, walked++) {
+      if (all[i].shadowRoot) roots.push(all[i].shadowRoot);
+    }
+  }
+  const visible = (el) => {
+    const b = el.getBoundingClientRect();
+    return b.width > 0 && b.height > 0 && getComputedStyle(el).visibility === 'visible';
+  };
+  const cut = (v) => (typeof v === 'string' ? v.slice(0, 200) : '');
+  const kept = [], out = [];
+  for (const [selector, cap] of __GROUPS__) {
+    const found = [];
+    for (const root of roots) {
+      let list = [];
+      try { list = root.querySelectorAll(selector); } catch (e) { list = []; }
+      for (let i = 0; i < list.length && found.length < cap; i++) found.push(list[i]);
+      if (found.length >= cap) break;
+    }
+    out.push(found.map((el) => {
+      kept.push(el);
+      return { i: kept.length - 1, visible: visible(el), editable: !el.disabled && !el.readOnly,
+               empty: el.value === '', autocomplete: cut(el.getAttribute('autocomplete')),
+               name: cut(el.getAttribute('name')), id: cut(el.getAttribute('id')) };
+    }));
+  }
+  globalThis.__mandacaruFields = kept;
+  return out;
+})()
+"""
+# Set one kept field: the native value setter (a React-controlled input sees the change), then
+# bubbling input and change, then blur and focusout. Focus never moves: nothing is typed.
+_SET_JS = r"""
+((i, v) => {
+  const el = (globalThis.__mandacaruFields || [])[i];
+  if (!el || !el.isConnected) return false;
+  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, v);
+  el.dispatchEvent(new InputEvent('input', {bubbles: true, composed: true}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+  el.dispatchEvent(new FocusEvent('blur'));
+  el.dispatchEvent(new FocusEvent('focusout', {bubbles: true, composed: true}));
+  return true;
+})(__I__, __V__)
+"""
 
 _CARD_ROLES = (  # (role, substrings of the name or id), the first match wins
     ("card_cvc", ("cvc", "cvv", "cvn", "csc", "cardcode", "card_code", "card-code")),
@@ -195,10 +254,13 @@ def card_value(role: str, card: str) -> Optional[str]:
 
 
 def is_order_request(request: Any, store_host: str) -> bool:
-    """``request`` (a ``GateRequest``) is an order: a POST without a method override, on the store's
-    site, to ``/wc/store/v1/checkout`` (under ``wp-json`` or as ``?rest_route=``) or ``?wc-ajax=checkout``.
-    A POST overridden to PUT on the same route is the block checkout's totals update, not an order."""
-    if str(getattr(request, "method", "")).upper() != "POST" or getattr(request, "method_override", None) is not None:
+    """``request`` (a ``GateRequest``) is an order: its effective method (the override, else the
+    method, any case) is POST, on the store's site, to ``/wc/store/v1/checkout`` (under ``wp-json`` or
+    as ``?rest_route=``) or ``?wc-ajax=checkout``. A POST overridden to PUT on the same route is the
+    block checkout's totals update, not an order."""
+    # The effective method: the gate records an override (header or ``_method``) in its original case.
+    effective = getattr(request, "method_override", None) or getattr(request, "method", None) or ""
+    if str(effective).upper() != "POST":
         return False
     try:
         parts = urlsplit(str(getattr(request, "url", "") or ""))
@@ -517,10 +579,20 @@ class CheckoutDriver:
             raise _OutOfTime()
         return max(0.1, min(cap, left))
 
+    async def _bounded(self, make: Any, cap: float = ACTION_TIMEOUT_S) -> Any:
+        """``await make()`` within min(cap, time left). The bound is taken first, so with no time
+        left nothing is started (raises _OutOfTime)."""
+        timeout = self._timeout_s(cap)
+        return await asyncio.wait_for(make(), timeout)
+
     async def _on_store(self, page: Any, step: str) -> bool:
         """The page is still on the store's site (the same test as every URL prepare() used);
         else the run stops here, before anything is typed or clicked."""
-        if not page.is_closed() and await self._allowed(page.url):
+        try:
+            allowed = not page.is_closed() and await self._bounded(lambda: self._allowed(page.url))
+        except asyncio.TimeoutError:
+            allowed = False
+        if allowed:
             return True
         self._stop(step, "no_checkout", "the page left the store's site")
         return False
@@ -531,7 +603,7 @@ class CheckoutDriver:
 
     async def _snapshot(self, cdp: Any, frame_id: str, after: str) -> Dict[str, Any]:
         try:
-            snap = await asyncio.wait_for(checkout_snapshot(cdp, frame_id), self._timeout_s(PROBE_TIMEOUT_S))
+            snap = await self._bounded(lambda: checkout_snapshot(cdp, frame_id), PROBE_TIMEOUT_S)
         except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as exc:
             print(f"[checkout] snapshot failed: {str(exc)[:200]}")
             snap = {"card_inputs": 0, "provider_frames": []}
@@ -542,11 +614,17 @@ class CheckoutDriver:
 
     async def _settle(self, page: Any, inflight: _InFlight) -> None:
         """Network idle (at most SETTLE_S), then no request of the page in flight for QUIET_S,
-        within the same SETTLE_S. The first returns at once once the document has been idle."""
-        budget = min(SETTLE_S, max(0.0, self._left_s()))
+        within the same SETTLE_S. The first returns at once once the document has been idle.
+        Never past the deadline: with no time left it raises _OutOfTime (Playwright reads a
+        timeout of 0 as no timeout)."""
+        left = self._left_s()
+        if left <= 0:
+            raise _OutOfTime()
+        budget = min(SETTLE_S, left)
         start = time.monotonic()
         try:
-            await page.wait_for_load_state("networkidle", timeout=budget * 1000)
+            await asyncio.wait_for(page.wait_for_load_state("networkidle", timeout=max(1.0, budget * 1000)),
+                                   budget + 0.5)
         except (PlaywrightError, asyncio.TimeoutError):
             pass
         quiet_since: Optional[float] = None
@@ -562,7 +640,7 @@ class CheckoutDriver:
 
     async def _visible(self, locator: Any) -> bool:
         try:
-            return bool(await asyncio.wait_for(locator.is_visible(), self._timeout_s()))
+            return bool(await self._bounded(locator.is_visible))
         except (PlaywrightError, asyncio.TimeoutError):
             return False
 
@@ -570,7 +648,7 @@ class CheckoutDriver:
         """The payment radios' values, in document order (at most MAX_RADIOS; "" for none)."""
         radios = main.locator(METHOD_SELECTOR)
         try:
-            count = await asyncio.wait_for(radios.count(), self._timeout_s())
+            count = await self._bounded(radios.count)
         except (PlaywrightError, asyncio.TimeoutError):
             return []
         values = []
@@ -582,15 +660,19 @@ class CheckoutDriver:
             values.append((value or "")[:MAX_VALUE_CHARS])
         return values
 
-    async def _select(self, main: Any, value: str) -> bool:
+    async def _select(self, main: Any, value: str, mark: bool = False) -> bool:
         """Check the payment radio whose value is ``value`` (found again by index: the list may have
-        been re-rendered). Never builds a selector from the page's value."""
+        been re-rendered). Never builds a selector from the page's value. ``mark``: take
+        ``method_from`` (the tracer's record count) just before the check."""
         values = await self._method_values(main)
         if value not in values:
             return False
         radio = main.locator(METHOD_SELECTOR).nth(values.index(value))
         try:
-            await radio.check(timeout=self._timeout_s() * 1000)
+            timeout_ms = self._timeout_s() * 1000
+            if mark and self.tracer is not None:
+                self.method_from = len(self.tracer.records)
+            await radio.check(timeout=timeout_ms)
             return True
         except PlaywrightError as exc:
             print(f"[checkout] payment method not selected: {str(exc)[:200]}")
@@ -600,7 +682,7 @@ class CheckoutDriver:
         """Visible card inputs of the top document (the snapshot counts hidden ones too)."""
         inputs = main.locator("css=" + CARD_SELECTOR)
         try:
-            count = await asyncio.wait_for(inputs.count(), self._timeout_s())
+            count = await self._bounded(inputs.count)
         except (PlaywrightError, asyncio.TimeoutError):
             return 0
         return sum([await self._visible(inputs.nth(i)) for i in range(min(count, MAX_CARD_INPUTS))])
@@ -609,67 +691,93 @@ class CheckoutDriver:
         if name not in self.record["filled"]:
             self.record["filled"].append(name)
 
-    async def _fill(self, locator: Any, value: str) -> bool:
-        """Type ``value`` (Playwright's fill dispatches input and change) and leave the field, so
-        blur fires. Focus never moves on to the next element (Tab could land in a provider's frame)."""
+    async def _world_eval(self, cdp: Any, context: int, expression: str) -> Any:
+        out = await self._bounded(lambda: cdp.send("Runtime.evaluate", {
+            "expression": expression, "contextId": context, "returnByValue": True}), PROBE_TIMEOUT_S)
+        if not isinstance(out, dict) or out.get("exceptionDetails"):
+            return None
+        result = out.get("result")
+        return result.get("value") if isinstance(result, dict) else None
+
+    async def _set(self, cdp: Any, context: int, index: int, value: str) -> bool:
         try:
-            await locator.fill(value, timeout=self._timeout_s() * 1000)
-            await locator.blur(timeout=self._timeout_s() * 1000)
-            return True
-        except PlaywrightError as exc:
+            done = await self._world_eval(cdp, context, _SET_JS.replace("__I__", str(int(index)))
+                                          .replace("__V__", json.dumps(value)))
+        except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as exc:
             print(f"[checkout] field not filled: {str(exc)[:200]}")
             return False
+        return done is True
 
-    async def _fill_details(self, page: Any, main: Any) -> bool:
-        """The fixed billing and shipping details into visible, empty fields. False: stopped."""
+    async def _fill_form(self, page: Any, cdp: Any, frame_id: str) -> bool:
+        """The fixed details into visible, empty, editable fields, then the test card into the top
+        document's visible card inputs, with no keyboard input at all (``_SET_JS`` in an isolated
+        world). A provider's iframe, or any other frame, is never entered. False: stopped."""
         targets = [(f"{prefix}_{field}", value, [f'input[id="{prefix}{sep}{field}"]' for sep in ("_", "-")])
                    for field, value in BILLING for prefix in ("billing", "shipping")]
         targets.append(("email", EMAIL, list(EMAIL_SELECTORS)))
+        groups = [[selector, 1] for _name, _value, selectors in targets for selector in selectors]
+        groups.append([CARD_INPUT_SELECTOR, MAX_CARD_INPUTS])
+        try:
+            world = await self._bounded(lambda: cdp.send("Page.createIsolatedWorld", {
+                "frameId": frame_id, "worldName": "mandacaru-checkout-fill"}), PROBE_TIMEOUT_S)
+            context = world.get("executionContextId") if isinstance(world, dict) else None
+            found = (await self._world_eval(cdp, context, _FIELDS_JS.replace("__GROUPS__", json.dumps(groups)))
+                     if isinstance(context, int) else None)
+        except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as exc:
+            print(f"[checkout] the form couldn't be read: {str(exc)[:200]}")
+            found = None
+        if not isinstance(found, list) or len(found) != len(groups):
+            self._step("fill", False, "the form couldn't be read")
+            return False
+        fields = iter(found)
         for name, value, selectors in targets:
-            for selector in selectors:
-                field = main.locator(selector).first
-                if not await self._visible(field):
-                    continue
-                try:
-                    if await field.input_value(timeout=self._timeout_s() * 1000) != "":
-                        continue
-                except PlaywrightError:
+            matches = [next(fields) for _selector in selectors]
+            for match in matches:
+                field = match[0] if isinstance(match, list) and match else None
+                if not (isinstance(field, dict) and field.get("visible") is True and field.get("editable") is True
+                        and field.get("empty") is True and isinstance(field.get("i"), int)):
                     continue
                 if not await self._ready(page, "fill"):
                     return False
-                if await self._fill(field, value):
+                if await self._set(cdp, context, field["i"], value):
                     self._filled(name)
                 break
-        return True
-
-    async def _fill_card(self, page: Any, main: Any) -> bool:
-        """The test card into the top document's visible card inputs. Only ``main``'s own DOM:
-        a provider's iframe (or any other frame) is never typed into. False: stopped."""
-        inputs = main.locator("css=" + CARD_INPUT_SELECTOR)
-        try:
-            count = await asyncio.wait_for(inputs.count(), self._timeout_s())
-        except (PlaywrightError, asyncio.TimeoutError):
-            return True
-        for i in range(min(count, MAX_CARD_INPUTS)):
-            field = inputs.nth(i)
-            if not await self._visible(field):
+        for field in next(fields) or []:
+            if not (isinstance(field, dict) and field.get("visible") is True and field.get("editable") is True
+                    and isinstance(field.get("i"), int)):
                 continue
-            try:
-                attrs = [await field.get_attribute(name, timeout=self._timeout_s() * 1000)
-                         for name in ("autocomplete", "name", "id")]
-            except PlaywrightError:
-                continue
-            role = card_role(*attrs)
+            role = card_role(field.get("autocomplete"), field.get("name"), field.get("id"))
             value = card_value(role, self.card) if role else None
             if value is None:
                 continue
             if not await self._ready(page, "fill"):
                 return False
-            if await self._fill(field, value):
+            if await self._set(cdp, context, field["i"], value):
                 self._filled(role)
                 if role == "card_number":
                     self.record["card_typed"] = True
         return True
+
+    async def _frame_at(self, page: Any, point: List[float]) -> bool:
+        """A child frame's box (any depth, Playwright's own geometry) holds ``point``: a click there
+        would go into that frame. Fails closed: too many frames, or a box that can't be read."""
+        frames = [f for f in page.frames if f is not page.main_frame]
+        if len(frames) > MAX_FRAMES_CHECKED:
+            return True
+        x, y = point
+        for frame in frames:
+            if frame.is_detached():
+                continue
+            try:
+                element = await self._bounded(frame.frame_element)
+                box = await self._bounded(element.bounding_box)
+            except (PlaywrightError, asyncio.TimeoutError):
+                if frame.is_detached():
+                    continue
+                return True
+            if box and box["x"] <= x <= box["x"] + box["width"] and box["y"] <= y <= box["y"] + box["height"]:
+                return True
+        return False
 
     async def _tick_terms(self, page: Any, main: Any) -> bool:
         box = main.locator(TERMS_SELECTOR).first
@@ -689,14 +797,13 @@ class CheckoutDriver:
         """``place_order_cover``; when the button is off-screen, scrolled into view and asked again."""
         none = {"point": None, "covered": False, "by": ""}
         try:
-            cover = await asyncio.wait_for(place_order_cover(cdp, frame_id, selector), self._timeout_s(PROBE_TIMEOUT_S))
+            cover = await self._bounded(lambda: place_order_cover(cdp, frame_id, selector), PROBE_TIMEOUT_S)
             if cover["point"] is None and cover["by"] == "offscreen":
                 try:
                     await main.locator(selector).first.scroll_into_view_if_needed(timeout=self._timeout_s() * 1000)
                 except PlaywrightError as exc:
                     print(f"[checkout] Place Order not scrolled into view: {str(exc)[:200]}")
-                cover = await asyncio.wait_for(place_order_cover(cdp, frame_id, selector),
-                                               self._timeout_s(PROBE_TIMEOUT_S))
+                cover = await self._bounded(lambda: place_order_cover(cdp, frame_id, selector), PROBE_TIMEOUT_S)
         except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as exc:
             print(f"[checkout] Place Order cover check failed: {str(exc)[:200]}")
             return none
@@ -707,44 +814,50 @@ class CheckoutDriver:
         await self._snapshot(cdp, frame_id, "load")
 
         # 1. Each payment method in turn (at most 5, the list read again each time).
-        tried: List[str] = []
+        attempted: List[str] = []  # every value tried (at most MAX_METHODS), selected or not
+        tried: List[str] = []      # those actually selected, in order
         seen: Dict[str, Tuple[int, int]] = {}  # value -> (visible card inputs, visible provider frames)
         frames_at_load = sum(f["visible"] for f in self.record["snapshots"][0]["provider_frames"])
-        while len(tried) < MAX_METHODS:
+        while len(attempted) < MAX_METHODS:
             if not await self._ready(page, "methods"):
                 return
-            value = next((v for v in await self._method_values(main) if v not in tried), None)
+            value = next((v for v in await self._method_values(main) if v not in attempted), None)
             if value is None:
                 break
-            if not tried and self.tracer is not None:
-                self.method_from = len(self.tracer.records)
+            selected = await self._select(main, value, mark=not attempted)
+            attempted.append(value)
+            if not selected:
+                continue  # not listed, no snapshot: it was never the page's state
             tried.append(value)
             self.record["methods"].append(value[:MAX_METHOD_CHARS])
-            await self._select(main, value)
             await self._settle(page, inflight)
             snap = await self._snapshot(cdp, frame_id, value)
             seen[value] = (await self._visible_cards(main), sum(f["visible"] for f in snap["provider_frames"]))
-        self._step("methods", bool(tried), "" if tried else "no payment methods listed")
+        why = "" if tried else ("no payment method could be selected" if attempted else "no payment methods listed")
+        self._step("methods", bool(tried), why)
 
         # 2. The card-taking method: visible card inputs, else more visible provider frames than the
         # fewest any state showed (a frame in its own box), else the first.
         fewest = min([frames_at_load] + [frames for _cards, frames in seen.values()])
-        chosen = (next((v for v in tried if seen[v][0] > 0), None)
-                  or next((v for v in tried if seen[v][1] > fewest), None)
-                  or (tried[0] if tried else None))
+        chosen = next((v for v in tried if seen[v][0] > 0), None)
+        if chosen is None:
+            chosen = next((v for v in tried if seen[v][1] > fewest), None)
+        if chosen is None and tried:
+            chosen = tried[0]
         if chosen is not None:
-            self.record["method"] = chosen[:MAX_METHOD_CHARS]
             if chosen != tried[-1]:
                 if not await self._ready(page, "methods"):
                     return
-                await self._select(main, chosen)
+                if not await self._select(main, chosen):
+                    self._step("methods", False, "the card-taking method couldn't be selected again")
+                    return  # nothing is filled or clicked under a method that isn't the page's state
                 await self._settle(page, inflight)
+            self.record["method"] = chosen[:MAX_METHOD_CHARS]
 
         # 3. The form: the test details, the test card, the terms.
         if not await self._ready(page, "fill"):
             return
-        if not (await self._fill_details(page, main) and await self._fill_card(page, main)
-                and await self._tick_terms(page, main)):
+        if not (await self._fill_form(page, cdp, frame_id) and await self._tick_terms(page, main)):
             return
         self._step("fill", True)
 
@@ -782,6 +895,10 @@ class CheckoutDriver:
             self._step("click", False, "Place Order is disabled")
             return
         if not await self._ready(page, "click"):
+            return
+        if await self._frame_at(page, point):  # a frame cover() can't name (one in a shadow root)
+            self.record["not_clicked"] = "frame"
+            self._step("click", False, "a frame covers Place Order")
             return
         click_timeout = self._timeout_s()
         if not gate.confirmed:  # read again, the last thing before the click
