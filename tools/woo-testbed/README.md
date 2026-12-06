@@ -26,7 +26,7 @@ cd tools/woo-testbed
 ./setup.sh          # starts the stack, then configures it; safe to run again
 ```
 
-Renamed from `pnakotic-woo-testbed`: run `docker compose -p pnakotic-woo-testbed down -v` once to drop the old project, then `./setup.sh`.
+Renamed from `pnakotic-woo-testbed`: the new project starts with fresh volumes (`mandacaru-woo-testbed_*`) and never reads the old ones. The old project's volumes (`pnakotic-woo-testbed_*`) can be dropped by their owner with `docker compose -p pnakotic-woo-testbed down -v`; nothing here needs that.
 
 First run takes a few minutes (image pulls, WooCommerce download). A re-run
 takes about a minute and changes nothing: products are looked up by SKU, pages by
@@ -35,8 +35,21 @@ slug, the shipping method by id. Check with:
 ```bash
 curl -s localhost:8188/wp-json/wc/store/v1/products | python3 -m json.tool | head
 python3 check_checkouts.py            # both checkouts show the card fields (screenshots in out/)
-python3 check_checkouts.py --skimmer  # same, and expects the collector to receive the typed card number
+python3 check_checkouts.py --skimmer  # same, and expects the collector to receive the typed card number (skimmer blur)
 ```
+
+## The checkout test run against the store
+
+`check_checkout_run.py` runs Mandacaru's site survey with the checkout test run (`SiteScanner(engine).scan(store, checkout=True)`) against this store, with an egress policy that allows only `localhost` and `127.0.0.1`. It refuses any other store host. It prints the report's Checkout section and its checkout findings. Before and after each run it lists every order through this project's wp-cli (`wc shop_order list` with `--status=any`, `checkout-draft` and `trash`, plus the order rows and their modification times), and exits 3 if anything changed.
+
+```bash
+BROWSER_CHANNEL=chromium python3 check_checkout_run.py --checkout block --skimmer fakeform
+BROWSER_CHANNEL=chromium python3 check_checkout_run.py --matrix     # block|classic x off|blur|fakeform|xor|self
+BROWSER_CHANNEL=chrome   python3 check_checkout_run.py --matrix     # in installed Google Chrome
+```
+
+`--checkout` and `--skimmer` (or `CHECKOUT_FLAVOUR` and `SKIMMER`) are applied with `toggle.sh` first. `STORE_URL` defaults to `http://localhost:8188/`. Each run's JSON goes to `out/checkout-run/` (git-ignored), along with the run's screenshots. Results: `docs/checkout-check-live.md`.
+
 
 ## What is in the store
 
@@ -49,25 +62,36 @@ python3 check_checkouts.py --skimmer  # same, and expects the collector to recei
 ## Toggles
 
 ```bash
-./toggle.sh checkout classic    # the store's checkout page (woocommerce_checkout_page_id) becomes /checkout-classic/
-./toggle.sh checkout block      # back to /checkout/
+./toggle.sh checkout classic    # /checkout/ (the store's checkout page) holds the classic [woocommerce_checkout]
+./toggle.sh checkout block      # /checkout/ holds the block checkout again
 ./toggle.sh gateways extra on|off # cod + bacs, default off (positive control that creates real orders)
-./toggle.sh skimmer on          # option mandacaru_test_skimmer = 1
+./toggle.sh skimmer blur|fakeform|xor|self   # option mandacaru_test_skimmer (on = blur)
 ./toggle.sh skimmer off
 ```
 
-Both pages stay reachable at their own URL whichever one is the "checkout page";
-the toggle changes what WooCommerce links to (cart's Proceed to checkout, redirects).
+The classic flavour swaps the content of the `/checkout/` page itself; its block content is kept in the option
+`mandacaru_block_checkout_content` and put back by `checkout block`. This matters because Mandacaru's
+checkout run takes the cart's Proceed to checkout link. The block cart renders that link with JavaScript, so it isn't in the
+served HTML, and the run falls back to the survey's guess: a link whose last path segment is `checkout`, else
+`/checkout/`. It never picks `/checkout-classic/`. That page still holds its own `[woocommerce_checkout]`.
 
 ## The test skimmer
 
 `mu-plugins/test-skimmer.php`, adapted from
-`woo-checkout-scanner/test-fixtures/test-skimmer.functions.php`. With the option
-on, on the checkout (classic or block) it reads the card number field and, on
-that field's blur and on a Place Order click, sends it once as a `fetch` POST
-(`no-cors`, `text/plain`) and once as an image beacon (`GET /collect?t=<trigger>&c=<value>`)
-to `http://127.0.0.1:8199/collect` (`MANDACARU_COLLECTOR_URL` in `docker-compose.yml`,
-or the option `mandacaru_test_skimmer_url`). The store is at `localhost` and the collector at `127.0.0.1`: a different host string and origin, so it looks like third-party exfiltration (`registrable_domain('localhost')` is empty, so two `localhost` ports would not count as another site). From inside
+`woo-checkout-scanner/test-fixtures/test-skimmer.functions.php`. The option
+`mandacaru_test_skimmer` picks a variant, and only the checkout (classic or block) gets it:
+
+| Variant | Where its code comes from | What it does | Expected checkout finding |
+|---------|---------------------------|--------------|---------------------------|
+| `blur` (`1`, `on`) | inline in the page | on the card number field's blur and on a Place Order click, a `fetch` POST (`no-cors`, `text/plain`) and an image beacon (`GET /collect?t=<trigger>&c=<value>`) to the collector | `card_exfil` |
+| `fakeform` | `http://127.0.0.1:8188/?mandacaru_test_skimmer_js=fakeform` | once the method's card box is shown, hides the store's card fields, adds its own counterfeit card form and a near-transparent layer over Place Order (its click sends the number, then clicks the real button), POSTs the number to the collector on blur | `card_exfil` (plus `card_read`, `place_order_covered`) |
+| `xor` | `http://127.0.0.1:8188/?mandacaru_test_skimmer_js=xor` | on change, XORs the number and POSTs that to the collector: no request carries the number | `card_read` only |
+| `self` | inline in the page | on blur, POSTs the number to the store's own `/wp-admin/admin-ajax.php` | `card_exfil_self` |
+
+The `127.0.0.1` scripts are served by the mu-plugin itself on `init` (before WordPress's
+canonical redirect) and only while that variant is on, so they come from another host string
+than the store and read as outside code. The collector is `http://127.0.0.1:8199/collect`
+(`MANDACARU_COLLECTOR_URL` in `docker-compose.yml`, or the option `mandacaru_test_skimmer_url`). The store is at `localhost` and the collector at `127.0.0.1`: a different host string and origin, so it looks like third-party exfiltration (`registrable_domain('localhost')` is empty, so two `localhost` ports would not count as another site). From inside
 a container, `localhost` is not the host: if a Mandacaru worker is to scan the store,
 set the option to a name that both can reach.
 
