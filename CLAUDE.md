@@ -104,6 +104,8 @@ Key concepts that span files:
 
 **Page-supplied data.** Everything a site load returns is attacker input. Every URL stored in a report is cut to 300 characters; blocks (50), findings per block (20), findings in all (200, compromised first, `cap_findings()`; the rest in `findings_more_total`, and blocks it empties in `blocks_more`), pages per finding (20), external-script hosts (100) and URLs (500), blocked hosts (100) and script records (200 per load, 50 injections) are capped, and the overflow is counted. Report data holds snippets only, never page or script bodies. `site_findings.py` and `site_report.py` are pure (no I/O).
 
+**Frontend.** `ScanForm` has a kind switch (Site survey, the default, and URL probe). `SiteReport.tsx` renders the report from `ScanResultData.site` (layout A: finding blocks by location, External scripts, What was checked); `ScanList` and `SelectedScan` branch on `task.kind` and show the site verdict, not a score. The report body is plain language; the field-station voice stays in the chrome, the empty and waiting states and form errors. With the checkout test run, `ScanForm`'s site form has an "Also run a checkout test" checkbox (sent as `checkout: true`), and `SiteReport.tsx` shows `CheckoutSection.tsx` when `site.checkout` isn't null: the steps, the conditions, the notes, the no-theft summary, and the labelled scripts with what changed since `compared_with`.
+
 ### Checkout test run
 
 Off unless `POST /site-scan` gets `"checkout": true` (`SiteScanRequest.checkout`, passed to `run_site_scan_worker(job_id, homepage_url, checkout=False)`; the default keeps older queued messages meaning "no run"). A normal survey never adds to a cart, types into a form or clicks Place Order. Nothing schedules it.
@@ -148,10 +150,8 @@ Off unless `POST /site-scan` gets `"checkout": true` (`SiteScanRequest.checkout`
   - `checkout_scripts` / `checkout_scripts_more`;
   - `checkout_prepare_only`: true when the run stopped before the page;
   - every site load also gets `woocommerce_version`.
-- **`site_host` column.** `scan_jobs.site_host` (nullable, indexed; Alembic `0003_site_host`, written with `IF NOT EXISTS` so `create_all` and the migration agree) is set by `POST /site-scan` from the entered host. NULL for URL probes and older rows. 0003 was run up, down and up again against Postgres 15 (`docs/checkout-check-live.md`).
+- **`site_host` column.** `scan_jobs.site_host` (nullable, indexed; Alembic `0003_site_host`, written with `IF NOT EXISTS` so `create_all` and the migration agree) is set by `POST /site-scan` from the entered host, then by the worker from the report's `site` (the host the survey settled on). NULL for URL probes and older rows. 0003 was run up, down and up again against Postgres 15 (`docs/checkout-check-live.md`).
 - **Live check.** `tools/woo-testbed/check_checkout_run.py` runs the survey with `checkout=True` against the local testbed, through the skimmer variants `blur`, `fakeform`, `xor` and `self`. It allows only `localhost` and `127.0.0.1`, and checks wp-cli's orders before and after; any change exits 3. The results and the WooPayments checklist are in `docs/checkout-check-live.md`.
-
-**Frontend.** `ScanForm` has a kind switch (Site survey, the default, and URL probe). `SiteReport.tsx` renders the report from `ScanResultData.site` (layout A: finding blocks by location, External scripts, What was checked); `ScanList` and `SelectedScan` branch on `task.kind` and show the site verdict, not a score. The report body is plain language; the field-station voice stays in the chrome, the empty and waiting states and form errors.
 
 ## Tests
 
