@@ -62,18 +62,23 @@ BROWSER_CHANNEL=chrome   python3 check_checkout_run.py --matrix     # in install
 ## Toggles
 
 ```bash
-./toggle.sh checkout classic    # /checkout/ (the store's checkout page) holds the classic [woocommerce_checkout]
-./toggle.sh checkout block      # /checkout/ holds the block checkout again
+./toggle.sh checkout classic    # the store's checkout page (woocommerce_checkout_page_id) becomes /checkout-classic/
+./toggle.sh checkout block      # back to /checkout/ (the block checkout)
+./toggle.sh checkout classic-in-place   # /checkout/ itself holds the classic [woocommerce_checkout] and stays the checkout page
 ./toggle.sh gateways extra on|off # cod + bacs, default off (positive control that creates real orders)
 ./toggle.sh skimmer blur|fakeform|xor|self   # option mandacaru_test_skimmer (on = blur)
 ./toggle.sh skimmer off
 ```
 
-The classic flavour swaps the content of the `/checkout/` page itself; its block content is kept in the option
-`mandacaru_block_checkout_content` and put back by `checkout block`. This matters because Mandacaru's
-checkout run takes the cart's Proceed to checkout link. The block cart renders that link with JavaScript, so it isn't in the
+`block` and `classic` are the phase-1 toggles that the spike scripts use: `/checkout/` keeps the block checkout,
+and only which page WooCommerce treats as its checkout page changes. Both pages stay reachable at their own URL.
+`classic-in-place` swaps the content of the `/checkout/` page itself. Its block content is kept in the option
+`mandacaru_block_checkout_content`, and `block` or `classic` puts it back. `check_checkout_run.py`'s classic flavour
+uses `classic-in-place`, because Mandacaru's checkout run takes the cart's Proceed to checkout link. The block cart renders that link with JavaScript, so it isn't in the
 served HTML, and the run falls back to the survey's guess: a link whose last path segment is `checkout`, else
 `/checkout/`. It never picks `/checkout-classic/`. That page still holds its own `[woocommerce_checkout]`.
+`check_checkouts.py` expects `/checkout/` to be the block checkout. After `classic-in-place` it reports a
+mismatch and fails, until `./toggle.sh checkout block` is run.
 
 ## The test skimmer
 

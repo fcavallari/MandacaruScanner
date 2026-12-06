@@ -11,7 +11,9 @@ Usage:
   python3 check_checkout_run.py [--store URL] [--checkout block|classic] [--skimmer off|blur|fakeform|xor|self]
   python3 check_checkout_run.py --matrix        # every checkout x skimmer pair (10 runs)
 
---checkout and --skimmer are applied with ./toggle.sh before the run; leave one out (and its env
+--checkout and --skimmer are applied with ./toggle.sh before the run (classic is
+`toggle.sh checkout classic-in-place`: /checkout/ itself holds the classic checkout, since the run
+lands on /checkout/); leave one out (and its env
 variable unset) to keep the store's current setting. Env: STORE_URL (http://localhost:8188/),
 CHECKOUT_FLAVOUR, SKIMMER, BROWSER_CHANNEL (as the engine reads it: chromium, chrome, ...).
 Each run's JSON (the checkout section, the checkout findings, the full report and the order
@@ -44,6 +46,8 @@ PROJECT = "mandacaru-woo-testbed"
 LOOPBACK = ("localhost", "127.0.0.1")
 FLAVOURS = ("block", "classic")
 SKIMMERS = ("off", "blur", "fakeform", "xor", "self")
+# The run lands on /checkout/, so the classic flavour must be on that page itself.
+TOGGLE_CHECKOUT = {"block": "block", "classic": "classic-in-place"}
 OUT = HERE / "out" / "checkout-run"
 COLLECTOR_STATS = f"http://127.0.0.1:{os.environ.get('COLLECTOR_PORT', '8199')}/__stats"
 
@@ -132,7 +136,7 @@ def show(section: dict, findings: list) -> None:
 
 async def one_run(store: str, flavour: str, skimmer: str, card: str, out_dir: Path) -> dict:
     if flavour:
-        toggle("checkout", flavour)
+        toggle("checkout", TOGGLE_CHECKOUT[flavour])
     if skimmer:
         toggle("skimmer", skimmer)
     channel = os.environ.get("BROWSER_CHANNEL", "").strip() or "bundled"
