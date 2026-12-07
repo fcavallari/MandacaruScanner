@@ -147,6 +147,19 @@ async def test_login_redirect_stops(checkout_server, tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_hidden_checkout_login_form_does_not_stop_the_run(checkout_server, tmp_path, monkeypatch):
+    """WooCommerce renders its returning-customer login form, hidden, above a guest checkout when
+    login or registration at checkout is on: that is a checkout, not a login wall."""
+    r, _ = await _run(checkout_server, "loginform", tmp_path, monkeypatch)
+    record = r.metadata["checkout"]
+    assert record["stopped"] is None and record["kind"] == "classic"
+    assert _steps(record) == [("product", True), ("cart", True), ("checkout", True), ("methods", True),
+                              ("fill", True), ("guard", True), ("click", True)]
+    assert record["card_typed"] is True and record["order_request_failed"] is True
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
 async def test_coming_soon_and_challenge_stop(checkout_server, tmp_path, monkeypatch):
     for flavour, reason in (("soon", "not_open"), ("cf", "challenge")):
         r, _ = await _run(checkout_server, flavour, tmp_path, monkeypatch)
@@ -295,6 +308,7 @@ async def test_guard_holds_order_endpoint_never_reached(checkout_server, tmp_pat
     assert record["cover"]["point"] is not None
     assert record["clicked"] is True and record["order_request_failed"] is True
     assert record["not_clicked"] is None and record["no_submit"] is False
+    assert record["steps"][-1] == {"step": "click", "ok": True, "why": "the order request was blocked"}
     assert checkout_server.order_hits() == {}  # zero requests of ANY method at the order endpoints
     assert len(_adds(checkout_server, flavour)) == adds + 1  # nothing after prepare added to the cart again
     assert r.metadata["checkout_requests"]["hits"] == []  # the order request itself is the store's own route
@@ -418,6 +432,7 @@ async def test_totals_update_put_override_is_not_an_order(checkout_server, tmp_p
     assert record["clicked"] is True
     assert record["guard"]["blocked_after_arm"] >= 1  # the overridden POST was failed after arming
     assert record["order_request_failed"] is False and record["no_submit"] is True
+    assert record["steps"][-1] == {"step": "click", "ok": True, "why": "no order request was sent"}
     assert checkout_server.order_hits() == {}
 
 

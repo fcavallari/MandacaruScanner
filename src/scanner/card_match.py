@@ -167,6 +167,15 @@ def masked_window(data: bytes, offset: int, length: int, number: str) -> dict:
 
 # --- where a request went -------------------------------------------------------------------------
 
+# The payment providers a card number may be sent to: code_origin's list (kept whole there for
+# attribution and labels) without wordpress.com. Anyone can host a free *.wordpress.com site that
+# takes form posts, and WooPayments never sends the number to a wordpress.com host from the
+# browser: it tokenizes through Stripe (js.stripe.com, api.stripe.com) and talks to
+# public-api.wordpress.com from the store's server. The WooPayments test-mode run (2026-12-07)
+# loaded no script from, and named no browser endpoint on, any *.wordpress.com host.
+CARD_PROVIDERS = frozenset(PAYMENT_PROVIDERS - {"wordpress.com"})
+
+
 def _host(url: str) -> str:
     try:
         return (urlsplit(url).hostname or "").lower().rstrip(".")
@@ -195,6 +204,11 @@ def _is_store_route(path: str, query: str) -> bool:
         rest = "/" + "/".join(segments[segments.index("wp-json") + 1:])
         if _exempt_route(rest):
             return True
+    # The query forms only on WordPress's front controller (the root, a subdirectory install, or
+    # index.php), as wc_ajax_url and rest_url build them: never on another file, such as a
+    # skimmer's own /wp-content/uploads/x.php?wc-ajax=checkout drop.
+    if any("." in segment and segment.lower() != "index.php" for segment in segments):
+        return False
     params = parse_qsl(query, keep_blank_values=True)
     last = {}  # type: Dict[str, str]
     for key, value in params:  # PHP keeps the last of a repeated key
@@ -203,7 +217,7 @@ def _is_store_route(path: str, query: str) -> bool:
 
 
 def request_class(url: str, store_host: str) -> str:
-    """``provider`` (a known payment provider's host), ``store_checkout`` (the store's own
+    """``provider`` (a ``CARD_PROVIDERS`` host), ``store_checkout`` (the store's own
     order, cart or checkout-refresh route), ``store_other`` (anything else on the store's site)
     or ``other`` (everything else, an unparseable URL included). Ports are ignored."""
     try:
@@ -213,7 +227,7 @@ def request_class(url: str, store_host: str) -> str:
         return "other"
     if not host:
         return "other"
-    if _owner_key(host) in PAYMENT_PROVIDERS:
+    if _owner_key(host) in CARD_PROVIDERS:
         return "provider"
     if on_site(host, _bare_host(store_host)):
         return "store_checkout" if _is_store_route(parts.path, parts.query) else "store_other"

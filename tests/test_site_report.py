@@ -670,7 +670,7 @@ def test_checkout_section_states():
     assert (ran["requested"], ran["state"], ran["reason"], ran["version"]) == (True, "ran", None, VERSION)
     assert ran["summary"] == "No card theft was seen under these conditions."
     assert ran["conditions"] == {"visitor": "default", "method": "stripe", "card_typed": True, "card_last4": "4444",
-                                 "clicked": True}
+                                 "clicked": True, "place_order": "order_blocked", "card_form": "typed"}
     assert ran["blocked_requests"] == 2 and ran["scripts_more"] == 3 and ran["notes"] == []
     assert "snapshots" not in ran["record"] and ran["record"]["order_request_failed"] is True
     assert (ran["changes"], ran["compared_with"]) == (None, None)
@@ -708,16 +708,48 @@ def test_checkout_section_notes_explain_every_way_place_order_wasnt_clicked():
         section = _report(_survey() + [_run({"not_clicked": reason, "clicked": False,
                                              "no_submit": reason == "disabled"})], checkout)["checkout"]
         assert section["notes"][0] == line and section["conditions"]["clicked"] is False
-    disabled = _report(_survey() + [_run({"not_clicked": "disabled", "clicked": False, "no_submit": True})], checkout)
-    assert disabled["checkout"]["notes"] == [NOT_CLICKED["disabled"], "Place Order didn't submit"]
-    no_submit = _report(_survey() + [_run({"no_submit": True})], checkout)["checkout"]
-    assert no_submit["notes"] == ["Place Order didn't submit"]
+    # a disabled button was never clicked: its own line says so, nothing reads as a click
+    disabled = _report(_survey() + [_run({"not_clicked": "disabled", "clicked": False, "no_submit": True,
+                                          "order_request_failed": False})], checkout)
+    assert disabled["checkout"]["notes"] == [NOT_CLICKED["disabled"]]
+    assert disabled["checkout"]["conditions"]["place_order"] == "not_clicked"
+    no_submit = _report(_survey() + [_run({"no_submit": True, "order_request_failed": False})], checkout)["checkout"]
+    assert no_submit["notes"] == ["Place Order was clicked, but the page sent no order request"]
+    assert no_submit["conditions"]["place_order"] == "no_order_request"
+    untyped = _report(_survey() + [_run({"card_typed": False})], checkout)["checkout"]
+    assert (untyped["conditions"]["card_typed"], untyped["conditions"]["card_last4"]) == (False, None)
+    assert untyped["conditions"]["card_form"] == "none"  # no visible provider frame: no reason is claimed
     incomplete = _report(_survey() + [_run({"card_reads_incomplete": True})], checkout)
     assert incomplete["checkout"]["notes"] == ["Some card-field reads weren't recorded, so this check isn't complete"]
     # an incomplete card-read check doesn't change the verdict on its own
     assert incomplete["verdict"]["verdict"] == "clean"
-    untyped = _report(_survey() + [_run({"card_typed": False})], checkout)["checkout"]
-    assert (untyped["conditions"]["card_typed"], untyped["conditions"]["card_last4"]) == (False, None)
+
+
+def test_checkout_section_words_a_woopayments_style_click_that_sent_no_order():
+    """WooPayments: the card form is the provider's own frame, nothing was typed into it, and its own
+    check stopped the submit. The report says that, not that an order was blocked."""
+    checkout = {"state": None, "why": None, "version": VERSION}
+    snaps = [{"after": "load", "card_inputs": 0, "provider_frames": [{"host": "js.stripe.com", "visible": False}]},
+             {"after": "cod", "card_inputs": 0, "provider_frames": [{"host": "js.stripe.com", "visible": False}]},
+             {"after": "woocommerce_payments", "card_inputs": 0,
+              "provider_frames": [{"host": "js.stripe.com", "visible": True}]}]
+    record = {"methods": ["cod", "woocommerce_payments"], "method": "woocommerce_payments", "card_typed": False,
+              "clicked": True, "order_request_failed": False, "no_submit": True, "snapshots": snaps}
+    section = _report(_survey() + [_run(record)], checkout)["checkout"]
+    assert section["notes"] == ["Place Order didn't send an order: the payment provider's own card form was left empty"]
+    assert section["conditions"]["place_order"] == "no_order_request"
+    assert section["conditions"]["card_form"] == "provider"
+    assert section["summary"] == "No card theft was seen under these conditions."
+    # the provider frame must be the chosen method's and visible: a hidden one is no reason
+    hidden = dict(record, snapshots=snaps[:2] + [dict(snaps[2], provider_frames=[{"host": "js.stripe.com",
+                                                                                     "visible": False}])])
+    section = _report(_survey() + [_run(hidden)], checkout)["checkout"]
+    assert section["notes"] == ["Place Order was clicked, but the page sent no order request"]
+    assert section["conditions"]["card_form"] == "none"
+    # the card typed: the provider-frame wording never applies
+    typed = dict(record, card_typed=True)
+    assert _report(_survey() + [_run(typed)], checkout)["checkout"]["notes"] == [
+        "Place Order was clicked, but the page sent no order request"]
 
 
 def test_checkout_load_not_listed_as_a_page():

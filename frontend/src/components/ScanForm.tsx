@@ -128,7 +128,7 @@ function SiteForm({ onSubmit }: { onSubmit: (site: string, checkout: boolean) =>
         <span className="min-w-0">
           <span className="block text-[14px] text-ink">Also run a checkout test</span>
           <span id="checkout-help" className="block text-[13px] text-muted">
-            Adds a product to the cart and fills in the checkout with test details. Place Order is clicked with the order blocked; no order is placed.
+            Adds a product to the cart and fills in the checkout with test details. Place Order is clicked with an order guard on that blocks the order request; no order is placed.
           </span>
         </span>
       </label>

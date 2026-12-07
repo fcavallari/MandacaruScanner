@@ -62,7 +62,11 @@ NOT_CLICKED: Dict[str, str] = {
     "disabled": "Place Order wasn't clicked: the button was disabled",
     "frame": "Place Order wasn't clicked: another site's frame covers the button",
 }
-NO_SUBMIT = "Place Order didn't submit"
+# Place Order was clicked and the guard failed no order request: the page itself sent none.
+NO_SUBMIT = "Place Order was clicked, but the page sent no order request"
+# The same, when no test card was typed and the chosen method's card form is the provider's own
+# visible frame: the provider's check (WooPayments' empty-card check) stopped the submit.
+NO_SUBMIT_PROVIDER = "Place Order didn't send an order: the payment provider's own card form was left empty"
 CARD_READS_INCOMPLETE = "Some card-field reads weren't recorded, so this check isn't complete"
 CHECKOUT_PROFILE = "checkout"  # the profile name of the checkout test run's Load
 CHECKOUT_KINDS = ("card_exfil", "card_exfil_self", "card_read", "place_order_covered", "card_inputs_after_method")

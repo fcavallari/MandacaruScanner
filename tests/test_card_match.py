@@ -150,6 +150,18 @@ def test_find_card_is_linear_on_a_64k_body():
     ("https://shop.test.evil.test/wp-json/wc/store/v1/checkout", "shop.test", "other"),
     ("https://notshop.test/wp-json/wc/store/v1/checkout", "shop.test", "other"),
     ("https://stripe.com.evil.test/x", "shop.test", "other"),
+    # WordPress.com is a payment provider for attribution only (WooPayments); anyone can host a site there
+    ("https://attacker.wordpress.com/?c=1", "shop.test", "other"),
+    ("https://public-api.wordpress.com/rest/v1.1/x", "shop.test", "other"),
+    ("https://wordpress.com/x", "shop.test", "other"),
+    # a self-hosted drop that borrows WooCommerce's query: only the store's own front controller is exempt
+    ("https://shop.test/wp-content/uploads/x.php?wc-ajax=checkout", "shop.test", "store_other"),
+    ("https://shop.test/wp-content/uploads/x.php?wc-ajax=update_order_review", "shop.test", "store_other"),
+    ("https://shop.test/wp-includes/x.php?rest_route=/wc/store/v1/checkout", "shop.test", "store_other"),
+    ("https://shop.test/x.PHP?wc-ajax=checkout", "shop.test", "store_other"),
+    ("https://shop.test/shop/?wc-ajax=checkout", "shop.test", "store_checkout"),   # a subdirectory install
+    ("https://shop.test/index.php?wc-ajax=checkout", "shop.test", "store_checkout"),
+    ("https://shop.test/index.php/?rest_route=/wc/store/v1/batch", "shop.test", "store_checkout"),
     ("not a url", "shop.test", "other"),
     ("", "shop.test", "other"),
     ("http://[bad/", "shop.test", "other"),
@@ -271,6 +283,20 @@ def test_card_hits_cap_and_skip():
     # a smaller limit
     hits, beyond = card_hits(requests, n, "shop.test", limit=2)
     assert len(hits) == 2 and beyond == 23
+
+
+def test_card_sent_to_a_wordpress_com_site_is_card_exfil():
+    """A free *.wordpress.com site can receive the number: that is theft, not WooPayments."""
+    from mandacaru.src.scanner.card_match import card_hits
+    from mandacaru.src.scanner.card_read import is_payment_provider_host
+    from mandacaru.src.scanner.code_origin import PAYMENT_PROVIDERS
+
+    n = "5555555555554444"
+    hits, beyond = card_hits([_request("https://attacker.wordpress.com/wp-comments-post.php",
+                                       ("comment=" + n).encode())], n, "shop.test")
+    assert [(h["class"], h["host"]) for h in hits] == [("other", "attacker.wordpress.com")] and beyond == 0
+    # attribution and labels are unchanged: WooPayments' hosts still read as a provider there
+    assert "wordpress.com" in PAYMENT_PROVIDERS and is_payment_provider_host("public-api.wordpress.com")
 
 
 def test_card_hits_one_hit_per_request_url_first_then_body():

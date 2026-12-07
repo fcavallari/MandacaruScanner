@@ -17,7 +17,8 @@ from .script_trace import MAX_URL_CHARS  # 300, the external-scripts rule
 from .checkout_check import STOP_REASONS
 from .checkout_scripts import compare, order
 from .code_origin import KNOWN_VENDORS
-from .site_findings import (CARD_READS_INCOMPLETE, CHECKOUT_KINDS, CHECKOUT_PROFILE, NO_SUBMIT, NOT_CLICKED, Load,
+from .site_findings import (CARD_READS_INCOMPLETE, CHECKOUT_KINDS, CHECKOUT_PROFILE, NO_SUBMIT, NO_SUBMIT_PROVIDER,
+                            NOT_CLICKED, Load,
                             build_blocks_and_overflow, cap_findings, card_insertions, ended_off_site, own_score,
                             usable_load)
 from .site_identity import on_site, same_domain
@@ -412,6 +413,19 @@ def _count_of(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
+def _provider_card_form(record: dict) -> bool:
+    """The chosen payment method's snapshot shows a visible payment provider's frame (the card
+    form is the provider's own, which the run never types into)."""
+    method = record.get("method")
+    if not isinstance(method, str) or not method:
+        return False
+    for snap in record.get("snapshots") or []:
+        if isinstance(snap, dict) and snap.get("after") == method:
+            frames = snap.get("provider_frames")
+            return isinstance(frames, list) and any(isinstance(f, dict) and f.get("visible") is True for f in frames)
+    return False
+
+
 def checkout_section(checkout: dict, loads: List[Load], blocks: List[dict]) -> dict:
     """``report["checkout"]``: what the checkout test run did and saw.
 
@@ -425,7 +439,7 @@ def checkout_section(checkout: dict, loads: List[Load], blocks: List[dict]) -> d
     ``checkout_scripts`` marked ``first`` by ``compare`` (the worker compares them with the last
     run, Task 10), ``finding`` where a finding names them, then ``order``ed; ``scripts_raw`` the
     run's own list, unmarked, to store for the next run's comparison. ``notes`` are the lines that
-    say why Place Order wasn't clicked or didn't submit and that the card-read check is
+    say why Place Order wasn't clicked or sent no order request, and that the card-read check is
     incomplete; ``summary`` is the no-theft line, only for a run that ran with no checkout finding.
     """
     state = checkout.get("state")
@@ -446,17 +460,27 @@ def checkout_section(checkout: dict, loads: List[Load], blocks: List[dict]) -> d
     raw = [e for e in meta.get("checkout_scripts") or [] if isinstance(e, dict)] if result is not None else []
     tied = _finding_script_urls(blocks)
     marked = [dict(e, finding=e.get("url") in tied) for e in compare(raw, None)[0]]
+    typed = bool(record and record.get("card_typed") is True)
+    clicked = bool(record and record.get("clicked") is True)
+    provider_form = not typed and record is not None and _provider_card_form(record)
+    if not clicked:
+        place_order = "not_clicked"
+    elif record.get("order_request_failed") is True:
+        place_order = "order_blocked"
+    elif record.get("no_submit") is True:
+        place_order = "no_order_request"
+    else:
+        place_order = "clicked"  # the record says neither (not a shape the driver writes)
     notes = []  # type: List[str]
     if record is not None:
         if record.get("not_clicked") in NOT_CLICKED:
             notes.append(NOT_CLICKED[record["not_clicked"]])
-        if record.get("no_submit") is True:
-            notes.append(NO_SUBMIT)
+        if place_order == "no_order_request":  # a disabled button sets no_submit too, but wasn't clicked
+            notes.append(NO_SUBMIT_PROVIDER if provider_form else NO_SUBMIT)
         if record.get("card_reads_incomplete") is True:
             notes.append(CARD_READS_INCOMPLETE)
     found = any(f.get("kind") in CHECKOUT_KINDS for b in blocks for f in b.get("findings") or [])
     requests = meta.get("checkout_requests") if isinstance(meta.get("checkout_requests"), dict) else {}
-    typed = bool(record and record.get("card_typed") is True)
     last4 = record.get("card_last4") if typed else None
     return {
         "requested": True,
@@ -474,7 +498,13 @@ def checkout_section(checkout: dict, loads: List[Load], blocks: List[dict]) -> d
             "method": (record.get("method") or "") if record is not None else "",
             "card_typed": typed,
             "card_last4": last4 if isinstance(last4, str) else None,
-            "clicked": bool(record and record.get("clicked") is True),
+            "clicked": clicked,
+            # what the click did: order_blocked (the guard failed an order request), no_order_request
+            # (the page sent none), not_clicked, or clicked (the record says neither)
+            "place_order": place_order,
+            # typed (the test card went into the page's own card inputs), provider (the chosen method's
+            # card form is a visible payment provider frame) or none (no reason is known)
+            "card_form": "typed" if typed else "provider" if provider_form else "none",
         },
         "blocked_requests": _count_of(requests.get("blocked_after_arm")),
         "notes": notes,

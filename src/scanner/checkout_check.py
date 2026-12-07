@@ -19,7 +19,7 @@ The engine runs it through ``LoadOptions(checkout=CheckoutDriver(...))`` (engine
   before arming and again as the last thing before the click; the page's URL is checked to be on
   the store's site before every method, every fill and the click. After the click it waits
   ``CLICK_WAIT_S`` and reads the gate's failed requests: an order request among them means the
-  order was submitted and blocked; none means "Place Order didn't submit".
+  order was submitted and blocked; none means the page sent no order request (``no_submit``).
 
 Every URL requested or navigated to must be on the store's site (``site_identity.on_site``, the
 root's scheme port) and pass ``host_allowed``; a redirect is followed by hand, hop by hop, under
@@ -543,7 +543,7 @@ class CheckoutDriver:
             path, host = parts.path, parts.hostname or ""
         except ValueError:
             path, host = "", ""
-        if path.rstrip("/").endswith("my-account") or await self._count(page, LOGIN_SELECTOR):
+        if path.rstrip("/").endswith("my-account"):
             self._stop("checkout", "login")
             return
         lowered = title.lower()
@@ -555,10 +555,15 @@ class CheckoutDriver:
             return
         if not self._check_time("checkout"):
             return
+        # The checkout's own markup first: a classic checkout with login or registration at checkout
+        # on also carries WooCommerce's returning-customer login form, hidden (form-login.php).
         if await self._count(page, CLASSIC_SELECTOR):
             self.record["kind"] = "classic"
         elif await self._count(page, BLOCK_SELECTOR):
             self.record["kind"] = "block"
+        elif await self._count(page, LOGIN_SELECTOR):
+            self._stop("checkout", "login")
+            return
         else:
             self._stop("checkout", "no_checkout")
             return
@@ -920,7 +925,7 @@ class CheckoutDriver:
         if self.record["clicked"] and not self.record["order_request_failed"]:
             self.record["no_submit"] = True
         self._step("click", self.record["clicked"],
-                   ("the order was blocked" if self.record["order_request_failed"] else "Place Order didn't submit")
+                   ("the order request was blocked" if self.record["order_request_failed"] else "no order request was sent")
                    if self.record["clicked"] else "the click failed")
         if self._left_s() > 0 and not page.is_closed():
             await self._snapshot(cdp, frame_id, "click")

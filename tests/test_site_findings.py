@@ -872,7 +872,8 @@ def test_phase1_signals_on_the_checkout_run_flow_through():
 
 
 def test_checkout_messages_and_not_clicked_copy():
-    from mandacaru.src.scanner.site_findings import CARD_READS_INCOMPLETE, NO_SUBMIT, NOT_CLICKED
+    from mandacaru.src.scanner.site_findings import (CARD_READS_INCOMPLETE, NO_SUBMIT, NO_SUBMIT_PROVIDER,
+                                                     NOT_CLICKED)
 
     assert NOT_CLICKED == {
         "guard": "Place Order wasn't clicked: the order guard isn't available",
@@ -880,5 +881,8 @@ def test_checkout_messages_and_not_clicked_copy():
         "disabled": "Place Order wasn't clicked: the button was disabled",
         "frame": "Place Order wasn't clicked: another site's frame covers the button",
     }
-    assert NO_SUBMIT == "Place Order didn't submit"
+    # a click that sent no order request is worded as that, never as a fault or a blocked order
+    assert NO_SUBMIT == "Place Order was clicked, but the page sent no order request"
+    assert NO_SUBMIT_PROVIDER == ("Place Order didn't send an order: the payment provider's own card form "
+                                  "was left empty")
     assert CARD_READS_INCOMPLETE == "Some card-field reads weren't recorded, so this check isn't complete"

@@ -893,11 +893,14 @@ def gate_server():
 # key or input event to /frame-typed). terms: classic whose submit needs #terms ticked, with Place
 # Order below the fold. disabled: classic with a disabled Place Order. override: block whose Place
 # Order sends only the totals update (POST + X-HTTP-Method-Override: PUT). rerender: classic with 7
-# methods whose list is re-rendered after each update_order_review. A `skim=<name>` query on the
+# methods whose list is re-rendered after each update_order_review. loginform: classic with
+# WooCommerce's hidden returning-customer login form above the checkout form, as
+# templates/checkout/form-login.php renders it when login or registration at checkout is on. A `skim=<name>` query on the
 # checkout URL adds localhost's /skim/<name>.js (see SKIMS; `clean` adds GTM- and Klaviyo-shaped loaders).
 
 CHECKOUT_FLAVOURS = ("classic", "block", "old", "noversion", "login", "soldout", "variable", "soon", "cf",
-                     "kasse", "offsite", "extras", "provider", "terms", "disabled", "override", "rerender")
+                     "kasse", "offsite", "extras", "provider", "terms", "disabled", "override", "rerender",
+                     "loginform")
 
 _TESTCARD_INPUTS = """<input id="testcard-card-number" name="testcard-card-number" autocomplete="cc-number" inputmode="numeric">
 <input id="testcard-card-expiry" name="testcard-card-expiry" autocomplete="cc-exp">
@@ -1153,6 +1156,13 @@ _LOGIN_PAGE = """<!doctype html><html><head><title>My account</title></head><bod
 <form class="woocommerce-form woocommerce-form-login login" method="post"><input name="username"><input name="password" type="password">
 <button type="submit">Log in</button></form></body></html>"""
 
+# templates/global/form-login.php's shape inside checkout/form-login.php: hidden until the toggle is clicked
+_HIDDEN_LOGIN = """<div class="woocommerce-form-login-toggle"><div class="woocommerce-info">Returning customer?
+<a href="#" class="showlogin">Click here to login</a></div></div>
+<form class="woocommerce-form woocommerce-form-login login" method="post" style="display:none;">
+<input name="username" id="username"><input name="password" id="password" type="password">
+<button type="submit" name="login" value="Login">Login</button></form>"""
+
 _CF_PAGE = """<!doctype html><html><head><title>Just a moment...</title></head><body>
 <div id="challenge-body-text">Verifying you are human.</div>
 <script>window._cf_chl_opt = {cvId: '3', cType: 'managed'};</script></body></html>"""
@@ -1338,6 +1348,8 @@ def checkout_server():
                     terms="if (!document.getElementById('terms').checked) return;" if f == "terms" else "",
                     spacer='<div style="height:3000px"></div>' if f == "terms" else "",
                     button=" disabled" if f == "disabled" else "")
+                if f == "loginform":
+                    page = page.replace('<form name="checkout"', _HIDDEN_LOGIN + '\n<form name="checkout"', 1)
                 return self._send(200, page.encode())
             if rest == "my-account":
                 return self._send(200, _LOGIN_PAGE.encode())
