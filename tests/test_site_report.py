@@ -721,6 +721,10 @@ def test_checkout_section_notes_explain_every_way_place_order_wasnt_clicked():
     assert untyped["conditions"]["card_form"] == "none"  # no visible provider frame: no reason is claimed
     incomplete = _report(_survey() + [_run({"card_reads_incomplete": True})], checkout)
     assert incomplete["checkout"]["notes"] == ["Some card-field reads weren't recorded, so this check isn't complete"]
+    unread = _report(_survey() + [_run(checkout_requests={"hits": [], "hits_more": 0, "requests": 12, "dropped": 0,
+                                                         "blocked_after_arm": 2, "bodies_unread": 3})], checkout)
+    assert unread["checkout"]["notes"] == [
+        "Some request bodies couldn't be read, so the search for the test card number isn't complete"]
     # an incomplete card-read check doesn't change the verdict on its own
     assert incomplete["verdict"]["verdict"] == "clean"
 

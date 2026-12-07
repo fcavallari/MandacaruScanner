@@ -135,6 +135,25 @@ async def test_gate_records_and_judges_paused_requests():
     assert gate.confirmed is False  # never prepared or started
 
 
+@pytest.mark.asyncio
+async def test_gate_counts_bodies_it_could_not_read():
+    """CDP says there is a body (hasPostData) but sends no bytes (a file-backed or streamed body):
+    the request is recorded as unread and counted, so the report doesn't claim it was searched."""
+    from mandacaru.src.scanner.checkout_gate import CheckoutGate
+
+    gate = CheckoutGate(None, None, allow_loopback)
+    session = FakeSession()
+    await gate._judge(session, "page", _paused("1", "POST", "http://127.0.0.1/a", hasPostData=True))
+    await gate._judge(session, "page", _paused("2", "POST", "http://127.0.0.1/b", hasPostData=True,
+                                                postData="cc=1"))
+    await gate._judge(session, "page", _paused("3", "POST", "http://127.0.0.1/c"))  # no body at all
+    await gate._judge(session, "page", _paused("4", "POST", "http://127.0.0.1/d", hasPostData=True,
+                                                postDataEntries=[{}]))  # an entry without bytes
+    assert [r.body_unread for r in gate.requests] == [True, False, False, True]
+    assert gate.bodies_unread == 2
+    assert [m for m, _p in session.sent] == ["Fetch.continueRequest"] * 4  # still settled as before
+
+
 class FakeBrowserSession(FakeSession):
     """Answers Target.getTargetInfo from `targets`; any other id is "No target with given id found"."""
 

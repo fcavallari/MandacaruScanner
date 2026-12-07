@@ -804,7 +804,7 @@ class MandacaruEngine:
             hits, more = card_hits(gate.requests, driver.card, driver.store_host)
             result.metadata["checkout_requests"] = {
                 "hits": hits, "hits_more": more, "requests": len(gate.requests), "dropped": gate.dropped,
-                "blocked_after_arm": len(gate.failed_after_arm),
+                "blocked_after_arm": len(gate.failed_after_arm), "bodies_unread": gate.bodies_unread,
             }
             if driver.record.get("guard") is not None:  # the count at the context's end, as above
                 driver.record["guard"]["blocked_after_arm"] = len(gate.failed_after_arm)

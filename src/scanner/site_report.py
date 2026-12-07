@@ -17,8 +17,8 @@ from .script_trace import MAX_URL_CHARS  # 300, the external-scripts rule
 from .checkout_check import STOP_REASONS
 from .checkout_scripts import compare, order
 from .code_origin import KNOWN_VENDORS
-from .site_findings import (CARD_READS_INCOMPLETE, CHECKOUT_KINDS, CHECKOUT_PROFILE, NO_SUBMIT, NO_SUBMIT_PROVIDER,
-                            NOT_CLICKED, Load,
+from .site_findings import (BODIES_UNREAD, CARD_READS_INCOMPLETE, CHECKOUT_KINDS, CHECKOUT_PROFILE, NO_SUBMIT,
+                            NO_SUBMIT_PROVIDER, NOT_CLICKED, Load,
                             build_blocks_and_overflow, cap_findings, card_insertions, ended_off_site, own_score,
                             usable_load)
 from .site_identity import on_site, same_domain
@@ -481,6 +481,8 @@ def checkout_section(checkout: dict, loads: List[Load], blocks: List[dict]) -> d
             notes.append(CARD_READS_INCOMPLETE)
     found = any(f.get("kind") in CHECKOUT_KINDS for b in blocks for f in b.get("findings") or [])
     requests = meta.get("checkout_requests") if isinstance(meta.get("checkout_requests"), dict) else {}
+    if _count_of(requests.get("bodies_unread")):
+        notes.append(BODIES_UNREAD)
     last4 = record.get("card_last4") if typed else None
     return {
         "requested": True,

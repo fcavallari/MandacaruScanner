@@ -106,7 +106,8 @@ async def test_reaches_block_checkout_with_one_cart_item(checkout_server, tmp_pa
     reqs = r.metadata["checkout_requests"]
     assert reqs["requests"] >= 2 and reqs["dropped"] == 0 and reqs["blocked_after_arm"] >= 1
     assert reqs["hits"] == [] and reqs["hits_more"] == 0
-    assert set(reqs) == {"hits", "hits_more", "requests", "dropped", "blocked_after_arm"}
+    assert set(reqs) == {"hits", "hits_more", "requests", "dropped", "blocked_after_arm", "bodies_unread"}
+    assert reqs["bodies_unread"] == 0
     # The card-read hooks' binding round trip is in the seal's warm-up: no stage on a clean page.
     assert r.metadata["eval_stages"] == []
     assert checkout_server.order_hits() == {}
@@ -366,6 +367,21 @@ async def test_blur_send_before_arming_is_still_seen(checkout_server, tmp_path, 
     assert entry["group"] == "other" and entry["label"] == "unknown" and entry["after_method"] is False
     assert entry["sha256"] and len(entry["sha256"]) == 64
     assert r.metadata["checkout"]["clicked"] is True and checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_blob_bodies_from_fetch_and_send_beacon_are_searched(checkout_server, tmp_path, monkeypatch):
+    """A Blob body comes to the gate without inline bytes; the gate reads it before settling."""
+    since = len(checkout_server.collected)
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="blob")
+    sent = {c["query"]: c["body"] for c in _collected(checkout_server, since)}
+    assert CARD.encode() in sent.get("k=blobfetch", b"") and CARD.encode() in sent.get("k=beacon", b"")
+    hits = r.metadata["checkout_requests"]["hits"]
+    assert sorted(h["url"] for h in hits) == [f"{checkout_server.cross}/collect?k=beacon",
+                                              f"{checkout_server.cross}/collect?k=blobfetch"]
+    assert all(h["class"] == "other" and h["phase"] == "before" for h in hits)
+    assert r.metadata["checkout_requests"]["bodies_unread"] == 0
+    assert _no_card_in(r.metadata) and checkout_server.order_hits() == {}
 
 
 @pytest.mark.asyncio

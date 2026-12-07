@@ -64,6 +64,9 @@ class GateRequest:
     target: str
     resource_type: str
     method_override: Optional[str] = None
+    # CDP said there was a body (hasPostData) but sent none of its bytes (a file-backed or streamed
+    # body): it wasn't searched. Blob bodies (fetch, sendBeacon) do come inline in Chromium 148.
+    body_unread: bool = False
 
 
 def _cut_b64(data: str) -> bytes:
@@ -181,6 +184,7 @@ class CheckoutGate:
         self.requests: List[GateRequest] = []
         self.failed_after_arm: List[GateRequest] = []  # failed while armed, capped at max_requests too
         self.dropped = 0          # requests not kept in `requests` (past max_requests)
+        self.bodies_unread = 0    # requests with a body CDP didn't send inline (see GateRequest.body_unread)
         self.blocked_hosts: List[str] = []
         self.problems: List[str] = []  # why the gate isn't confirmed; any entry makes it false for good
         self._armed = self._prepared = self._started = self._closed = False
@@ -499,7 +503,11 @@ class CheckoutGate:
         try:
             host_blocked = not await url_is_allowed(url, self._cached_host_allowed)
             armed = self._armed  # read after the await: a request paused before arm() is judged armed
-            rec = self._record(url, method, _body(req), kind, ev.get("resourceType") or "", req.get("headers"))
+            body = _body(req)
+            rec = self._record(url, method, body, kind, ev.get("resourceType") or "", req.get("headers"))
+            if not body and req.get("hasPostData") is True:
+                rec.body_unread = True
+                self.bodies_unread += 1
             # WordPress honours an override on any method; read from the whole URL, not the recorded cut
             unsafe = method not in SAFE_METHODS or _read_override(url, req.get("headers"))[1]
             fail = host_blocked or (armed and unsafe)

