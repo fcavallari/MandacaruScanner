@@ -895,12 +895,14 @@ def gate_server():
 # Order sends only the totals update (POST + X-HTTP-Method-Override: PUT). rerender: classic with 7
 # methods whose list is re-rendered after each update_order_review. loginform: classic with
 # WooCommerce's hidden returning-customer login form above the checkout form, as
-# templates/checkout/form-login.php renders it when login or registration at checkout is on. A `skim=<name>` query on the
+# templates/checkout/form-login.php renders it when login or registration at checkout is on.
+# blockkasse: a block cart as WooCommerce serves it, with no Proceed link in the HTML; the only
+# pointer to its checkout (/blockkasse/kasse/, no /checkout/ route) is wcSettings.storePages. A `skim=<name>` query on the
 # checkout URL adds localhost's /skim/<name>.js (see SKIMS; `clean` adds GTM- and Klaviyo-shaped loaders).
 
 CHECKOUT_FLAVOURS = ("classic", "block", "old", "noversion", "login", "soldout", "variable", "soon", "cf",
                      "kasse", "offsite", "extras", "provider", "terms", "disabled", "override", "rerender",
-                     "loginform")
+                     "loginform", "blockkasse")
 
 _TESTCARD_INPUTS = """<input id="testcard-card-number" name="testcard-card-number" autocomplete="cc-number" inputmode="numeric">
 <input id="testcard-card-expiry" name="testcard-card-expiry" autocomplete="cc-exp">
@@ -1353,7 +1355,16 @@ def checkout_server():
                 count = 1 if in_cart else 0
                 return self._send(200, _json.dumps({"items_count": count, "items": []}).encode(), "application/json")
             if rest == "cart":
-                if f in ("block", "override"):
+                if f == "blockkasse":  # AssetDataRegistry's shape: rawurlencoded JSON, then esc_js
+                    settings = {"currency": {"code": "USD"}, "storePages": {
+                        "cart": {"id": 12, "title": "Warenkorb", "permalink": f"{gs.base}/{f}/warenkorb/"},
+                        "checkout": {"id": 13, "title": "Kasse", "permalink": f"{gs.base}/{f}/kasse/"},
+                        "terms": {"id": 0, "title": "", "permalink": False}}}
+                    from urllib.parse import quote as _quote
+                    encoded = _quote(_json.dumps(settings, separators=(",", ":")), safe="-_.~")
+                    link = ("<div class=\"wp-block-woocommerce-cart\"></div><script id=\"wc-settings-js-before\">"
+                            f"var wcSettings = JSON.parse( decodeURIComponent( '{encoded}' ) );</script>")
+                elif f in ("block", "override"):
                     link = f'<a href="/{f}/checkout/" class="wc-block-cart__submit-button contained">Proceed to Checkout</a>'
                 else:
                     target = {"kasse": f"{gs.base}/kasse/kasse/", "offsite": f"{gs.cross}/offsite/checkout/"}.get(
@@ -1361,7 +1372,7 @@ def checkout_server():
                     link = f'<a href="{target}" class="checkout-button button alt wc-forward">Proceed to checkout</a>'
                 return self._send(200, (f"<!doctype html><html><head><title>Cart</title></head>"
                                         f"<body class=\"woocommerce-cart\">{link}</body></html>").encode())
-            checkout_path = "kasse" if f == "kasse" else "checkout"
+            checkout_path = "kasse" if f in ("kasse", "blockkasse") else "checkout"
             if rest == checkout_path:
                 if not in_cart:
                     return self._send(302, headers=[("Location", f"/{f}/cart/")])
@@ -1378,7 +1389,7 @@ def checkout_server():
                     extras = _CLEAN_LOADERS.format(cross=gs.cross)
                 elif skim in SKIMS:
                     extras = f'<script src="{gs.cross}/skim/{skim}.js"></script>'
-                if f in ("block", "override"):
+                if f in ("block", "override", "blockkasse"):
                     order = (_BLOCK_OVERRIDE_JS if f == "override" else _BLOCK_ORDER_JS).format(f=f)
                     return self._send(200, _BLOCK_CHECKOUT.format(f=f, base=gs.base, extras=extras,
                                                                   place_order=order).encode())

@@ -74,9 +74,11 @@ BROWSER_CHANNEL=chrome   python3 check_checkout_run.py --matrix     # in install
 and only which page WooCommerce treats as its checkout page changes. Both pages stay reachable at their own URL.
 `classic-in-place` swaps the content of the `/checkout/` page itself. Its block content is kept in the option
 `mandacaru_block_checkout_content`, and `block` or `classic` puts it back. `check_checkout_run.py`'s classic flavour
-uses `classic-in-place`, because Mandacaru's checkout run takes the cart's Proceed to checkout link. The block cart renders that link with JavaScript, so it isn't in the
-served HTML, and the run falls back to the survey's guess: a link whose last path segment is `checkout`, else
-`/checkout/`. It never picks `/checkout-classic/`. That page still holds its own `[woocommerce_checkout]`.
+uses `classic-in-place`. It was needed because the block cart renders its Proceed to checkout link with
+JavaScript, so it isn't in the served HTML, and the run used to fall back to the survey's guess, `/checkout/`.
+The run now reads the block cart's `wcSettings.storePages.checkout.permalink` first, so after `checkout classic`
+it follows WooCommerce's checkout page id to `/checkout-classic/` too. That page still holds its own
+`[woocommerce_checkout]`.
 `check_checkouts.py` expects `/checkout/` to be the block checkout. After `classic-in-place` it reports a
 mismatch and fails, until `./toggle.sh checkout block` is run.
 

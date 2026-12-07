@@ -115,7 +115,7 @@ Off unless `POST /site-scan` gets `"checkout": true` (`SiteScanRequest.checkout`
 - **Before the page exists, `prepare()`** works through `ctx.request`:
   - it takes the cheapest in-stock simple product from the Store API (`woo.products_query_url`, `pick_product`);
   - it loads the classic add-to-cart URL **once** (`woo.add_to_cart_url`, built here and never taken from the API) and reads the cart (`cart_item_count`);
-  - it takes the checkout URL from the cart's Proceed link, else the survey's guess (`woo.checkout_url`), else `<root>checkout/`.
+  - it takes the checkout URL from the cart's Proceed link, else the cart page's `wcSettings.storePages.checkout.permalink` (`wc_settings_checkout_url`: a block cart's served HTML has no Proceed link, but its settings name the store's configured checkout page, localized slug included; bounded parsing), else the survey's guess (`woo.checkout_url`), else `<root>checkout/`. Every candidate goes through `_first_allowed` (on the site, the root's port, `host_allowed`).
 - **On the checkout page, `exercise()`:**
   - it tries up to 5 payment methods, taking a `card_read.checkout_snapshot` after each;
   - it fills the fixed test details and a published test card (`card_match.TEST_CARDS`, picked per job by `pick_test_card`; never 4111… or 4242…). Only the top document's card inputs are filled, from an isolated world with the native value setter plus input, change and blur events, so no keyboard is used and a provider's frame is never typed into;

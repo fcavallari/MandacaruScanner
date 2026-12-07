@@ -6,7 +6,9 @@ The engine runs it through ``LoadOptions(checkout=CheckoutDriver(...))`` (engine
   cookies, the same launch-level egress proxy) it asks the Store API for the cheapest in-stock
   simple product, loads the classic add-to-cart URL **once**, reads the cart, and finds the
   checkout URL the way a shopper would: the cart page's "Proceed to checkout" link (localized
-  stores translate the slug), else the survey's checkout URL, else ``<root>checkout/``. False
+  stores translate the slug), else the cart page's ``wcSettings.storePages.checkout.permalink`` (a
+  block cart's served HTML has no Proceed link), else the survey's checkout URL, else
+  ``<root>checkout/``. False
   means stop (``stopped`` set); the engine then never navigates.
 * ``exercise(page, cdp, gate, frame_id)`` runs once the checkout page has settled, before the
   engine's analysis half. It recognises what landed: a bot check, a login form, a store that
@@ -44,7 +46,7 @@ import json
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 
@@ -81,6 +83,11 @@ _TITLE_RE = re.compile(r"<title\b[^>]{0,200}>([^<]{0,1000})", re.IGNORECASE)
 # ``wc_add_to_cart_params = {..."cart_url":"https:\/\/shop\/cart\/"...}``: a JSON string value.
 _CART_URL_RE = re.compile(r'"cart_url"\s{0,5}:\s{0,5}"((?:[^"\\\r\n]|\\.){1,2000})"')
 # One ``<a ...>`` start tag (as page_picker's tokenizer), then its class and href inside it.
+# The block cart's settings, as WooCommerce's AssetDataRegistry prints them:
+# ``var wcSettings = JSON.parse( decodeURIComponent( '<rawurlencoded JSON, esc_js>' ) );``
+_WC_SETTINGS_RE = re.compile(r"var\s{1,10}wcSettings\s{0,10}=\s{0,10}JSON\.parse\(\s{0,10}"
+                             r"decodeURIComponent\(\s{0,10}'")
+MAX_WC_SETTINGS_CHARS = 1_000_000  # of the quoted argument (a real store's: ~130 000)
 _ANCHOR_RE = re.compile(r"<a\s[^<>]{0,4096}>", re.IGNORECASE)
 _CLASS_ATTR_RE = re.compile(r"""\sclass\s{0,20}=\s{0,20}(?:"([^"]{0,1000})"|'([^']{0,1000})'|([^\s"'>]{1,1000}))""",
                             re.IGNORECASE)
@@ -220,6 +227,37 @@ def cart_url_param(html: str) -> Optional[str]:
     except ValueError:
         return None
     return value.strip() if isinstance(value, str) else None
+
+
+def wc_settings_checkout_url(html: Optional[str]) -> Optional[str]:
+    """``wcSettings.storePages.checkout.permalink`` from a page's HTML (the block cart's served
+    HTML has no Proceed link, but every block page carries ``wcSettings``), or None. It is the
+    store's configured checkout page, so its localized slug. Bounded: the first ``MAX_CHARS``
+    characters, an argument of at most ``MAX_WC_SETTINGS_CHARS`` that must close within them."""
+    text = (html or "")[:MAX_CHARS]
+    match = _WC_SETTINGS_RE.search(text)
+    if not match:
+        return None
+    start = end = match.end()
+    limit = min(len(text), start + MAX_WC_SETTINGS_CHARS + 1)
+    while True:
+        end = text.find("'", end, limit)
+        if end < 0:
+            return None
+        backslashes = 0
+        while end - backslashes - 1 >= start and text[end - backslashes - 1] == "\\":
+            backslashes += 1
+        if backslashes % 2 == 0:
+            break
+        end += 1
+    try:
+        settings = json.loads(unquote(text[start:end].replace("\\'", "'")))  # esc_js, then rawurlencode
+    except ValueError:
+        return None
+    pages = settings.get("storePages") if isinstance(settings, dict) else None
+    checkout = pages.get("checkout") if isinstance(pages, dict) else None
+    permalink = checkout.get("permalink") if isinstance(checkout, dict) else None
+    return permalink.strip()[:2000] if isinstance(permalink, str) and permalink.strip() else None
 
 
 def _title(html: str) -> str:
@@ -503,6 +541,10 @@ class CheckoutDriver:
             if got is not None and 200 <= got[1] < 300:
                 cart_page_url = got[0]
                 links = anchor_hrefs(got[2], ("checkout-button", "wc-block-cart__submit-button"))
+                # a block cart has no Proceed link in its served HTML: its wcSettings name the page
+                settings_url = wc_settings_checkout_url(got[2])
+                if settings_url is not None:
+                    links.append(settings_url)
         checkout = (await self._first_allowed(links, cart_page_url)
                     or await self._first_allowed([self.survey_checkout_url, "checkout/"], self.root))
         if checkout is None:

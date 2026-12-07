@@ -192,6 +192,20 @@ async def test_follows_the_carts_checkout_link_to_a_translated_slug(checkout_ser
 
 
 @pytest.mark.asyncio
+async def test_block_cart_without_a_proceed_link_uses_wc_settings_checkout_page(checkout_server, tmp_path,
+                                                                                 monkeypatch):
+    """A block cart's served HTML has no Proceed link; wcSettings.storePages names the checkout page,
+    localized slug included. The /checkout/ guess (a 404 here) is never requested."""
+    r, _ = await _run(checkout_server, "blockkasse", tmp_path, monkeypatch)
+    record = r.metadata["checkout"]
+    assert record["checkout_url"] == f"{checkout_server.base}/blockkasse/kasse/"
+    assert record["kind"] == "block" and record["stopped"] is None
+    assert record["clicked"] is True and record["order_request_failed"] is True
+    assert not any(q["path"] == "/blockkasse/checkout/" for q in checkout_server.requests("blockkasse"))
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
 async def test_cart_link_to_another_site_is_never_followed(checkout_server, tmp_path, monkeypatch):
     r, _ = await _run(checkout_server, "offsite", tmp_path, monkeypatch)
     record = r.metadata["checkout"]
@@ -645,6 +659,31 @@ def test_link_extraction_reads_real_woocommerce_shapes():
         "https://shop.example/finalizar-compra/?a=1&b=2", "/kasse/"]
     assert anchor_hrefs("<a " + "x" * 10000 + ">", ("checkout-button",)) == []
     assert cart_url_param('"cart_url":"' + "a" * 5000) is None
+
+
+def test_wc_settings_checkout_page_is_read_from_the_served_cart():
+    from urllib.parse import quote
+
+    from mandacaru.src.scanner.checkout_check import MAX_WC_SETTINGS_CHARS, wc_settings_checkout_url
+
+    def page(settings, raw=None):
+        encoded = raw if raw is not None else quote(json.dumps(settings), safe="-_.~")
+        return f"<script>var wcSettings = JSON.parse( decodeURIComponent( '{encoded}' ) );</script>"
+
+    shop = {"storePages": {"checkout": {"id": 13, "title": "Loja's checkout",
+                                        "permalink": "https://shop.example/finalizar-compra/"}}}
+    assert wc_settings_checkout_url(page(shop)) == "https://shop.example/finalizar-compra/"
+    # esc_js leaves a backslash before a quote; rawurlencode never emits one, but a copy might
+    assert wc_settings_checkout_url(page(None, raw=quote(json.dumps(shop), safe="-_.~").replace("%27", "\\'"))) == (
+        "https://shop.example/finalizar-compra/")
+    for bad in ({"storePages": {"checkout": {"permalink": False}}}, {"storePages": {"checkout": "x"}},
+                {"storePages": []}, {}, [1, 2], "text"):
+        assert wc_settings_checkout_url(page(bad)) is None, bad
+    assert wc_settings_checkout_url(page(None, raw="%7Bnot json")) is None
+    assert wc_settings_checkout_url("<script>var wcSettings = {};</script>") is None
+    assert wc_settings_checkout_url("") is None and wc_settings_checkout_url(None) is None
+    # an argument past the cap (no closing quote within it) is not read
+    assert wc_settings_checkout_url(page(None, raw="%20" * (MAX_WC_SETTINGS_CHARS // 3 + 1))) is None
 
 
 @pytest.mark.asyncio
