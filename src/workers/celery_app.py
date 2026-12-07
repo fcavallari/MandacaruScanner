@@ -125,13 +125,18 @@ def run_scan_worker(job_id: str, url: str, profile: str, task_folder: Optional[s
 PREVIOUS_RUN_LOOKUP = 20  # how many of the site's latest jobs are read to find its previous checkout run
 
 
+class _UnreadablePrevious(Exception):
+    """The site has an earlier checkout run that ran, but no readable ``scripts_raw`` to compare with."""
+
+
 def _previous_checkout_run(db, job):
-    """``(job_id, scripts_raw)`` of the site's previous checkout run, or None.
+    """``(job_id, scripts_raw)`` of the site's previous checkout run, or None when there is none.
 
     Reads at most ``PREVIOUS_RUN_LOOKUP`` jobs, newest first: completed, ``kind == "site"``, the
     same ``site_host``, another id. The first whose stored report has a checkout that ``ran`` and
     a ``scripts_raw`` list of dicts is the one; the others (a stopped or skipped run, no checkout,
-    an older report without ``scripts_raw``, unreadable data) are passed over."""
+    an older report without ``scripts_raw``, unreadable data) are passed over. When runs that ran
+    were found but none was readable it raises ``_UnreadablePrevious``: that is not a first check."""
     from mandacaru.src.database import models
     from sqlalchemy.orm import joinedload
 
@@ -140,6 +145,7 @@ def _previous_checkout_run(db, job):
                     models.ScanJob.site_host == job.site_host, models.ScanJob.id != job.id)
             .order_by(models.ScanJob.created_at.desc(), models.ScanJob.id.desc())
             .limit(PREVIOUS_RUN_LOOKUP).all())
+    unreadable = False
     for candidate in jobs:
         meta = candidate.results.metadata_json if candidate.results is not None else None
         site = meta.get("site") if isinstance(meta, dict) else None
@@ -149,7 +155,14 @@ def _previous_checkout_run(db, job):
         raw = checkout.get("scripts_raw")
         if isinstance(raw, list) and all(isinstance(entry, dict) for entry in raw):
             return candidate.id, raw
+        unreadable = True
+    if unreadable:
+        raise _UnreadablePrevious()
     return None
+
+
+FIRST_CHECK = {"new": 0, "changed": 0, "gone": 0, "first_check": True}
+COMPARISON_FAILED = {"new": 0, "changed": 0, "gone": 0, "first_check": False, "comparison_failed": True}
 
 
 def _compare_checkout(db, job, report) -> None:
@@ -158,18 +171,25 @@ def _compare_checkout(db, job, report) -> None:
     Compares ``scripts_raw`` with the previous run's ``scripts_raw`` (never the display list,
     whose ``gone`` entries would come back on every run), then sets ``scripts`` (ordered),
     ``changes`` and ``compared_with``; ``scripts_raw`` stays as the survey made it. The ``finding``
-    flags on the survey's ``scripts`` are carried over by URL. With no previous run the survey's
-    own account (``first_check``) stands. Never raises (but the soft time limit): a failure is
-    logged and the report is left as the survey built it."""
+    flags on the survey's ``scripts`` are carried over by URL. ``changes`` is always set here:
+    ``FIRST_CHECK`` only when the lookup found no earlier run that ran, ``COMPARISON_FAILED`` when
+    one was found but couldn't be read or the comparison raised. Never raises (but the soft time
+    limit): a failure is logged, the session rolled back (a failed query leaves a Postgres
+    transaction aborted) and ``job.site_host`` set again, and the scripts are left as the survey
+    built them."""
     from mandacaru.src.scanner import checkout_scripts
 
     checkout = report.get("checkout") if isinstance(report, dict) else None
     if not isinstance(checkout, dict) or checkout.get("state") != "ran" or not job.site_host:
         return
+    site_host, job_id = job.site_host, job.id  # read now: after a failed flush the row can't be loaded
     try:
         current = checkout.get("scripts_raw")
+        if not isinstance(current, list):
+            raise ValueError("the run's own scripts_raw isn't a list")
         previous = _previous_checkout_run(db, job)
-        if previous is None or not isinstance(current, list):
+        if previous is None:
+            checkout["changes"] = dict(FIRST_CHECK)
             return
         previous_id, previous_raw = previous
         compared, summary = checkout_scripts.compare(current, previous_raw)
@@ -180,8 +200,14 @@ def _compare_checkout(db, job, report) -> None:
     except SoftTimeLimitExceeded:
         raise
     except Exception:
-        logger.warning("Checkout comparison failed [JOB:%s]; the report keeps the survey's own account",
-                       job.id, exc_info=True)
+        logger.warning("Checkout comparison failed [JOB:%s]; the report says it couldn't compare",
+                       job_id, exc_info=True)
+        checkout["changes"], checkout["compared_with"] = dict(COMPARISON_FAILED), None
+        try:
+            db.rollback()
+        except Exception:
+            logger.warning("Rollback after the failed comparison failed [JOB:%s]", job_id, exc_info=True)
+        job.site_host = site_host  # the rollback dropped the pending value
 
 
 @celery_app.task(name="mandacaru.site_scan", soft_time_limit=240, time_limit=300)

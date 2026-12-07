@@ -11,7 +11,9 @@ import { profileLabel } from '../lib/format';
  */
 
 const FIRST_RUN = 'This is the first checkout check for this site; the next one will show what changed.';
-const NO_CARD = 'No test card was entered: the card form belongs to the payment provider';
+const NOT_COMPARED = "Couldn't compare with the previous checkout check.";
+const NO_CARD_PROVIDER = 'No test card was entered: the card form belongs to the payment provider';
+const NO_CARD = 'No test card was entered';
 
 // States the backend has no wording for (it sends `reason: null`).
 const NOT_WOOCOMMERCE = "This site doesn't look like a WooCommerce store, so there was no checkout to test.";
@@ -24,7 +26,7 @@ const STEP_LABELS: Record<string, string> = {
   checkout: 'Opened the checkout',
   methods: 'Chose a payment method',
   fill: 'Filled in the form',
-  guard: 'Blocked the order',
+  guard: 'Turned on the order guard',
   click: 'Clicked Place Order',
 };
 
@@ -73,7 +75,23 @@ function Steps({ steps, stopped, reason }: { steps: CheckoutStep[]; stopped: str
 
 /* ---------- the honest line and its conditions ---------- */
 
-function Conditions({ c }: { c: SiteCheckout['conditions'] }) {
+const PLACE_ORDER: Record<string, string> = {
+  order_blocked: 'clicked; the order request was blocked',
+  no_order_request: 'clicked; no order request was sent',
+  clicked: 'clicked',
+  not_clicked: 'not clicked',
+};
+
+/** What the click did, from the backend's reading; a report made before it existed reads the record. */
+function placeOrder(c: SiteCheckout['conditions'], record: SiteCheckout['record']): string {
+  if (c.place_order && PLACE_ORDER[c.place_order]) return PLACE_ORDER[c.place_order];
+  if (!c.clicked) return PLACE_ORDER.not_clicked;
+  if (record?.order_request_failed === true) return PLACE_ORDER.order_blocked;
+  if (record?.no_submit === true) return PLACE_ORDER.no_order_request;
+  return PLACE_ORDER.clicked;
+}
+
+function Conditions({ c, record }: { c: SiteCheckout['conditions']; record: SiteCheckout['record'] }) {
   const visitor = c.visitor === 'default' ? 'desktop visitor' : profileLabel(c.visitor);
   const rows: Array<[string, React.ReactNode]> = [
     ['Visitor', visitor],
@@ -88,11 +106,13 @@ function Conditions({ c }: { c: SiteCheckout['conditions'] }) {
         ) : (
           'entered'
         )
+      ) : c.card_form === 'provider' ? (
+        NO_CARD_PROVIDER
       ) : (
         NO_CARD
       ),
     ],
-    ['Place Order', c.clicked ? 'clicked, with the order blocked' : 'not clicked'],
+    ['Place Order', placeOrder(c, record)],
   ];
   return (
     <dl className="m-0 mt-1.5 space-y-0.5 text-[13px]">
@@ -190,14 +210,17 @@ function Scripts({ checkout, comparedDate }: { checkout: SiteCheckout; comparedD
   const scripts = checkout.scripts ?? [];
   const other = scripts.filter((s) => s.group !== 'own');
   const own = scripts.filter((s) => s.group === 'own');
-  const first = checkout.state === 'ran' && checkout.compared_with == null && checkout.changes?.first_check !== false;
-  if (scripts.length === 0 && !first && !checkout.compared_with) return null;
+  // only the worker's explicit word: an older report (changes null) or a failed comparison is never "the first"
+  const first = checkout.state === 'ran' && checkout.compared_with == null && checkout.changes?.first_check === true;
+  const failed = checkout.state === 'ran' && checkout.changes?.comparison_failed === true;
+  if (scripts.length === 0 && !first && !failed && !checkout.compared_with) return null;
   return (
     <div className="flex flex-col gap-3">
       <SubTitle>Checkout scripts</SubTitle>
       {first ? <p className="text-[13px] text-muted m-0">{FIRST_RUN}</p> : null}
+      {failed ? <p className="text-[13px] text-muted m-0">{NOT_COMPARED}</p> : null}
       {checkout.compared_with ? <ComparedWith id={checkout.compared_with} date={comparedDate} /> : null}
-      {checkout.changes && !checkout.changes.first_check ? (
+      {checkout.changes && !checkout.changes.first_check && !checkout.changes.comparison_failed && checkout.compared_with ? (
         <p className="text-[13px] text-muted m-0">
           {plural(checkout.changes.new, 'new script')} · {plural(checkout.changes.changed, 'changed script')} · {checkout.changes.gone} gone
         </p>
@@ -228,7 +251,7 @@ export default function CheckoutSection({ checkout, comparedDate }: { checkout: 
         {state === 'ran' ? (
           <div>
             {checkout.summary ? <p className="text-[14px] text-ink m-0">{checkout.summary}</p> : null}
-            <Conditions c={checkout.conditions} />
+            <Conditions c={checkout.conditions} record={record} />
           </div>
         ) : null}
         {ranOrStopped && (checkout.notes ?? []).length > 0 ? (

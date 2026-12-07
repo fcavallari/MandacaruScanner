@@ -320,8 +320,12 @@ def _checkout_report(site, raw, state="ran", finding_urls=()):
     return {"site": site, "verdict": {"verdict": "clean"}, "checkout": {
         "requested": True, "state": state, "reason": None, "version": None, "record": None,
         "scripts": order(marked), "scripts_more": 0, "scripts_raw": raw,
-        "changes": {"new": 0, "changed": 0, "gone": 0, "first_check": True}, "compared_with": None,
+        "changes": None, "compared_with": None,  # as site_report builds it: the worker words the comparison
         "conditions": {}, "blocked_requests": 0, "notes": [], "summary": None}}
+
+
+FIRST = {"new": 0, "changed": 0, "gone": 0, "first_check": True}
+FAILED = {"new": 0, "changed": 0, "gone": 0, "first_check": False, "comparison_failed": True}
 
 
 def _run_site(db, fake_site_scanner, job_id, report, created_at=None, kind="site"):
@@ -481,7 +485,7 @@ def test_first_checkout_run_has_no_comparison(db, fake_site_scanner):
     site = _run_site(db, fake_site_scanner, "f1", report)
     checkout = site["checkout"]
     assert checkout["compared_with"] is None
-    assert checkout["changes"] == {"new": 0, "changed": 0, "gone": 0, "first_check": True}
+    assert checkout["changes"] == FIRST  # set by the worker: no earlier run that ran
     assert checkout["scripts"] == expected and all(e["change"] == "first" for e in checkout["scripts"])
     assert checkout["scripts_raw"] == raw
 
@@ -508,7 +512,8 @@ def test_previous_lookup_skips_runs_without_a_raw_list_and_reads_at_most_twenty_
                                                             "scripts": [_script("https://a.example/a.js")]}})  # no scripts_raw
     site = _run_site(db, fake_site_scanner, "n1", _checkout_report("s.com", [_script("https://a.example/a.js")]),
                      created_at=_at(30))
-    assert site["checkout"]["compared_with"] is None and site["checkout"]["changes"]["first_check"] is True
+    # an earlier run that ran but whose list can't be read: not a first check, a comparison that failed
+    assert site["checkout"]["compared_with"] is None and site["checkout"]["changes"] == FAILED
 
     for i in range(20):  # twenty newer jobs of the same host, none of them usable
         _seed_checkout_job(Session, "stop%d" % i, _at(20 - i * 0.5 - 1), state="stopped")
@@ -525,6 +530,7 @@ def test_unreadable_previous_data_never_fails_the_job(db, fake_site_scanner, mon
     cur = [_script("https://a.example/a.js")]
     site = _run_site(db, fake_site_scanner, "u1", _checkout_report("s.com", cur), created_at=_at(1))
     assert site["checkout"]["compared_with"] is None and site["checkout"]["scripts_raw"] == cur
+    assert site["checkout"]["changes"] == FAILED
     assert _job(Session, "u1").status == "completed"
 
     # And a comparison that raises is logged, not fatal: the report keeps what the survey built.
@@ -540,7 +546,30 @@ def test_unreadable_previous_data_never_fails_the_job(db, fake_site_scanner, mon
     monkeypatch.setattr(checkout_scripts, "compare", boom)
     site = _run_site(db, fake_site_scanner, "u2", report, created_at=_at(0))
     assert site["checkout"]["compared_with"] is None and site["checkout"]["scripts"] == before
+    assert site["checkout"]["changes"] == FAILED  # never "the first check"
     assert _job(Session, "u2").status == "completed"
+
+
+def test_a_database_error_in_the_comparison_is_rolled_back_and_the_job_completes(db, fake_site_scanner,
+                                                                                  monkeypatch):
+    """A failed lookup leaves the session needing a rollback (Postgres: an aborted transaction).
+    The worker rolls back, keeps site_host and still stores the report, worded as a failed comparison."""
+    from mandacaru.src.database import models
+    from mandacaru.src.workers import celery_app
+
+    _engine, Session = db
+    _seed_checkout_job(Session, "taken", _at(30))
+
+    def broken_lookup(session, job):
+        session.add(models.ScanJob(id="taken", target_url="https://s.com/", status="queued"))  # duplicate key
+        session.flush()
+
+    monkeypatch.setattr(celery_app, "_previous_checkout_run", broken_lookup)
+    site = _run_site(db, fake_site_scanner, "dberr", _checkout_report("s.com", [_script("https://a.example/a.js")]),
+                     created_at=_at(1))
+    assert site["checkout"]["changes"] == FAILED and site["checkout"]["compared_with"] is None
+    job = _job(Session, "dberr")
+    assert job.status == "completed" and job.site_host == "s.com"
 
 
 def test_worker_handles_a_report_with_no_checkout_run(db, fake_site_scanner):

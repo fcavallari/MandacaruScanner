@@ -229,7 +229,8 @@ export interface CheckoutChanges {
   new: number;
   changed: number;
   gone: number;
-  first_check: boolean;
+  first_check: boolean; // true only when the site had no earlier checkout run that ran
+  comparison_failed?: boolean; // an earlier run exists but couldn't be compared with
 }
 
 export interface CheckoutConditions {
@@ -238,6 +239,10 @@ export interface CheckoutConditions {
   card_typed: boolean;
   card_last4: string | null;
   clicked: boolean;
+  // what the click did; absent in reports made before it was recorded
+  place_order?: 'order_blocked' | 'no_order_request' | 'not_clicked' | 'clicked';
+  // typed: into the page's own card inputs; provider: the chosen method's card form is the provider's frame
+  card_form?: 'typed' | 'provider' | 'none';
 }
 
 export interface SiteCheckout {
@@ -246,12 +251,12 @@ export interface SiteCheckout {
   reason: string | null; // the backend's own words for a skip or a stop
   version: { version?: string; parts?: number[]; source?: string } | null;
   record: CheckoutRecord | null;
-  notes: string[]; // why Place Order wasn't clicked or didn't submit, and that the card-read check is incomplete
+  notes: string[]; // why Place Order wasn't clicked or sent no order request, and that the card-read check is incomplete
   summary: string | null; // the no-theft line; only for a run that ran with no checkout finding
   scripts: CheckoutScript[]; // display list: other websites first; includes the gone ones
   scripts_raw: unknown[]; // stored for the next run's comparison; never displayed
   scripts_more: number;
-  changes: CheckoutChanges | null; // null with no earlier run to compare with
+  changes: CheckoutChanges | null; // set by the worker; null only in reports made before it did
   compared_with: string | null; // the job id of the earlier checkout run
   conditions: CheckoutConditions;
   blocked_requests: number;
