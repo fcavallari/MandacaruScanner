@@ -168,7 +168,7 @@ _SET_JS = r"""
   el.dispatchEvent(new Event('change', {bubbles: true}));
   el.dispatchEvent(new FocusEvent('blur'));
   el.dispatchEvent(new FocusEvent('focusout', {bubbles: true, composed: true}));
-  return true;
+  return el.value !== '';  // an input whose type rejected the value (type=number and "12 / 34") is empty
 })(__I__, __V__)
 """
 
@@ -250,6 +250,19 @@ def wc_settings_checkout_url(html: Optional[str]) -> Optional[str]:
     checkout = pages.get("checkout") if isinstance(pages, dict) else None
     permalink = checkout.get("permalink") if isinstance(checkout, dict) else None
     return permalink.strip()[:2000] if isinstance(permalink, str) and permalink.strip() else None
+
+
+# A store that isn't open names itself so in a whole part of its title ("Coming Soon",
+# "Acme – Under Maintenance"); a product or store name holding the word ("Acme Maintenance
+# Supplies") is not that.
+_NOT_OPEN_TITLES = frozenset(("coming soon", "maintenance", "maintenance mode", "under maintenance",
+                              "site under maintenance", "down for maintenance", "under construction"))
+_TITLE_SEPARATORS_RE = re.compile(r"\s[|\u2013\u2014\-:\u00b7\u00bb]\s")
+
+
+def not_open_title(title: str) -> bool:
+    """A part of ``title`` (split on the usual separators) is a "not open" phrase as a whole."""
+    return any(part.strip(" !.").lower() in _NOT_OPEN_TITLES for part in _TITLE_SEPARATORS_RE.split(title or ""))
 
 
 def _title(html: str) -> str:
@@ -582,8 +595,7 @@ class CheckoutDriver:
         if path.rstrip("/").endswith("my-account"):
             self._stop("checkout", "login")
             return
-        lowered = title.lower()
-        if "coming soon" in lowered or "maintenance" in lowered or await self._count(page, NOT_OPEN_SELECTOR):
+        if not_open_title(title) or await self._count(page, NOT_OPEN_SELECTOR):
             self._stop("checkout", "not_open")
             return
         if not on_site(host, self.store_host):

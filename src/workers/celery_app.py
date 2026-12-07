@@ -195,7 +195,14 @@ def _compare_checkout(db, job, report) -> None:
         compared, summary = checkout_scripts.compare(current, previous_raw)
         tied = {e.get("url") for e in checkout.get("scripts") or [] if isinstance(e, dict) and e.get("finding") is True}
         marked = [dict(e, finding=e.get("url") in tied) for e in compared]
-        ordered = checkout_scripts.order(marked)
+        # The previous run's gone scripts come on top of this run's (at most MAX_SCRIPTS): keep this
+        # run's, fill up to the cap with gone ones and count the rest in scripts_more.
+        kept = [e for e in marked if e.get("change") != "gone"]
+        gone = [e for e in marked if e.get("change") == "gone"]
+        room = max(0, checkout_scripts.MAX_SCRIPTS - len(kept))
+        ordered = checkout_scripts.order(kept + gone[:room])
+        more = checkout.get("scripts_more") if isinstance(checkout.get("scripts_more"), int) else 0
+        checkout["scripts_more"] = max(0, more) + len(gone[room:])
         checkout["scripts"], checkout["changes"], checkout["compared_with"] = ordered, summary, previous_id
     except SoftTimeLimitExceeded:
         raise

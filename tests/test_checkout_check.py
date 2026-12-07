@@ -847,3 +847,49 @@ async def test_method_from_is_marked_when_the_first_method_left_the_list():
     await driver._checkout(Page(), None, None, "f", None)
     assert driver.record["methods"] == ["b"]
     assert driver.method_from == 3
+
+
+@pytest.mark.asyncio
+async def test_set_reports_a_value_the_input_rejected_as_not_filled():
+    """``_SET_JS`` is true only when the input kept a value: a type=number input drops "12 / 34". An
+    input that reformats what it got (a card field adding spaces) still counts as filled."""
+    from playwright.async_api import Error as PlaywrightError
+    from playwright.async_api import async_playwright
+
+    from mandacaru.src.scanner.checkout_check import _FIELDS_JS, _SET_JS
+
+    async with async_playwright() as p:
+        try:
+            browser = await p.chromium.launch(channel="chromium")
+        except PlaywrightError as exc:
+            pytest.skip(f"the browser can't launch: {str(exc)[:200]}")
+        try:
+            page = await browser.new_page()
+            await page.set_content('<input id="n" type="number"><input id="t">'
+                                   '<input id="f" oninput="this.value=this.value.replace(/(\\d{4})(?=\\d)/g, \'$1 \')">')
+            cdp = await page.context.new_cdp_session(page)
+            frame = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]["id"]
+            ctx = (await cdp.send("Page.createIsolatedWorld", {"frameId": frame, "worldName": "t"}))["executionContextId"]
+
+            async def run(expr):
+                out = await cdp.send("Runtime.evaluate", {"expression": expr, "contextId": ctx, "returnByValue": True})
+                return out["result"].get("value")
+
+            await run(_FIELDS_JS.replace("__GROUPS__", json.dumps([["#n", 1], ["#t", 1], ["#f", 1]])))
+            setv = lambda i, v: run(_SET_JS.replace("__I__", str(i)).replace("__V__", json.dumps(v)))  # noqa: E731
+            assert await setv(0, "12 / 34") is False
+            assert await setv(1, "12 / 34") is True
+            assert await setv(2, CARD) is True and await page.input_value("#f") == "5555 5555 5555 4444"
+        finally:
+            await browser.close()
+
+
+def test_not_open_titles_are_matched_as_whole_title_parts():
+    from mandacaru.src.scanner.checkout_check import not_open_title
+
+    for title in ("Coming Soon", "Maintenance Mode", "Acme – Coming Soon", "Under Maintenance | Acme",
+                  "Acme · Maintenance"):
+        assert not_open_title(title), title
+    for title in ("Checkout – Acme Maintenance Supplies", "Checkout", "Coming soon: our new mugs!",
+                  "Pool maintenance kits – Checkout", ""):
+        assert not not_open_title(title), title

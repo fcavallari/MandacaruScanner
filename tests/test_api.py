@@ -485,6 +485,21 @@ def test_comparison_uses_the_raw_list_so_a_gone_script_does_not_come_back(db, fa
     assert [(e["url"], e["change"]) for e in third["checkout"]["scripts"]] == [(keep["url"], "unchanged")]
 
 
+def test_gone_scripts_never_push_the_display_list_past_its_cap(db, fake_site_scanner):
+    from mandacaru.src.scanner.checkout_scripts import MAX_SCRIPTS
+
+    _engine, Session = db
+    old = [_script("https://cdn.example/old%d.js" % i) for i in range(MAX_SCRIPTS)]
+    _seed_checkout_job(Session, "full", _at(30), raw=old)
+    current = [_script("https://cdn.example/now%d.js" % i) for i in range(5)]
+    site = _run_site(db, fake_site_scanner, "capped", _checkout_report("s.com", current), created_at=_at(1))
+    scripts = site["checkout"]["scripts"]
+    assert len(scripts) == MAX_SCRIPTS
+    assert sum(e["change"] == "new" for e in scripts) == 5  # every current script is kept
+    assert site["checkout"]["scripts_more"] == 5  # the gone ones past the cap are counted
+    assert site["checkout"]["changes"]["gone"] == MAX_SCRIPTS  # the summary still counts them all
+
+
 def test_first_checkout_run_has_no_comparison(db, fake_site_scanner):
     raw = [_script("https://cdn.example/a.js"), _script("https://evil.example/b.js")]
     report = _checkout_report("s.com", raw, finding_urls={"https://evil.example/b.js"})
