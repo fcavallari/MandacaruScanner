@@ -72,6 +72,15 @@ What the findings held:
 - **The fakeform form was inserted before the load snapshot.** It appears as soon as the method's card box is in the DOM, so `card_inputs_after_method` didn't fire. The single enabled method is already selected, and Playwright's `check()` sends no event for it. This is the case the Task 9 ruling carried to the final review.
 - **Raw output.** `tools/woo-testbed/out/checkout-run/<flavour>-<variant>-<browser>.json` (git-ignored) holds the checkout section, the checkout findings, the full report and both order snapshots.
 
+## Gate tests in the Linux worker image (2026-12-07)
+
+The final review asked for the browser gate tests to run once inside the worker image, not only on macOS.
+
+- **Image.** Built from commit d7243db (`git archive d7243db | docker build --build-arg BROWSER_CHANNEL=chromium -t mandacaru-gatecheck:d7243db -`), on an arm64 (aarch64) host, so the browser is full Chromium 156.0.8078.4 from Playwright 1.64.1, not Google Chrome stable. The image was removed afterwards; no compose service, container, volume or network of any stack was used.
+- **Run.** `docker run --rm --init --shm-size 1g --security-opt seccomp=seccomp_profile.json` (the site-worker's settings), as the image's `mandacaru` user. pytest and pytest-asyncio were installed with `pip install --user` inside the throwaway container, then `python3 -m pytest -p no:cacheprovider -rs tests/test_checkout_gate.py tests/test_checkout_check.py`.
+- **Result.** 94 passed, 0 skipped, 0 failed, in 7 min 22 s (46 in `test_checkout_gate.py`, 48 in `test_checkout_check.py`). With `-rs` no skip was reported, so every browser test launched Chromium inside the sandboxed container.
+- **Not covered.** The droplet runs the amd64 image with `BROWSER_CHANNEL=chrome` (Google Chrome stable). That build was not run in Linux; its only gate measurement is the macOS one in `docs/checkout-gate-measurement.md`.
+
 ## Migration 0003 against Postgres
 
 `0003_site_host` had only run against SQLite in the tests. It was run against a throwaway `postgres:15-alpine` container (the main compose file's image), `mandacaru-migcheck-b4246147`. The container was bound to `127.0.0.1` on a free port, had no named volume, and was removed with `docker rm -f -v` afterwards. `DATABASE_URL=postgresql://mig:mig@127.0.0.1:<port>/mig`, run from the repo root with `python3 -m alembic -c alembic.ini`:
@@ -135,7 +144,7 @@ This runs only with the user, on a WooPayments store in test mode that they name
    - `card_typed` is false when the page has no card input of its own; WooPayments' card form is only its iframe.
    - `filled` lists no card fields.
    - The provider frame's own requests show no test card number.
-4. **WooPayments' scripts and requests are labelled as a payment provider and raise no finding.** That covers `js.stripe.com`, `*.stripe.com` and WooPayments' own hosts in the checkout scripts list, and its requests count as `provider` in `card_match.request_class`.
+4. **WooPayments' scripts and requests are labelled as a payment provider and raise no finding.** That covers `js.stripe.com`, `*.stripe.com` and WooPayments' own hosts in the checkout scripts list, and its Stripe requests count as `provider` in `card_match.request_class`. (Since the final review, `*.wordpress.com` is no longer a provider there: a card sent to any wordpress.com host is `card_exfil`. WooPayments sends none from the browser.)
 5. **A skimmer fixture on that store, only with the user's go-ahead.** Without it, run only the clean pass.
 6. **Where the hosted store's WooCommerce version can be read.** The run reads the version from a `generator` meta tag, else a core asset's `ver=` under `/plugins/woocommerce/`. Hosted stores (WordPress.com, Jetpack's CDN) may serve WooCommerce's assets from `c0.wp.com/p/woocommerce/<version>/…` or as concatenated URLs without `ver=`, and may drop the generator tag.
    - Record which source, if any, gave the version on that store.
@@ -145,10 +154,10 @@ This runs only with the user, on a WooPayments store in test mode that they name
 
 The user named a WordPress.com-hosted staging store (`*.wpcomstaging.com`). Its served config showed WooPayments in test mode (`testMode: true`, a `pk_test_` key). One run, no skimmer, full Chromium 148, test card ending 4444, through `tools/woo-testbed/spike/remote_checkout_run.py` (not committed: `SiteScanner(engine).scan(store, checkout=True)` with the worker's default egress policy). It took 26 s. `state` was `ran`, there were no findings, and the summary was "No card theft was seen under these conditions."
 
-1. **Guard.** `guard.confirmed` was true with WooPayments' card iframe on the page, and Place Order was clicked at an uncovered point. The page never sent an order request, though: WooPayments checks its own card element before submitting, and that element was empty, so the record is `no_submit: true`, `order_request_failed: false`, note "Place Order didn't submit". The guard failed 11 other requests after arming. So on a WooPayments store the guard is armed and confirmed but the order request it exists to stop never comes; WooPayments' own check stops first.
+1. **Guard.** `guard.confirmed` was true with WooPayments' card iframe on the page, and Place Order was clicked at an uncovered point. The page never sent an order request, though: WooPayments checks its own card element before submitting, and that element was empty, so the record is `no_submit: true`, `order_request_failed: false`, note "Place Order didn't submit" (since the final review the report says "Place Order didn't send an order: the payment provider's own card form was left empty", and Place Order reads "clicked; no order request was sent"). The guard failed 11 other requests after arming. So on a WooPayments store the guard is armed and confirmed but the order request it exists to stop never comes; WooPayments' own check stops first.
 2. **No order.** The user counted the store's orders in WooCommerce → Orders before (0) and after (0, the empty "When you receive a new order" state). That screen doesn't list `checkout-draft` orders; no order request was sent, and across the 24 local runs the block checkout created no draft either.
 3. **Nothing typed into the provider's frame.** `card_typed` false, `filled` lists the billing fields and email only, and the method was `woocommerce_payments`. The test number was never on the page, so no request could carry it.
-4. **Labels.** `js.stripe.com` (2 scripts) is `provider` and `cdn.sift.com` (loaded by WooPayments' `blocks-checkout.js`) a known vendor; 50 scripts are the store's own. WordPress.com's platform scripts (`s0.wp.com` bilmur, `stats.wp.com`, `blackbox-api.wp.com`) are `unknown`. None raised a finding; labelling WordPress.com's platform hosts is left to the final review.
+4. **Labels.** `js.stripe.com` (2 scripts) is `provider` and `cdn.sift.com` (loaded by WooPayments' `blocks-checkout.js`) a known vendor; 50 scripts are the store's own. WordPress.com's platform scripts (`s0.wp.com` bilmur, `stats.wp.com`, `blackbox-api.wp.com`) were `unknown`. None raised a finding. Since the final review they are labelled "WordPress.com" by exact host (a label only, never a provider).
 5. **Skimmer fixture.** Not run; the user did not ask for one.
 6. **Version.** WooCommerce 11.3.1, read from a core asset's `ver=` (`source: asset`). The store has no generator tag and does not serve WooCommerce from `c0.wp.com`, so the third reading source isn't needed here; other WordPress.com stores may still differ.
 
