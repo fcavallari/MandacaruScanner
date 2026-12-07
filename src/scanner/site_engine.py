@@ -22,7 +22,7 @@ from .engine import BROWSER_ERRORS, LoadOptions, MandacaruEngine
 from .models import ScanResult
 from .page_picker import pick_pages, probe_url
 from .site_findings import CHECKOUT_PROFILE, Load
-from .site_identity import on_site, resolve_site_host
+from .site_identity import host_of, on_site, resolve_site_host
 from .site_report import build_report, classify_load
 from .woo import checkout_url, version_allows_checkout
 
@@ -57,12 +57,7 @@ class SiteOutcome:
     raw_error: Optional[str]
 
 
-def _host(url: Optional[str]) -> str:
-    """The URL's lower-case hostname without a trailing dot; '' when there is none."""
-    try:
-        return (urlsplit(url or "").hostname or "").rstrip(".")
-    except ValueError:
-        return ""
+_host = host_of  # the URL's lower-case hostname without a trailing dot; '' when there is none
 
 
 def _netloc(host: str, port: Optional[int]) -> str:
@@ -151,8 +146,15 @@ class SiteScanner:
         allowed, why = version_allows_checkout(version)
         if not allowed:
             return {"state": "skipped", "why": why, "version": version}, None
+        # The landing's scheme, host and port only: never its userinfo (page-supplied). Its own host
+        # is kept (the www twin too), so the add-to-cart GET isn't redirected between apex and www.
         parts = urlsplit(landing)
-        return {"state": None, "why": None, "version": version}, urlunsplit((parts.scheme, parts.netloc, "/", "", ""))
+        try:
+            port = parts.port
+        except ValueError:
+            return {"state": "not_finished", "why": None, "version": version}, None
+        root = urlunsplit((parts.scheme, _netloc(_host(landing), port), "/", "", ""))
+        return {"state": None, "why": None, "version": version}, root
 
     async def _load(self, browser, task_folder: str, job: _Job, sem: asyncio.Semaphore,
                     deadline: float) -> _Outcome:

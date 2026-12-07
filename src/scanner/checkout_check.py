@@ -55,18 +55,10 @@ from .card_read import checkout_snapshot, place_order_cover
 from .card_watch import CARD_SELECTOR
 from .challenge import looks_like_challenge
 from .netguard import HostCheck, host_is_public
+from .site_findings import STOP_REASONS  # noqa: F401  (the stop codes; re-exported)
 from .site_identity import on_site
 from .woo import add_to_cart_url, cart_item_count, pick_product, products_query_url
 
-STOP_REASONS: Dict[str, str] = {
-    "no_product": "No purchasable product",
-    "cart_empty": "The product couldn't be added to the cart",
-    "login": "The checkout asks visitors to log in",
-    "not_open": "The store isn't open to visitors",
-    "challenge": "A bot check kept the check out",
-    "no_checkout": "The checkout page didn't load",
-    "deadline": "The check ran out of time",
-}
 
 STEPS = ("product", "cart", "checkout", "methods", "fill", "guard", "click")
 

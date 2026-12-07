@@ -14,11 +14,10 @@ from .models import ScanResult
 from .challenge import VENDORS
 from .profiles import PROFILES
 from .script_trace import MAX_URL_CHARS  # 300, the external-scripts rule
-from .checkout_check import STOP_REASONS
 from .checkout_scripts import compare, order
 from .code_origin import KNOWN_VENDORS
 from .site_findings import (BODIES_UNREAD, CARD_READS_INCOMPLETE, CHECKOUT_KINDS, CHECKOUT_PROFILE, NO_SUBMIT,
-                            NO_SUBMIT_PROVIDER, NOT_CLICKED, Load,
+                            NO_SUBMIT_PROVIDER, NOT_CLICKED, STOP_REASONS, Load,
                             build_blocks_and_overflow, cap_findings, card_insertions, ended_off_site, own_score,
                             usable_load)
 from .site_identity import on_site, same_domain

@@ -88,6 +88,12 @@ NEUTRAL_POINT_JS = """() => {
 BROWSER_ERRORS = (PlaywrightError, asyncio.TimeoutError)
 
 
+def served_woocommerce_version(served: Optional[bytes]) -> Optional[dict]:
+    """``woo.woocommerce_version`` of the served main-frame body only; None without one (the
+    rendered DOM is never read for it: the page's own scripts can write a generator tag)."""
+    return woocommerce_version(served.decode("utf-8", "replace")) if served is not None else None
+
+
 def launch_options(proxy_port: int) -> dict:
     """Keyword arguments for chromium.launch().
 
@@ -842,7 +848,7 @@ class MandacaruEngine:
                 "woocommerce": looks_like_woocommerce(served_text) or looks_like_woocommerce(content),
                 # What the served HTML says (not the rendered DOM, which the page's own scripts
                 # can rewrite): the checkout run is skipped below 10.8.0 or without a version.
-                "woocommerce_version": woocommerce_version(served_text),
+                "woocommerce_version": served_woocommerce_version(served),
             })
             if result.metadata["challenge"]:
                 result.metadata["challenge_vendor"] = challenge_vendor(signals["title"], served_text)

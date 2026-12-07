@@ -246,6 +246,19 @@ def test_a_provider_or_vendor_label_beats_own():
     assert out[0]["group"] == "own" and out[0]["label"] == "provider"
 
 
+def test_wordpress_com_platform_scripts_are_labelled_by_exact_host():
+    """WordPress.com's own platform scripts on a hosted store: a label only (never a provider, and
+    not a KNOWN_VENDORS entry, which code_origin uses to excuse card reads)."""
+    from mandacaru.src.scanner.code_origin import KNOWN_VENDORS
+
+    urls = ["https://s0.wp.com/wp-content/js/bilmur.min.js", "https://stats.wp.com/e-202650.js",
+            "https://pixel.wp.com/t.gif", "https://blackbox-api.wp.com/v1/x.js", "https://evil.wp.com/x.js"]
+    out, _ = _list([_rec(u) for u in urls], store="shop.example", page="https://shop.example/")
+    assert [(e["group"], e["label"], e["vendor"]) for e in out] == [("other", "vendor", "WordPress.com")] * 4 + [
+        ("other", "unknown", None)]
+    assert "wp.com" not in KNOWN_VENDORS
+
+
 def test_loaded_by():
     recs = [
         _rec("https://s.test/a.js", initiator="parser", initiator_url=PAGE),

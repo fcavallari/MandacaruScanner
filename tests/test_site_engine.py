@@ -349,6 +349,27 @@ async def test_checkout_run_root_is_the_post_redirect_landing(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_checkout_run_root_drops_userinfo_and_keeps_the_landing_host(tmp_path):
+    """The landing is page-supplied: its userinfo never reaches the run's root. Its host (www twin
+    included) is kept, so the add-to-cart GET isn't redirected between apex and www."""
+    from mandacaru.src.scanner.site_engine import SiteScanner
+
+    engine = _FakeEngine(tmp_path, landing="https://user:pw@WWW.shop.test:8443/x")
+    await SiteScanner(engine).scan("https://shop.test/", checkout=True)
+    [(url, _, driver, _, _)] = engine.drivers()
+    assert driver.root == "https://www.shop.test:8443/" and url == driver.root
+
+
+@pytest.mark.asyncio
+async def test_checkout_run_does_not_start_on_a_landing_whose_port_does_not_parse(tmp_path):
+    from mandacaru.src.scanner.site_engine import SiteScanner
+
+    engine = _FakeEngine(tmp_path, landing="https://shop.test:99999/")
+    out = await SiteScanner(engine).scan("https://shop.test/", checkout=True)
+    assert engine.drivers() == [] and out.report["checkout"]["state"] == "not_finished"
+
+
+@pytest.mark.asyncio
 async def test_checkout_run_budget_cut_reports_not_finished_and_verdict_unchanged(tmp_path):
     from mandacaru.src.scanner.site_engine import SiteScanner
 

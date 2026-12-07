@@ -61,14 +61,26 @@ def _identity(url: str) -> str:
     return _defrag(url).split("?", 1)[0]
 
 
+# WordPress.com's own platform hosts on a store it hosts (stats, RUM, the shared static host):
+# matched by exact host, and a label only. They are not KNOWN_VENDORS entries, because
+# code_origin uses that table to excuse card reads and insertions, and wp.com serves others' files.
+PLATFORM_HOSTS = {
+    "s0.wp.com": "WordPress.com", "s1.wp.com": "WordPress.com", "s2.wp.com": "WordPress.com",
+    "stats.wp.com": "WordPress.com", "pixel.wp.com": "WordPress.com", "blackbox-api.wp.com": "WordPress.com",
+}  # type: Dict[str, str]
+
+
 def _label(host: str, store_host: str) -> Tuple[str, str, Optional[str]]:
-    """``(group, label, vendor)`` for a script host. Label precedence: provider, vendor,
-    own (on the site), unknown. Matching is by registrable domain, as ``code_origin`` does."""
+    """``(group, label, vendor)`` for a script host. Label precedence: provider, vendor (a
+    ``PLATFORM_HOSTS`` exact host, else ``KNOWN_VENDORS``), own (on the site), unknown. Matching
+    is by registrable domain, as ``code_origin`` does, except ``PLATFORM_HOSTS``."""
     key = registrable_domain(host) or host.rstrip(".")
     own = on_site(host, store_host)
     group = "own" if own else "other"
     if key in PAYMENT_PROVIDERS:
         return group, "provider", None
+    if host.lower().rstrip(".") in PLATFORM_HOSTS:
+        return group, "vendor", PLATFORM_HOSTS[host.lower().rstrip(".")]
     if key in KNOWN_VENDORS:
         return group, "vendor", KNOWN_VENDORS[key]
     return group, ("own" if own else "unknown"), None

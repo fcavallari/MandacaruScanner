@@ -282,3 +282,12 @@ def test_generator_reading_closes_on_the_quote_that_opened_it_and_allows_padding
     assert woocommerce_version("<meta name='generator' content='WooCommerce 10.8.2'>")["parts"] == [10, 8, 2]
     assert woocommerce_version('<meta name="generator" content="WooCommerce  10.8.2 ">')["parts"] == [10, 8, 2]
     assert woocommerce_version("<meta content=\"WooCommerce 10.8.2'>") is None  # mismatched quotes
+
+
+def test_version_is_read_from_the_served_body_only():
+    """Without a served body there is no version: the rendered DOM (which the page's own scripts
+    can write a generator tag into) is never read for it."""
+    from mandacaru.src.scanner.engine import served_woocommerce_version
+
+    assert served_woocommerce_version(None) is None
+    assert served_woocommerce_version(b'<meta name="generator" content="WooCommerce 10.8.2">')["version"] == "10.8.2"

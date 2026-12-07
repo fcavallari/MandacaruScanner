@@ -806,3 +806,30 @@ def test_checkout_scripts_tied_to_a_finding_are_marked_and_listed_first():
     assert [(s["url"], s["finding"]) for s in scripts] == [("https://cdn.evil.example/k.js", True),
                                                            ("https://s.com/app.js", False)]
     assert report["verdict"]["verdict"] == "suspicious" and report["checkout"]["summary"] is None
+
+
+def test_the_report_and_the_api_do_not_load_playwright():
+    """site_report and site_findings are pure, and the API process needs no browser: neither
+    imports Playwright (the stop reasons and the host reading live in pure modules)."""
+    import os
+    import subprocess
+    import sys
+
+    parent = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    for module in ("mandacaru.src.scanner.site_report", "mandacaru.src.api.main"):
+        code = ("import sys; import %s; print(sorted(k for k in sys.modules if k.split('.')[0] == 'playwright'))"
+                % module)
+        out = subprocess.run([sys.executable, "-W", "ignore", "-c", code], capture_output=True, text=True,
+                             env=dict(os.environ, PYTHONPATH=parent), timeout=120)
+        assert out.returncode == 0, out.stderr[-2000:]
+        assert out.stdout.strip().splitlines()[-1] == "[]", module
+
+
+def test_stop_reasons_and_host_reading_live_in_pure_modules():
+    from mandacaru.src.scanner import checkout_check, site_engine
+    from mandacaru.src.scanner.site_findings import STOP_REASONS
+    from mandacaru.src.scanner.site_identity import host_of
+
+    assert checkout_check.STOP_REASONS is STOP_REASONS
+    assert host_of("https://Shop.Example.:8443/x") == "shop.example" and host_of(None) == ""
+    assert host_of("http://[bad/") == "" and site_engine._host is host_of

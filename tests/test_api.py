@@ -390,8 +390,15 @@ def test_site_scan_checkout_defaults_false_and_is_passed_through(client, monkeyp
     monkeypatch.setattr(main, "_assert_public_host", _noop_async)
     first = client.post("/site-scan", json={"site": "example.com"}).json()["task_id"]
     second = client.post("/site-scan", json={"site": "example.com", "checkout": True}).json()["task_id"]
-    assert sent == [((first, "https://example.com/"), {"checkout": False}),
+    # Without the flag no checkout kwarg is sent at all: during a rolling deploy a worker that
+    # predates the flag still runs every plain survey (it would raise TypeError on the kwarg).
+    assert sent == [((first, "https://example.com/"), {}),
                     ((second, "https://example.com/"), {"checkout": True})]
+
+    def old_worker(job_id, homepage_url):  # the task's signature before the checkout run
+        return job_id
+    for args, kwargs in sent[:1]:
+        assert old_worker(*args, **kwargs) == first
     assert client.post("/site-scan", json={"site": "example.com", "checkout": "maybe"}).status_code == 422
 
 
@@ -701,7 +708,7 @@ def test_site_scan_dispatches_and_lists_kind(client, monkeypatch):
     assert resp.status_code == 201
     body = resp.json()
     assert body["status"] == "queued" and body["artifact_dir"].endswith(body["task_id"])
-    assert sent == [((body["task_id"], "https://example.com/"), {"checkout": False})]
+    assert sent == [((body["task_id"], "https://example.com/"), {})]  # no checkout kwarg without the flag
     listed = client.get("/tasks").json()["tasks"][0]
     assert listed["kind"] == "site" and listed["profile"] == "default"
     assert listed["target_url"] == "https://example.com/"

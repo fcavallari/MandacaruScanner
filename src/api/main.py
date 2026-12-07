@@ -20,7 +20,7 @@ from ..database import models
 from ..scanner.artifacts import task_folder_for
 from ..scanner.netguard import url_is_allowed
 from ..scanner.profiles import PROFILES
-from ..scanner.site_engine import _host as _site_host  # how the survey reads the entered host
+from ..scanner.site_identity import host_of as _site_host  # how the survey reads the entered host
 from ..scanner.site_identity import normalize_site_input
 from ..workers.celery_app import run_scan_worker, run_site_scan_worker  # The Celery tasks
 
@@ -229,7 +229,9 @@ def _create_and_dispatch_site(homepage_url: str, checkout: bool = False) -> dict
         db.commit()
 
         try:
-            run_site_scan_worker.delay(job_id, homepage_url, checkout=checkout)
+            # The kwarg only when the run was asked for: a worker that predates it (a rolling
+            # deploy) still runs every plain survey; only a checkout request needs a new worker.
+            run_site_scan_worker.delay(job_id, homepage_url, **({"checkout": True} if checkout else {}))
         except Exception as exc:  # broker down etc. - don't leave a phantom "queued" job
             new_job.status = "failed"
             new_job.error = f"Could not dispatch site scan: {exc}"[:500]

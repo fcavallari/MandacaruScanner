@@ -54,6 +54,16 @@ MESSAGES: Dict[str, str] = {
     "card_inputs_after_method": ("Card fields appear once a payment method is chosen, while the payment "
                                  "provider's own form is hidden"),
 }
+# Why the checkout test run stopped (record["stopped"]; checkout_check.py writes the codes).
+STOP_REASONS: Dict[str, str] = {
+    "no_product": "No purchasable product",
+    "cart_empty": "The product couldn't be added to the cart",
+    "login": "The checkout asks visitors to log in",
+    "not_open": "The store isn't open to visitors",
+    "challenge": "A bot check kept the check out",
+    "no_checkout": "The checkout page didn't load",
+    "deadline": "The check ran out of time",
+}
 # Why the checkout test run didn't click Place Order (record["not_clicked"]), and the other lines
 # the report's Checkout section can carry.
 NOT_CLICKED: Dict[str, str] = {
