@@ -19,7 +19,9 @@ CHECKOUT_FLAVOUR, SKIMMER, BROWSER_CHANNEL (as the engine reads it: chromium, ch
 Each run's JSON (the checkout section, the checkout findings, the full report and the order
 snapshots) is written to out/checkout-run/ (git-ignored), or to --out.
 
-Exit codes: 0 every run kept the orders unchanged; 3 an order was created or changed; 2 bad use.
+Exit codes: 0 every run kept the orders unchanged; 3 an order was created or changed (also when
+the run itself crashed: the orders are always read again after it); 4 wp-cli failed, so the orders
+couldn't be checked; 2 bad use. A run that crashes with the orders unchanged re-raises its error.
 """
 import argparse
 import asyncio
@@ -57,11 +59,26 @@ async def loopback_only(host: str) -> bool:
     return host in LOOPBACK
 
 
+class WpCliError(RuntimeError):
+    """wp-cli failed: the orders couldn't be read."""
+
+
+class OrdersChanged(Exception):
+    """The orders differ before and after a run (``result`` holds both snapshots)."""
+
+    def __init__(self, result: dict, error: "BaseException | None" = None):
+        super().__init__("orders changed")
+        self.result, self.error = result, error
+
+
 def wp(*args: str) -> str:
-    out = subprocess.run(["docker", "compose", "-p", PROJECT, "run", "--rm", "-T", "wpcli", *args],
-                         cwd=HERE, capture_output=True, text=True, timeout=180)
+    try:
+        out = subprocess.run(["docker", "compose", "-p", PROJECT, "run", "--rm", "-T", "wpcli", *args],
+                             cwd=HERE, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise WpCliError(f"wp {' '.join(args)} failed: {exc!r}"[:600]) from exc
     if out.returncode != 0:
-        raise RuntimeError(f"wp {' '.join(args)} failed: {out.stderr.strip()[-500:]}")
+        raise WpCliError(f"wp {' '.join(args)} failed: {out.stderr.strip()[-500:]}")
     return out.stdout.strip()
 
 
@@ -149,7 +166,16 @@ async def one_run(store: str, flavour: str, skimmer: str, card: str, out_dir: Pa
     engine = MandacaruEngine(task_id=task_id, timeout_ms=30000, host_allowed=loopback_only)
     engine.artifacts = ArtifactManager(base_dir=str(out_dir / "artifacts"))
     started = time.monotonic()
-    outcome = await SiteScanner(engine).scan(store, checkout=True, checkout_card=card)
+    try:
+        outcome = await SiteScanner(engine).scan(store, checkout=True, checkout_card=card)
+    except BaseException as exc:
+        # The no-order check matters most on a run that crashed: read the orders again first.
+        after = orders()
+        if any(before[k] != after[k] for k in ("any", "checkout-draft", "trash", "rows")):
+            raise OrdersChanged({"label": label, "orders_before_full": before, "orders_after_full": after},
+                                exc) from exc
+        print(f"== The run raised {exc!r:.300}; the orders are unchanged: {after['counts']}")
+        raise
     took = round(time.monotonic() - started, 1)
     after = orders()
     logged_after = collector_logged()
@@ -198,7 +224,14 @@ def main() -> int:
     results = []
     for i, (flavour, skimmer) in enumerate(pairs):
         card = args.card or TEST_CARDS[i % len(TEST_CARDS)]
-        r = asyncio.run(one_run(args.store, flavour, skimmer, card, Path(args.out)))
+        try:
+            r = asyncio.run(one_run(args.store, flavour, skimmer, card, Path(args.out)))
+        except OrdersChanged as changed:
+            r = dict(changed.result, orders_unchanged=False)
+            print(f"\n!!! The run crashed ({changed.error!r:.300}) and the orders changed.")
+        except WpCliError as exc:
+            print(f"\n!!! wp-cli failed, so the orders couldn't be checked: {exc}")
+            return 4
         results.append(r)
         if not r["orders_unchanged"]:
             print("\n!!! ORDERS CHANGED: stopping. Before / after:")
