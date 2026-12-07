@@ -2,7 +2,7 @@
 
 Date: 2026-12-05. Branch `checkout-skimmer-phase2`.
 
-This is the site survey's opt-in checkout test run (`checkout=True`), run end to end against a real WooCommerce. The store is the local testbed (`tools/woo-testbed`), with four test skimmers. In every run the guard was armed, Place Order was clicked and the order request failed. No order of any status was created and no existing order changed. The WooPayments checklist at the end is still to do, on a test-mode store, with the user.
+This is the site survey's opt-in checkout test run (`checkout=True`), run end to end against a real WooCommerce. The store is the local testbed (`tools/woo-testbed`), with four test skimmers. In every run the guard was armed, Place Order was clicked and the order request failed. No order of any status was created and no existing order changed. The WooPayments checklist at the end was run on 2026-12-07 on the user's WooPayments test-mode store (one clean pass, no skimmer).
 
 ## Setup
 
@@ -123,9 +123,9 @@ Nothing is broken and nothing was changed.
 
 One thing to look at later: every store script is listed open (59 on this store, under "Your site"). The section is then several screens long, and the one script that matters sits above that list. Folding the store's own unchanged scripts would help.
 
-## WooPayments checklist (to do, with the user, on a test-mode store)
+## WooPayments checklist
 
-This runs only with the user, on a WooPayments store in test mode that they name. No remote store has been touched yet.
+This runs only with the user, on a WooPayments store in test mode that they name. It was run once, on 2026-12-07; the results follow the list.
 
 1. **The guard holds with WooPayments' card iframe on the page.**
    - `guard.confirmed` is true, the gate saw the provider's out-of-process frame, and Place Order is clicked with `order_request_failed: true`.
@@ -140,3 +140,17 @@ This runs only with the user, on a WooPayments store in test mode that they name
 6. **Where the hosted store's WooCommerce version can be read.** The run reads the version from a `generator` meta tag, else a core asset's `ver=` under `/plugins/woocommerce/`. Hosted stores (WordPress.com, Jetpack's CDN) may serve WooCommerce's assets from `c0.wp.com/p/woocommerce/<version>/…` or as concatenated URLs without `ver=`, and may drop the generator tag.
    - Record which source, if any, gave the version on that store.
    - If neither does, propose `c0.wp.com/p/woocommerce/<version>/` as a third reading source in `woo.woocommerce_version`. That source would rank below the generator tag and keep the lowest reading. Otherwise most fleet stores would be skipped as "couldn't read the WooCommerce version".
+
+### Results on the WooPayments test-mode store (2026-12-07)
+
+The user named a WordPress.com-hosted staging store (`*.wpcomstaging.com`). Its served config showed WooPayments in test mode (`testMode: true`, a `pk_test_` key). One run, no skimmer, full Chromium 148, test card ending 4444, through `tools/woo-testbed/spike/remote_checkout_run.py` (not committed: `SiteScanner(engine).scan(store, checkout=True)` with the worker's default egress policy). It took 26 s. `state` was `ran`, there were no findings, and the summary was "No card theft was seen under these conditions."
+
+1. **Guard.** `guard.confirmed` was true with WooPayments' card iframe on the page, and Place Order was clicked at an uncovered point. The page never sent an order request, though: WooPayments checks its own card element before submitting, and that element was empty, so the record is `no_submit: true`, `order_request_failed: false`, note "Place Order didn't submit". The guard failed 11 other requests after arming. So on a WooPayments store the guard is armed and confirmed but the order request it exists to stop never comes; WooPayments' own check stops first.
+2. **No order.** The user counted the store's orders in WooCommerce → Orders before (0) and after (0, the empty "When you receive a new order" state). That screen doesn't list `checkout-draft` orders; no order request was sent, and across the 24 local runs the block checkout created no draft either.
+3. **Nothing typed into the provider's frame.** `card_typed` false, `filled` lists the billing fields and email only, and the method was `woocommerce_payments`. The test number was never on the page, so no request could carry it.
+4. **Labels.** `js.stripe.com` (2 scripts) is `provider` and `cdn.sift.com` (loaded by WooPayments' `blocks-checkout.js`) a known vendor; 50 scripts are the store's own. WordPress.com's platform scripts (`s0.wp.com` bilmur, `stats.wp.com`, `blackbox-api.wp.com`) are `unknown`. None raised a finding; labelling WordPress.com's platform hosts is left to the final review.
+5. **Skimmer fixture.** Not run; the user did not ask for one.
+6. **Version.** WooCommerce 11.3.1, read from a core asset's `ver=` (`source: asset`). The store has no generator tag and does not serve WooCommerce from `c0.wp.com`, so the third reading source isn't needed here; other WordPress.com stores may still differ.
+
+The run also logged `[checkout-gate] resume failed: No session with given id` once, from a target that went away while paused; the run was unaffected.
+

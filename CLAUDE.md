@@ -151,7 +151,7 @@ Off unless `POST /site-scan` gets `"checkout": true` (`SiteScanRequest.checkout`
   - `checkout_prepare_only`: true when the run stopped before the page;
   - every site load also gets `woocommerce_version`.
 - **`site_host` column.** `scan_jobs.site_host` (nullable, indexed; Alembic `0003_site_host`, written with `IF NOT EXISTS` so `create_all` and the migration agree) is set by `POST /site-scan` from the entered host, then by the worker from the report's `site` (the host the survey settled on). NULL for URL probes and older rows. 0003 was run up, down and up again against Postgres 15 (`docs/checkout-check-live.md`).
-- **Live check.** `tools/woo-testbed/check_checkout_run.py` runs the survey with `checkout=True` against the local testbed, through the skimmer variants `blur`, `fakeform`, `xor` and `self`. It allows only `localhost` and `127.0.0.1`, and checks wp-cli's orders before and after; any change exits 3. The results and the WooPayments checklist are in `docs/checkout-check-live.md`.
+- **Live check.** `tools/woo-testbed/check_checkout_run.py` runs the survey with `checkout=True` against the local testbed, through the skimmer variants `blur`, `fakeform`, `xor` and `self`. It allows only `localhost` and `127.0.0.1`, and checks wp-cli's orders before and after; any change exits 3. The results and the WooPayments checklist (run once on a test-mode store, 2026-12-07) are in `docs/checkout-check-live.md`.
 
 ## Tests
 
