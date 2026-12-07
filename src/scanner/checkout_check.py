@@ -98,6 +98,8 @@ QUIET_S = 0.5            # how long "no request in flight" must hold
 CLICK_WAIT_S = 5.0       # after the click, for anything it sets off
 ACTION_TIMEOUT_S = 5.0   # one locator action, and never past the deadline
 PROBE_TIMEOUT_S = 5.0    # one isolated-world probe (snapshot, cover)
+COVER_RECHECKS = 3       # a cover is asked about again this many times, the button centred first
+COVER_RECHECK_S = 0.5    # apart (a cookie bar, a chat launcher or blockUI's overlay can let go)
 
 METHOD_SELECTOR = ('input[type="radio"][name="payment_method"], '
                    'input[type="radio"][name="radio-control-wc-payment-method-options"]')
@@ -798,17 +800,47 @@ class CheckoutDriver:
             print(f"[checkout] terms box not ticked: {str(exc)[:200]}")
         return True
 
-    async def _cover(self, main: Any, cdp: Any, frame_id: str, selector: str) -> Dict[str, Any]:
-        """``place_order_cover``; when the button is off-screen, scrolled into view and asked again."""
-        none = {"point": None, "covered": False, "by": ""}
+    async def _centre(self, cdp: Any, frame_id: str, selector: str) -> None:
+        """Scroll Place Order to the viewport's centre, from a fresh isolated world (never the page's
+        main world). ``selector`` is one of ours, never the page's."""
+        script = ("(() => { const b = document.querySelector(" + json.dumps(selector) + "); "
+                  "if (b) b.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'}); return !!b; })()")
         try:
-            cover = await self._bounded(lambda: place_order_cover(cdp, frame_id, selector), PROBE_TIMEOUT_S)
+            world = await self._bounded(lambda: cdp.send("Page.createIsolatedWorld", {
+                "frameId": frame_id, "worldName": "mandacaru-place-order-centre"}), PROBE_TIMEOUT_S)
+            context = world.get("executionContextId") if isinstance(world, dict) else None
+            if isinstance(context, int):
+                await self._world_eval(cdp, context, script)
+        except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as exc:
+            print(f"[checkout] Place Order not centred: {str(exc)[:200]}")
+
+    async def _cover(self, main: Any, cdp: Any, frame_id: str, selector: str) -> Dict[str, Any]:
+        """``place_order_cover``; when the button is off-screen, scrolled into view and asked again.
+        A cover is reported only if it persists: the button is centred, then asked about again up to
+        ``COVER_RECHECKS`` times, ``COVER_RECHECK_S`` apart. What first sits over the button where
+        the page left it (a fixed cookie bar, a chat launcher, a sticky footer, WooCommerce's own
+        blockUI overlay while a review is in flight) isn't a cover once the button is clear of it;
+        ``cleared_by`` then names it. The click point is the last probe's."""
+        none = {"point": None, "covered": False, "by": ""}
+        probe = lambda: place_order_cover(cdp, frame_id, selector)  # noqa: E731
+        try:
+            cover = await self._bounded(probe, PROBE_TIMEOUT_S)
             if cover["point"] is None and cover["by"] == "offscreen":
                 try:
                     await main.locator(selector).first.scroll_into_view_if_needed(timeout=self._timeout_s() * 1000)
                 except PlaywrightError as exc:
                     print(f"[checkout] Place Order not scrolled into view: {str(exc)[:200]}")
-                cover = await self._bounded(lambda: place_order_cover(cdp, frame_id, selector), PROBE_TIMEOUT_S)
+                cover = await self._bounded(probe, PROBE_TIMEOUT_S)
+            if cover["covered"]:
+                first_by = cover["by"]
+                await self._centre(cdp, frame_id, selector)
+                for _ in range(COVER_RECHECKS):
+                    await asyncio.sleep(max(0.0, min(COVER_RECHECK_S, self._left_s())))
+                    cover = await self._bounded(probe, PROBE_TIMEOUT_S)
+                    if not cover["covered"]:
+                        if cover["point"] is not None:
+                            cover = dict(cover, cleared_by=first_by)  # what sat over it before it was centred
+                        break
         except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as exc:
             print(f"[checkout] Place Order cover check failed: {str(exc)[:200]}")
             return none

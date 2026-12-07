@@ -432,6 +432,26 @@ async def test_terms_box_is_ticked_before_click(checkout_server, tmp_path, monke
 
 
 @pytest.mark.asyncio
+async def test_a_cookie_bar_over_place_order_where_it_first_sits_is_not_a_cover(checkout_server, tmp_path,
+                                                                                monkeypatch):
+    """A fixed bar over the button's first position: centred, the button is clear, so no cover."""
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="cookiebar")
+    record = r.metadata["checkout"]
+    assert record["cover"]["covered"] is False and record["cover"]["by"] == "", record["cover"]
+    assert record["cover"]["cleared_by"] == "div#cookie-bar"  # it did sit over the button at first
+    assert record["clicked"] is True and record["order_request_failed"] is True
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_a_fixed_layer_that_follows_place_order_is_still_a_cover(checkout_server, tmp_path, monkeypatch):
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="fixedcover")
+    record = r.metadata["checkout"]
+    assert record["cover"]["covered"] is True and record["cover"]["by"] == "div#fx-fixed"
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
 async def test_disabled_button_reports_no_submit(checkout_server, tmp_path, monkeypatch):
     r, _ = await _run(checkout_server, "disabled", tmp_path, monkeypatch)
     record = r.metadata["checkout"]
