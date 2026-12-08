@@ -78,14 +78,32 @@ _VERSION = r"(?P<major>\d{1,4})\.(?P<minor>\d{1,4})(?:\.(?P<patch>\d{1,4}))?(?![
 _GENERATOR_RE = re.compile(
     r"""\bcontent\s{0,20}=\s{0,20}(?P<q>["'])WooCommerce\s{1,5}""" + _VERSION + r"""\s{0,5}(?P=q)""",
     re.IGNORECASE)
-# A file of the core plugin (``/plugins/woocommerce/`` with its closing slash, so an extension such
-# as ``woocommerce-gateway-stripe`` does not count) with ``ver=<version>`` in its query: at most
-# 300 characters of path and query, no quote, space or angle bracket, so a match never runs on.
-_ASSET_RE = re.compile(r"""/plugins/woocommerce/[^\s"'<>]{0,300}?[?&](?:amp;|#038;)?ver=""" + _VERSION, re.IGNORECASE)
+# One of the core plugin's own scripts or stylesheets (``/plugins/woocommerce/`` with its closing
+# slash, so an extension such as ``woocommerce-gateway-stripe`` does not count; then
+# ``assets/js/frontend/`` or ``assets/css/``) with ``ver=<version>`` in its query. The libraries
+# WooCommerce bundles sit in other directories and some carry their own bare version
+# (``assets/js/accounting/accounting.min.js?ver=0.4.2``), which the lowest-reading rule would take
+# for the plugin's. The rest of the path has no ``..`` (no walking back out of the directory) and
+# no ``?``; path and query are at most 300 characters with no quote, space or angle bracket, so a
+# match never runs on.
+_ASSET_RE = re.compile(
+    r"""/plugins/woocommerce/assets/(?:js/frontend|css)/(?:(?!\.\.)[^\s"'<>?]){0,200}\?"""
+    r"""[^\s"'<>]{0,100}?(?<=[?&;])ver=""" + _VERSION, re.IGNORECASE)
+
+# A core file on Jetpack's asset CDN, ``//c0.wp.com/p/woocommerce/<version>/...``: the version is a
+# path segment and there is no ``ver=`` query. The host is a whole name (after a ``/``, not the
+# tail of ``xc0.wp.com``), the slug has its closing slash (``woocommerce-payments`` is an
+# extension), and the version is its own (``11.3.1-rc.1`` and ``trunk`` are not readings). A store
+# on that CDN often prints no generator tag, and the block assets it still serves itself carry a
+# content hash for ``ver=`` (wholyme.com, 2026-12-08). An optimizer that mirrors the file keeps the
+# CDN's host and path inside its own URL (NitroPack: ``.../optimized/rev-cd82ad8/c0.wp.com/p/
+# woocommerce/11.3.1/...``, myhousesportsgear.com), so one ``/`` before the host is enough.
+_CDN_RE = re.compile(r"(?<=/)c0\.wp\.com/p/woocommerce/" + _VERSION + r"/", re.IGNORECASE)
 
 
-def _lowest(pattern: "re.Pattern[str]", text: str, source: str) -> Optional[Dict[str, Any]]:
-    best = None
+def _lowest(pattern: "re.Pattern[str]", text: str, source: str,
+            best: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """The lowest reading of ``pattern`` in ``text``, or ``best`` when that one is no higher."""
     for match in pattern.finditer(text):
         major, minor, patch = match.group("major", "minor", "patch")
         parts = [int(major), int(minor), int(patch or 0)]
@@ -97,13 +115,14 @@ def _lowest(pattern: "re.Pattern[str]", text: str, source: str) -> Optional[Dict
 
 def woocommerce_version(html: Optional[str]) -> Optional[dict]:
     """The WooCommerce version the served HTML states, ``{"version", "parts", "source"}`` (``parts``
-    is always three ints), or None. A ``generator`` tag beats a core asset's ``ver=`` query; within
-    a source the lowest reading wins, so a page that carries more than one can't claim a newer
-    version than its oldest statement."""
+    is always three ints), or None. A ``generator`` tag beats a core file's URL, which states the
+    version as a ``ver=`` query (``asset``) or as the path segment of Jetpack's CDN (``cdn``); the
+    lowest reading wins, among generator tags or else among both kinds of URL, so a page that
+    carries more than one can't claim a newer version than its oldest statement."""
     if not isinstance(html, str) or not html:
         return None
     text = html[:MAX_CHARS]
-    return _lowest(_GENERATOR_RE, text, "generator") or _lowest(_ASSET_RE, text, "asset")
+    return _lowest(_GENERATOR_RE, text, "generator") or _lowest(_CDN_RE, text, "cdn", _lowest(_ASSET_RE, text, "asset"))
 
 
 def version_allows_checkout(found: Optional[dict]) -> Tuple[bool, Optional[str]]:

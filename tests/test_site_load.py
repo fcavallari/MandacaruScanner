@@ -103,6 +103,31 @@ def test_looks_like_challenge():
     assert looks_like_challenge(200, "", "<script>window._cf_chl_opt={}</script>")
 
 
+# WP Cloud's proof-of-work check, as its edge served it to the droplet's desktop visitor with a
+# 403 (wholyme.com, 2026-12-08; 1 762 bytes in all).
+_WPCLOUD_CHECK = ('<!DOCTYPE html><title>Checking your browser...</title><noscript><p>Javascript required</p></noscript>'
+                  '<meta content="width=device-width"name=viewport><link href="data:;base64,="rel=icon>'
+                  '<script src="/__challenge/probes.js?v=c3301fdb5ac5"></script>'
+                  '<script>window.HASHCASH_CONFIG={prefix:"0000",minTime:1}</script>')
+
+
+def test_wp_cloud_proof_of_work_check_is_a_challenge():
+    from mandacaru.src.scanner.challenge import VENDORS, challenge_vendor, looks_like_challenge
+
+    assert looks_like_challenge(403, "Checking your browser...", _WPCLOUD_CHECK)
+    assert looks_like_challenge(403, "", _WPCLOUD_CHECK)  # the title wasn't read
+    assert looks_like_challenge(503, "", '<script src="/__challenge/probes.js"></script>')
+    assert challenge_vendor("Checking your browser...", _WPCLOUD_CHECK) == "wpcloud"
+    assert "wpcloud" in VENDORS
+    # Only a small 403/503: a store's own page may say any of this.
+    assert not looks_like_challenge(200, "Checking your browser...", _WPCLOUD_CHECK)
+    assert not looks_like_challenge(403, "", _WPCLOUD_CHECK + "x" * 20000)
+    assert not looks_like_challenge(200, "Shop", "<script>window.HASHCASH_CONFIG={}</script>")
+    # The title alone names no vendor: other hosts use the same words.
+    assert looks_like_challenge(403, "Checking your browser...", "<p>wait</p>")
+    assert challenge_vendor("Checking your browser...", "<p>wait</p>") is None
+
+
 def test_challenge_vendor_names_who_showed_the_check():
     from mandacaru.src.scanner.challenge import challenge_vendor
 

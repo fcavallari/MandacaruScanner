@@ -50,7 +50,7 @@ export type FindingSeverity = 'compromised' | 'suspicious';
  *  script: in a script file; null: unknown (no served HTML) or not a code finding. */
 export type FindingOrigin = 'served' | 'rendered' | 'frame' | 'script' | 'runtime';
 export type LoadState = 'checked' | 'partial' | 'not_checked';
-export type LoadReason = 'budget' | 'timeout' | 'load_failed' | 'challenge';
+export type LoadReason = 'budget' | 'timeout' | 'load_failed' | 'challenge' | 'refused';
 
 /** A window of page-supplied text around a match; offsets are code points into `text`. */
 export interface Snippet {
@@ -263,7 +263,7 @@ export interface SiteCheckout {
 }
 
 export interface SiteChallenge {
-  vendor: 'cloudflare' | 'ddos-guard' | 'incapsula' | null;
+  vendor: 'cloudflare' | 'ddos-guard' | 'incapsula' | 'wpcloud' | null;
   loads: number; // loads the check kept out
   of: number; // loads in the whole check
   homepage: boolean; // one of them was the homepage

@@ -207,7 +207,7 @@ Every page is loaded in a real browser, in a fresh context (no cookies or storag
 
 Tick **Also run a checkout test** in the Site survey form (or send `"checkout": true` to `POST /site-scan`) to have the survey act like a shopper on a WooCommerce store, so a card skimmer that only wakes up at checkout gets something to steal. It is off by default, and a normal survey never adds to a cart, types into a form or clicks Place Order.
 
-- **It runs only on WooCommerce 10.8.0 or later.** The version is read from the homepage's served HTML (the `generator` meta tag, else a core asset's `ver=`). A lower version, or no readable version, skips the run before the cart is touched. The report then says "Skipped: this check runs on WooCommerce 10.8 or later" or "Skipped: couldn't read the WooCommerce version".
+- **It runs only on WooCommerce 10.8.0 or later.** The version is read from the homepage's served HTML (the `generator` meta tag, else a core asset's `ver=` or its Jetpack CDN path, `c0.wp.com/p/woocommerce/<version>/`). A lower version, or no readable version, skips the run before the cart is touched. The report then says "Skipped: this check runs on WooCommerce 10.8 or later" or "Skipped: couldn't read the WooCommerce version".
 - **What it does:**
   - one desktop visitor, in its own browser, for at most 90 s inside the survey's 150 s;
   - it adds the cheapest in-stock simple product to the cart once and opens the checkout;
@@ -249,7 +249,7 @@ Once the budget is spent no new load starts, and every load that did not run is 
 | `partial` | The navigation timed out but a DOM existed and was scanned. Findings count; the report says the page did not finish loading. |
 | `not_checked` | Nothing usable was scanned, with a reason: `load_failed` (network error or Chrome's error page), `timeout` (no usable DOM), `budget` (never started, or cancelled) or `challenge` (a bot check). |
 
-A bot-check page is the CDN's, not the site's, so its content is never scanned as if it were the site. A load counts as a challenge when the title is a known challenge title ("Just a moment…", "Attention Required! | Cloudflare"), or the HTML contains `cf-chl`, `cf_chl_opt`, `ddos-guard` or `_Incapsula_Resource`, at any status. `challenge-platform` and `captcha` count only on a 403 or 503 whose HTML is under 20 kB, because Cloudflare adds `challenge-platform` scripts to ordinary pages and plenty of sites mention a captcha.
+A bot-check page is the CDN's, not the site's, so its content is never scanned as if it were the site. A load counts as a challenge when the title is a known challenge title ("Just a moment…", "Attention Required! | Cloudflare"), or the HTML contains `cf-chl`, `cf_chl_opt`, `ddos-guard` or `_Incapsula_Resource`, at any status. `challenge-platform` and `captcha` count only on a 403 or 503 whose HTML is under 20 kB, because Cloudflare adds `challenge-platform` scripts to ordinary pages and plenty of sites mention a captcha. The same small-403/503 rule covers WP Cloud's proof-of-work check (WordPress.com, Pressable): `/__challenge/`, `HASHCASH_CONFIG` or "Checking your browser". Separately, a homepage that answers 401, 403, 407, 418, 429, 451 or any 5xx is not checked ("This site refused our scanner"), whatever the page says: a firewall's block page is not the site.
 
 ### What counts as a finding
 

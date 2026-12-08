@@ -54,6 +54,7 @@ const REASONS: Record<LoadReason, string> = {
   timeout: 'not checked: took too long to load',
   load_failed: "not checked: couldn't load",
   challenge: 'not checked: showed our scanner a bot check',
+  refused: 'not checked: the site refused our scanner',
 };
 
 const ORIGINS: Record<string, string> = {
@@ -592,6 +593,7 @@ const VENDOR_NAMES: Record<NonNullable<SiteChallenge['vendor']>, string> = {
   cloudflare: 'Cloudflare',
   'ddos-guard': 'DDoS-Guard',
   incapsula: 'Imperva Incapsula',
+  wpcloud: 'Your WordPress host',
 };
 
 /**
@@ -618,6 +620,11 @@ function ChallengeAlert({ data }: { data: SiteChallenge }) {
             <span className="text-ink">I&apos;m Under Attack</span> mode and{' '}
             <span className="text-ink">Bot Fight Mode</span>, or add a WAF custom rule that skips the bot
             checks. Run the check again, then switch them back.
+          </>
+        ) : data.vendor === 'wpcloud' ? (
+          <>
+            This check belongs to the hosting platform (WordPress.com or Pressable), not to a setting of
+            yours. Ask your host&apos;s support to let the check through, or run it again later.
           </>
         ) : vendor ? (
           <>To check your site, relax {vendor}&apos;s bot protection for a few minutes, run the check again, then switch it back.</>

@@ -1,4 +1,5 @@
 """Load states, external scripts, verdict and report assembly (site_report), from hand-built loads."""
+import pytest
 
 
 def test_verdict_rows():
@@ -64,6 +65,40 @@ def test_classify_load():
     assert classify_load(_result(raw_error="Timeout 30000ms", served_bytes=900, title="Home"), None) == ("partial", None)
     assert classify_load(_result(raw_error="Timeout 30000ms", served_bytes=0, title=""), None) == ("not_checked", "timeout")
     assert classify_load(_result(), None) == ("checked", None)
+
+
+@pytest.mark.parametrize("status", [401, 403, 407, 418, 429, 451, 500, 502, 503, 520, 526, 599])
+def test_a_homepage_that_refuses_the_scanner_is_not_checked(status):
+    """A firewall's block page is not the site: 30 of 876 known stores answered the scanner's
+    homepage load this way (a bare "403 Forbidden", Wordfence's 503, "Country Blocked" with a 418,
+    2026-12-08), and each read as a checked, clean page."""
+    from _support import _result
+    from mandacaru.src.scanner.site_report import classify_load
+
+    assert classify_load(_result(main_status=status), None, homepage=True) == ("not_checked", "refused")
+    # Only the homepage: another page may be private, and the 404 probe and checkout have their own wording.
+    assert classify_load(_result(main_status=status), None) == ("checked", None)
+
+
+@pytest.mark.parametrize("status", [200, 204, 301, 404, 410, None])
+def test_a_homepage_with_any_other_status_is_still_checked(status):
+    from _support import _result
+    from mandacaru.src.scanner.site_report import classify_load
+
+    assert classify_load(_result(main_status=status), None, homepage=True) == ("checked", None)
+
+
+def test_a_refused_homepage_is_a_bot_check_first_and_never_clean():
+    from _support import _result
+    from mandacaru.src.scanner.site_findings import Load
+    from mandacaru.src.scanner.site_report import classify_load, site_verdict
+
+    assert classify_load(_result(main_status=403, challenge=True), None, homepage=True) == ("not_checked", "challenge")
+    assert classify_load(_result(main_status=True), None, homepage=True) == ("checked", None)  # not a status
+    refused = Load(page_index=0, page_url="https://s.com/", profile="default", state="not_checked",
+                   reason="refused", result=_result(main_status=403), shot=None)
+    verdict = site_verdict([], [refused], True)
+    assert (verdict["verdict"], verdict["summary"]) == ("couldnt_check", "This site refused our scanner")
 
 
 def test_classify_load_order_and_failures():
