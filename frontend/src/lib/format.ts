@@ -159,6 +159,7 @@ export const PROFILE_LABELS: Record<string, string> = {
   'search-clicker': 'Search referrer',
   'facebook-android': 'Facebook app (Android)',
   googlebot: 'Googlebot',
+  checkout: 'Checkout test', // the checkout test run's own visitor (a desktop browser, see CheckoutSection)
 };
 
 /** Short persona names for the two-line list rows. */

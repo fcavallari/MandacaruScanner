@@ -29,7 +29,7 @@ export default function ScanForm({
   onSubmitSite,
 }: {
   onSubmit: (url: string, profile: string) => Promise<string | null>;
-  onSubmitSite: (site: string) => Promise<string | null>;
+  onSubmitSite: (site: string, checkout: boolean) => Promise<string | null>;
 }) {
   const [mode, setMode] = useState<Mode>('site');
 
@@ -63,8 +63,9 @@ export default function ScanForm({
  * The field is text, not url (a bare host like example.com is the expected input), and it
  * keeps the #probe-target id so "/" focuses whichever prompt is shown.
  */
-function SiteForm({ onSubmit }: { onSubmit: (site: string) => Promise<string | null> }) {
+function SiteForm({ onSubmit }: { onSubmit: (site: string, checkout: boolean) => Promise<string | null> }) {
   const [site, setSite] = useState('');
+  const [checkout, setCheckout] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -76,10 +77,13 @@ function SiteForm({ onSubmit }: { onSubmit: (site: string) => Promise<string | n
         if (!target || busy) return;
         setBusy(true);
         setError(null);
-        const err = await onSubmit(target);
+        const err = await onSubmit(target, checkout);
         setBusy(false);
         if (err) setError(err);
-        else setSite('');
+        else {
+          setSite('');
+          setCheckout(false);
+        }
       }}
     >
       <div className="flex flex-wrap sm:flex-nowrap gap-2.5 items-center">
@@ -113,6 +117,21 @@ function SiteForm({ onSubmit }: { onSubmit: (site: string) => Promise<string | n
         </div>
         <InspectButton busy={busy} className="basis-full sm:basis-auto" />
       </div>
+      <label className="flex items-start gap-2.5 mt-3 px-1 cursor-pointer w-fit max-w-full">
+        <input
+          type="checkbox"
+          checked={checkout}
+          onChange={(e) => setCheckout(e.target.checked)}
+          aria-describedby="checkout-help"
+          className="mt-[3px] w-4 h-4 flex-none accent-accent cursor-pointer"
+        />
+        <span className="min-w-0">
+          <span className="block text-[14px] text-ink">Also run a checkout test</span>
+          <span id="checkout-help" className="block text-[13px] text-muted">
+            Adds a product to the cart and fills in the checkout with test details. Place Order is clicked with an order guard on that blocks the order request; no order is placed.
+          </span>
+        </span>
+      </label>
       {error ? <FormError error={error} /> : null}
     </form>
   );

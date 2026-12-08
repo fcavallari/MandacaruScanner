@@ -7,7 +7,7 @@ import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, Set, Tuple
 from urllib.parse import urldefrag, urljoin, urlparse, urlsplit
 
 from playwright.async_api import async_playwright, Browser, CDPSession, Response
@@ -20,7 +20,11 @@ from .profiles import PROFILES
 from .static_analyzer import StaticAnalyst, SIGNATURE_MECHANISMS, MAX_CONTENT_CHARS
 from .artifacts import ArtifactManager
 from .behavior import BehaviorRecorder
+from .card_match import card_hits
+from .card_read import CardReadWatcher, summarize_reads
 from .card_watch import CARD_SELECTOR, CardWatcher, summarize as summarize_card_inputs
+from .checkout_gate import CheckoutGate
+from .checkout_scripts import script_list
 from .eval_capture import EvalCapture
 from .snippets import cut_snippet
 from .yara_scan import YARA_MECHANISM, ScriptCollector, load_rules, scan_buffers, MAX_BUFFER_BYTES, MAX_FRAMES
@@ -29,7 +33,10 @@ from .netguard import HostCheck, host_is_public, url_is_allowed
 from .script_trace import ScriptTracer, find_injections
 from .page_picker import extract_links
 from .challenge import challenge_vendor, looks_like_challenge
-from .woo import looks_like_woocommerce
+from .woo import looks_like_woocommerce, woocommerce_version
+
+if TYPE_CHECKING:
+    from .checkout_check import CheckoutDriver
 
 # --block-new-web-contents: window.open / popups would load in a new target that the
 # page's CDP session does not intercept, so forbid them outright. Chrome still reports each
@@ -79,6 +86,12 @@ NEUTRAL_POINT_JS = """() => {
 # Browser-call failures that are expected on hostile pages: log and carry on. Anything else
 # (a bug, Celery's SoftTimeLimitExceeded) must propagate out of scan().
 BROWSER_ERRORS = (PlaywrightError, asyncio.TimeoutError)
+
+
+def served_woocommerce_version(served: Optional[bytes]) -> Optional[dict]:
+    """``woo.woocommerce_version`` of the served main-frame body only; None without one (the
+    rendered DOM is never read for it: the page's own scripts can write a generator tag)."""
+    return woocommerce_version(served.decode("utf-8", "replace")) if served is not None else None
 
 
 def launch_options(proxy_port: int) -> dict:
@@ -148,11 +161,13 @@ class LoadOptions:
     shot_dir: screenshot folder relative to the task folder (default: screenshots/ or
     profiles/<name>/). full_page: full-page screenshot, else the viewport. site: also
     capture what the site check needs (served HTML, links, script initiators, per-buffer
-    YARA, challenge detection).
+    YARA, challenge detection). checkout: the checkout test run's driver (checkout_check.py);
+    opt-in, the only way a load touches a cart. See _scan_in_context.
     """
     shot_dir: Optional[str] = None
     full_page: bool = True
     site: bool = False
+    checkout: Optional["CheckoutDriver"] = None
 
 
 class EgressGuard:
@@ -272,6 +287,9 @@ class MandacaruEngine:
         # Egress policy for every browser request; injectable so tests can allow a local server.
         self.host_allowed: HostCheck = host_allowed or host_is_public
         self.yara_rules = None  # set per scan from YARA_RULES_DIR (yara_scan.load_rules)
+        # Each open browser_session()'s egress proxy, by browser: a checkout load hands it to its
+        # CheckoutGate, whose arm() stops new WebSocket connections there.
+        self.session_proxies: Dict[Any, EgressProxy] = {}
 
     async def scan(self, target_url: str, profile_name="default", compare: bool = False) -> ScanResult:
         """Scan target_url in the requested profile and return its scored result.
@@ -344,9 +362,11 @@ class MandacaruEngine:
                 await proxy.stop()
                 raise
             _log_browser_once(browser)
+            self.session_proxies[browser] = proxy
             try:
                 yield browser, proxy
             finally:
+                self.session_proxies.pop(browser, None)
                 try:
                     await browser.close()
                 finally:
@@ -365,12 +385,30 @@ class MandacaruEngine:
         metadata also gets main_status, served_bytes, links, script_requests, challenge and
         card_inputs (card_watch.summarize), and YARA keeps one finding per buffer (the served
         HTML first, as source "served").
+
+        With options.checkout (a CheckoutDriver, the checkout test run; site mode), the load is the
+        run: driver.prepare(ctx) runs first, before any page exists, and when it returns False
+        nothing is navigated and the result (final_url target_url) carries metadata["checkout"]
+        (the driver's record, `stopped` set) and checkout_prepare_only. Otherwise a CheckoutGate
+        replaces EgressGuard for this context (prepared before new_page, started on about:blank,
+        its page session the load's CDP session), a CardReadWatcher attaches after the
+        BehaviorRecorder, goto loads driver.checkout_url, driver.exercise(page, cdp, gate,
+        main_frame_id) runs after the settle, the click probe is skipped, and
+        metadata["checkout_requests"] holds the gate's requests reduced to card_match.card_hits
+        plus counts (never a body). metadata["card_reads"] is card_read.summarize_reads of the
+        watcher's events (record["card_reads_incomplete"] when some were dropped), and
+        metadata["checkout_scripts"] / ["checkout_scripts_more"] are checkout_scripts.script_list
+        of the tracer's records with the collected bodies' hashes (driver.method_from marks the
+        records after the first method selection). The context closes before gate.close().
         """
         profile = PROFILES[profile_name]
         result = ScanResult(target_url=target_url)
         result.metadata["profile"] = profile_name
         intercepted: List[RedirectHop] = []
         site = bool(options and options.site)
+        driver = options.checkout if options is not None else None
+        if driver is not None and driver.host_allowed is None:
+            driver.host_allowed = self.host_allowed  # the cart and checkout URLs keep to the scan's policy
         if options is not None and options.shot_dir:
             shot_dir = os.path.join(task_folder, options.shot_dir)
         else:
@@ -397,6 +435,8 @@ class MandacaruEngine:
             service_workers="block",  # SW fetches would run outside the guarded page
         )
         guard: Optional[EgressGuard] = None
+        gate: Optional[CheckoutGate] = None
+        prepare_only = False
         behavior = BehaviorRecorder()
         rules = getattr(self, "yara_rules", None)
         # Script bodies are kept in every mode (bounded, yara_scan.py): YARA matches them, and the
@@ -407,18 +447,35 @@ class MandacaruEngine:
         cards: Optional[CardWatcher] = CardWatcher() if site else None  # card inputs inserted, and by whom
         cards_present = 0
         cards_charset: Optional[str] = None  # how the browser decoded the document (card_watch.summarize)
+        # Who reads the typed card number (checkout run only). After behavior's: both wrap
+        # addEventListener, and ours must be the outer wrapper (card_read.py).
+        reads: Optional[CardReadWatcher] = CardReadWatcher() if driver is not None else None
         try:
             await behavior.attach(ctx)  # before new_page: hooks must precede every page script
             if cards is not None:
                 # also before the eval-capture seal: its init script is then known by content
                 await cards.attach(ctx)
+            if reads is not None:
+                await reads.attach(ctx)
+            if driver is not None:
+                # Product, cart and checkout URL through ctx.request, before any page or gate exists.
+                if not await driver.prepare(ctx):
+                    prepare_only = True
+                    return result  # the finally closes the context; nothing was navigated
+                gate = CheckoutGate(browser, ctx, self.host_allowed, proxy=self.session_proxies.get(browser),
+                                    card=driver.card)
+                await gate.prepare()  # browser-wide Fetch, before the context has a page
             page = await ctx.new_page()
             behavior.watch(page)
-            guard = EgressGuard(await ctx.new_cdp_session(page), self.host_allowed)
-            await guard.start()  # before goto: the first navigation is checked too
+            if gate is not None:
+                cdp = await gate.start(page)  # on about:blank, before goto: replaces EgressGuard
+            else:
+                guard = EgressGuard(await ctx.new_cdp_session(page), self.host_allowed)
+                await guard.start()  # before goto: the first navigation is checked too
+                cdp = guard.cdp
             # The UA string alone is not enough: client hints would still say HeadlessChrome.
             try:
-                await guard.cdp.send("Emulation.setUserAgentOverride", {
+                await cdp.send("Emulation.setUserAgentOverride", {
                     "userAgent": profile.user_agent_for(browser.version),
                     "userAgentMetadata": profile.user_agent_metadata(browser.version),
                 })
@@ -486,7 +543,6 @@ class MandacaruEngine:
             # fire for the initial goto or for HTTP 3xx, so these never double-count with
             # on_resp. The hop's url is the page that issued the navigation (the last
             # committed main-frame URL), the destination goes in evidence["to"].
-            cdp = guard.cdp
             await cdp.send("Page.enable")
             tree = await cdp.send("Page.getFrameTree")
             main_frame_id = tree["frameTree"]["frame"]["id"]
@@ -507,8 +563,17 @@ class MandacaruEngine:
                     await behavior.warm_up(page)  # a binding round trip: Playwright's delivery script
                 except BROWSER_ERRORS:
                     pass
+                if reads is not None:
+                    try:
+                        await reads.warm_up(page)  # the card-read hooks' binding round trip too
+                    except BROWSER_ERRORS:
+                        pass
             await evals.attach(cdp, warm_up=warm_up)
-            current_url = target_url
+            # The checkout run loads the checkout URL its driver found (on the store's site).
+            nav_url = driver.checkout_url if driver is not None and driver.checkout_url else target_url
+            if nav_url != target_url:
+                final_url = nav_url
+            current_url = nav_url
 
             def on_frame_navigated(event: dict) -> None:
                 nonlocal current_url
@@ -591,7 +656,7 @@ class MandacaruEngine:
 
             # 1. Navigate. `load` (not networkidle): one slow subresource must not sink the scan.
             try:
-                await page.goto(target_url, wait_until="load", timeout=self.timeout_ms)
+                await page.goto(nav_url, wait_until="load", timeout=self.timeout_ms)
             except BROWSER_ERRORS as e:
                 # [P4] Sanitize error string for Metadata Injection Protection
                 result.metadata["raw_error"] = str(e).replace("\x00", "").strip()[:256]
@@ -613,9 +678,18 @@ class MandacaruEngine:
                     print(f"[engine] card input count failed: {str(e)[:200]}")
                 try:
                     cards_charset = await asyncio.wait_for(
-                        _document_charset(guard.cdp, main_frame_id), CARD_COUNT_TIMEOUT_S)
+                        _document_charset(cdp, main_frame_id), CARD_COUNT_TIMEOUT_S)
                 except BROWSER_ERRORS as e:
                     print(f"[engine] document charset unavailable: {str(e)[:200]}")
+
+            # The checkout run's own steps, on the settled page and before the analysis half.
+            if driver is not None and gate is not None and not page.is_closed():
+                driver.landing_status = main_status
+                driver.tracer = tracer  # its record count marks the scripts loaded after a method was chosen
+                try:
+                    await driver.exercise(page, cdp, gate, main_frame_id)
+                except BROWSER_ERRORS as e:
+                    print(f"[engine] checkout run failed: {str(e)[:200]}")
 
             # 3. Analysis half. Each step stands alone; a closed page (redirect loop) skips them.
             # Only a real http(s) page counts: a refused/failed/download navigation leaves
@@ -683,8 +757,9 @@ class MandacaruEngine:
                 except PlaywrightError as e:
                     print(f"[engine] screenshot failed: {str(e)[:200]}")
 
-            # 4. Click probe, after everything above has captured the landing as loaded.
-            if not page.is_closed():
+            # 4. Click probe, after everything above has captured the landing as loaded. Not on
+            # the checkout run, whose clicks are its driver's.
+            if driver is None and not page.is_closed():
                 point = None
                 try:
                     raw = await page.evaluate(NEUTRAL_POINT_JS)
@@ -714,13 +789,46 @@ class MandacaruEngine:
             await evals.drain()
         finally:
             try:
-                await ctx.close()
-            except BROWSER_ERRORS:
-                pass  # browser already gone
-            if guard and guard.blocked_hosts:
-                result.metadata["guard_blocked_hosts"] = list(guard.blocked_hosts)
+                try:
+                    await ctx.close()  # the page and context first: an armed gate guards them until then
+                except BROWSER_ERRORS:
+                    pass  # browser already gone
+            finally:
+                if gate is not None:
+                    await gate.close()  # then browser-wide Fetch off, so other contexts run unpaused
+            blocked_by = guard or gate
+            if blocked_by is not None and blocked_by.blocked_hosts:
+                result.metadata["guard_blocked_hosts"] = list(blocked_by.blocked_hosts)
+            if driver is not None:
+                result.metadata["checkout"] = driver.record
+                if prepare_only:
+                    result.metadata["checkout_prepare_only"] = True
+                    result.final_url = target_url
+                    result.end_time = datetime.now()
+
+        if driver is not None and gate is not None:
+            # The gate's requests, reduced to where the test card number went; bodies never leave here.
+            hits, more = card_hits(gate.requests, driver.card, driver.store_host)
+            result.metadata["checkout_requests"] = {
+                "hits": hits, "hits_more": more, "requests": len(gate.requests), "dropped": gate.dropped,
+                "blocked_after_arm": len(gate.failed_after_arm), "bodies_unread": gate.bodies_unread,
+            }
+            if driver.record.get("guard") is not None:  # the count at the context's end, as above
+                driver.record["guard"]["blocked_after_arm"] = len(gate.failed_after_arm)
 
         served_url = str(served_resp.url) if served_resp is not None else final_url
+        if driver is not None and gate is not None and reads is not None:
+            # Who read the typed card number, judged against the checkout page as served.
+            card_reads = summarize_reads(reads.events, driver.store_host, served_url, served,
+                                         evals.positions_at(served_url), cards_charset, dropped=reads.dropped)
+            result.metadata["card_reads"] = card_reads
+            if card_reads["dropped"] > 0:
+                driver.record["card_reads_incomplete"] = True  # some reads weren't kept: not fully checked
+            # The checkout's scripts with their body hashes: the bodies exist only here, never in the result.
+            entries, left_out = script_list(tracer.records if tracer else [], scripts.scripts if scripts else [],
+                                            driver.store_host, served_url, driver.method_from)
+            result.metadata["checkout_scripts"] = entries
+            result.metadata["checkout_scripts_more"] = left_out
         if scripts and scripts.flagged:
             # Scripts the CDN refused as malware on the visitor's behalf (no body to scan).
             result.metadata["flagged_scripts"] = list(scripts.flagged)
@@ -739,6 +847,9 @@ class MandacaruEngine:
                 # The served text and the rendered DOM: a store's scripts add some markers (the
                 # ``woocommerce-js`` body class) only after load.
                 "woocommerce": looks_like_woocommerce(served_text) or looks_like_woocommerce(content),
+                # What the served HTML says (not the rendered DOM, which the page's own scripts
+                # can rewrite): the checkout run is skipped below 10.8.0 or without a version.
+                "woocommerce_version": served_woocommerce_version(served),
             })
             if result.metadata["challenge"]:
                 result.metadata["challenge_vendor"] = challenge_vendor(signals["title"], served_text)

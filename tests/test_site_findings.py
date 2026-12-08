@@ -721,3 +721,168 @@ def test_card_inputs_on_an_offsite_landing_and_hostile_metadata_add_nothing():
                                     "first_unknown": 7}))
     [b] = build_blocks([odd], "s.com", None)
     assert b["findings"][0]["details"]["frames"] == ["https://evil.example/a.js"]
+
+
+# ---------- the checkout test run's findings ----------
+
+CHECKOUT = "https://s.com/checkout/"
+CARD = "5555555555554444"
+
+
+def _hit(klass, host="evil.example", url=None, method="POST", phase="before", encoding="plain", **extra):
+    """One `checkout_requests["hits"]` entry as card_match.card_hits records it."""
+    return {"class": klass, "host": host, "url": url or f"https://{host}/c?n=••••4444",
+            "method": method, "phase": phase, "encoding": encoding,
+            "snippet": {"text": "n=••••4444", "match_start": 2, "match_end": 18, "line": 1}, **extra}
+
+
+def _run_load(hits=(), reads=(), cover=None, snapshots=(), methods=(), profile="checkout", **metadata):
+    """The checkout run's Load (profile "checkout") with hand-made run metadata."""
+    from _support import _load
+
+    load = _load(3, CHECKOUT, profile)
+    load.result.metadata.update({
+        "checkout": {"stopped": None, "cover": cover, "snapshots": list(snapshots), "methods": list(methods),
+                     "not_clicked": None, "no_submit": False, "card_typed": True, "card_last4": "4444",
+                     "clicked": True, "method": methods[0] if methods else None},
+        "checkout_requests": {"hits": list(hits), "hits_more": 0, "requests": 9, "dropped": 0, "blocked_after_arm": 1},
+        "card_reads": {"reads": list(reads), "dropped": 0, "unverifiable": None},
+        **metadata,
+    })
+    return load
+
+
+def _checkout_findings(loads):
+    from mandacaru.src.scanner.site_findings import build_blocks
+
+    return [f for b in build_blocks(loads, "s.com", None) for f in b["findings"]]
+
+
+def test_card_exfil_to_another_site_is_compromised_at_the_checkout_page():
+    from mandacaru.src.scanner.site_findings import build_blocks
+
+    blocks = build_blocks([_run_load(hits=[_hit("other")])], "s.com", None)
+    [b] = blocks
+    [f] = b["findings"]
+    assert (f["kind"], f["severity"], f["origin"]) == ("card_exfil", "compromised", "rendered")
+    assert f["message"] == "The test card number was sent to another website"
+    assert (b["location"], b["location_kind"]) == (CHECKOUT, "page")
+    assert f["visitors"] == ["default"] and f["pages"] == [CHECKOUT]
+    d = f["details"]
+    assert (d["host"], d["method"], d["phase"], d["encoding"]) == ("evil.example", "POST", "before", "plain")
+    assert d["url"].startswith("https://evil.example/c?n=") and f["snippet"]["text"].endswith("4444")
+
+
+def test_card_exfil_to_the_store_itself_is_suspicious():
+    [f] = _checkout_findings([_run_load(hits=[_hit("store_other", host="s.com", url="https://s.com/wp-admin/admin-ajax.php")])])
+    assert (f["kind"], f["severity"], f["origin"]) == ("card_exfil_self", "suspicious", "rendered")
+    assert f["message"] == "The test card number was sent to an unexpected address on your own site"
+    assert f["details"]["host"] == "s.com"
+
+
+def test_several_exfil_requests_are_one_finding_with_the_rest_in_details():
+    hits = [_hit("other", host=f"e{i}.example") for i in range(25)]
+    [f] = _checkout_findings([_run_load(hits=hits)])
+    assert f["details"]["host"] == "e0.example"
+    assert [r["host"] for r in f["details"]["other_requests"]] == [f"e{i}.example" for i in range(1, 21)]
+    assert f["details"]["other_requests_more"] == 4
+
+
+def test_provider_and_store_checkout_hits_make_no_finding():
+    hits = [_hit("provider", host="js.stripe.com"), _hit("store_checkout", host="s.com", url="https://s.com/?wc-ajax=checkout")]
+    assert _checkout_findings([_run_load(hits=hits)]) == []
+
+
+def test_card_hit_fields_are_whitelisted_and_the_number_never_reaches_the_blocks():
+    import json
+
+    from mandacaru.src.scanner.site_findings import build_blocks
+
+    hit = _hit("other", body="card=" + CARD, headers={"x": CARD})
+    blocks = build_blocks([_run_load(hits=[hit])], "s.com", None)
+    text = json.dumps(blocks)
+    assert CARD not in text and "body" not in blocks[0]["findings"][0]["details"]
+    assert "headers" not in blocks[0]["findings"][0]["details"]
+
+
+def test_card_read_by_outside_code_is_suspicious():
+    from _support import _card
+
+    reads = [dict(_card("store", ["https://s.com/app.js"]), count=1),
+             dict(_card("unknown", ["https://cdn.evil.example/k.js"], verified=False), count=1),
+             dict(_card("unknown", ["https://cdn.evil.example/r.js", "https://s.com/x.js"]), via="input", count=2)]
+    [f] = _checkout_findings([_run_load(reads=reads)])
+    assert (f["kind"], f["severity"], f["origin"]) == ("card_read", "suspicious", "rendered")
+    assert f["message"] == "Code from outside your site reads the card number typed at checkout"
+    assert f["details"]["first_unknown"] == "https://cdn.evil.example/r.js"
+    assert f["details"]["frames"] == ["https://cdn.evil.example/r.js", "https://s.com/x.js"]
+    assert f["pages"] == [CHECKOUT]
+
+
+def test_unverified_or_store_reads_make_no_finding():
+    from _support import _card
+
+    reads = [dict(_card("store", ["https://s.com/app.js"]), count=1),
+             dict(_card("unknown", ["https://s.com/checkout/"], verified=False), count=1)]
+    assert _checkout_findings([_run_load(reads=reads)]) == []
+
+
+def test_place_order_covered_is_suspicious():
+    [f] = _checkout_findings([_run_load(cover={"point": [10.0, 10.0], "covered": True, "by": "div#overlay"})])
+    assert (f["kind"], f["severity"], f["origin"]) == ("place_order_covered", "suspicious", "rendered")
+    assert f["message"] == "Something covers the Place Order button"
+    assert f["details"]["covered_by"] == "div#overlay"
+    assert _checkout_findings([_run_load(cover={"point": [1.0, 1.0], "covered": False, "by": ""})]) == []
+
+
+def _snap(after, cards, frames=()):
+    return {"after": after, "card_inputs": cards, "provider_frames": [{"host": h, "visible": v} for h, v in frames]}
+
+
+def test_card_inputs_after_method_with_the_provider_frame_hidden_is_suspicious():
+    snaps = [_snap("load", 0, [("js.stripe.com", True)]), _snap("stripe", 3, [("js.stripe.com", False)])]
+    [f] = _checkout_findings([_run_load(snapshots=snaps, methods=["stripe"])])
+    assert (f["kind"], f["severity"], f["origin"]) == ("card_inputs_after_method", "suspicious", "rendered")
+    assert f["message"] == ("Card fields appear once a payment method is chosen, while the payment provider's "
+                            "own form is hidden")
+    assert (f["details"]["method"], f["details"]["card_inputs_at_load"], f["details"]["card_inputs_after"]) == ("stripe", 0, 3)
+
+
+def test_card_inputs_after_method_needs_more_inputs_and_a_hidden_provider_frame():
+    visible = [_snap("load", 0, [("js.stripe.com", True)]), _snap("stripe", 3, [("js.stripe.com", True)])]
+    same = [_snap("load", 3, [("js.stripe.com", False)]), _snap("stripe", 3, [("js.stripe.com", False)])]
+    # the click snapshot comes after the methods' and is never one of them, whatever its `after` says
+    click = [_snap("load", 0, []), _snap("cod", 0, []), _snap("click", 4, [("js.stripe.com", False)])]
+    for snaps, methods in ((visible, ["stripe"]), (same, ["stripe"]), (click, ["cod"])):
+        assert _checkout_findings([_run_load(snapshots=snaps, methods=methods)]) == []
+
+
+def test_checkout_signals_only_come_from_the_checkout_run():
+    load = _run_load(hits=[_hit("other")], cover={"point": None, "covered": True, "by": "div"}, profile="default")
+    assert _checkout_findings([load]) == []
+
+
+def test_phase1_signals_on_the_checkout_run_flow_through():
+    from _support import _card, _cards
+
+    load = _run_load(card_inputs=_cards(_card("unknown", ["https://cdn.evil.example/f.js"])))
+    [f] = _checkout_findings([load])
+    assert (f["kind"], f["severity"], f["visitors"]) == ("card_inputs", "suspicious", ["default"])
+    assert f["pages"] == [CHECKOUT]
+
+
+def test_checkout_messages_and_not_clicked_copy():
+    from mandacaru.src.scanner.site_findings import (CARD_READS_INCOMPLETE, NO_SUBMIT, NO_SUBMIT_PROVIDER,
+                                                     NOT_CLICKED)
+
+    assert NOT_CLICKED == {
+        "guard": "Place Order wasn't clicked: the order guard isn't available",
+        "no_button": "Place Order wasn't clicked: the button wasn't found",
+        "disabled": "Place Order wasn't clicked: the button was disabled",
+        "frame": "Place Order wasn't clicked: another site's frame covers the button",
+    }
+    # a click that sent no order request is worded as that, never as a fault or a blocked order
+    assert NO_SUBMIT == "Place Order was clicked, but the page sent no order request"
+    assert NO_SUBMIT_PROVIDER == ("Place Order didn't send an order: the payment provider's own card form "
+                                  "was left empty")
+    assert CARD_READS_INCOMPLETE == "Some card-field reads weren't recorded, so this check isn't complete"

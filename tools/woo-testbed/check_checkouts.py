@@ -6,8 +6,13 @@ Adds an in-stock product to the cart, loads /checkout/ (block) and
 visible, and saves a screenshot of each into out/ (git-ignored).
 
 With --skimmer it also types a card number into each checkout, blurs the field
-and checks that the collector received it (turn the skimmer on first:
-./toggle.sh skimmer on).
+and checks that the collector received it (turn the blur skimmer on first:
+./toggle.sh skimmer blur; the other variants send differently).
+
+It expects the phase-1 layout: /checkout/ the block checkout, /checkout-classic/ the classic one
+(./toggle.sh checkout block or classic). After ./toggle.sh checkout classic-in-place, /checkout/
+holds the classic checkout: each page's kind is read from the page, and a page that isn't the kind
+it is labelled fails with a message instead of being reported under the wrong label.
 
 Usage: python3 check_checkouts.py [--skimmer]
 Env:   WOO_PORT (8188), COLLECTOR_PORT (8199)
@@ -45,9 +50,23 @@ def first_in_stock_product_id() -> int:
     raise SystemExit("no in-stock simple product (did setup.sh run?)")
 
 
+def page_kind(page) -> str:
+    """block, classic or unknown: which checkout the loaded page renders."""
+    if page.locator(".wp-block-woocommerce-checkout, .wc-block-checkout").count():
+        return "block"
+    if page.locator("form.woocommerce-checkout").count():
+        return "classic"
+    return "unknown"
+
+
 def check(page, path: str, label: str, skimmer: bool) -> bool:
     page.goto(f"{STORE}{path}", wait_until="load")
     page.wait_for_load_state("networkidle")
+    kind = page_kind(page)
+    if kind != label:
+        print(f"[{label}] {path}: this is the {kind} checkout, not the {label} one. Is the store on "
+              f"./toggle.sh checkout classic-in-place? Run ./toggle.sh checkout block first.")
+        return False
     ok = True
     try:
         # Test gateway is the first method, so it is the selected one; click it to be sure.

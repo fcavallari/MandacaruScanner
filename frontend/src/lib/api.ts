@@ -71,12 +71,31 @@ export interface SiteFindingDetails {
   offsite?: boolean; // code on the page a visitor was sent to on another site; `pages` are the owner's pages that sent them
   frames?: string[]; // card_inputs: the URLs of the code that inserted the card fields ("" = code with no file), at most 10
   first_unknown?: string; // card_inputs: the first of those frames that is outside code ("" when none is named)
+  // the checkout test run's findings (src/scanner/site_findings.py _checkout_signals), kind-specific extras
+  other_requests?: CheckoutRequestHit[]; // card_exfil, card_exfil_self: the requests after the first, whose fields are on the details itself
+  other_requests_more?: number;
+  covered_by?: string; // place_order_covered
+  method?: string; // card_inputs_after_method: the payment method just chosen
+  card_inputs_at_load?: number;
+  card_inputs_after?: number;
+  hidden_provider?: string;
+  via?: string; // card_read
+  reads?: number;
+}
+
+/** One request that carried the test card number (card_exfil, card_exfil_self). Page-supplied text. */
+export interface CheckoutRequestHit {
+  host: string;
+  url: string;
+  method: string;
+  phase: string;
+  encoding: string;
 }
 
 export interface SiteFinding {
   id: string;
   severity: FindingSeverity;
-  kind: string; // yara | injection | flagged_script | runtime_code | card_inputs | clipboard | download | browser_lock | cloaking | offsite_homepage | page_score
+  kind: string; // yara | injection | flagged_script | runtime_code | card_inputs | card_exfil | card_exfil_self | card_read | place_order_covered | card_inputs_after_method | clipboard | download | browser_lock | cloaking | offsite_homepage | page_score
   message: string;
   snippet: Snippet | null;
   origin: FindingOrigin | null;
@@ -165,6 +184,82 @@ export interface SiteReportData {
   notes: string[];
   // a CDN bot check kept some loads out (src/scanner/site_report.py challenge_summary); null when none did
   challenge?: SiteChallenge | null;
+  // the checkout test run (src/scanner/site_report.py checkout_section); null or absent unless it was requested
+  checkout?: SiteCheckout | null;
+}
+
+export type CheckoutState = 'ran' | 'stopped' | 'skipped' | 'not_finished' | 'not_woocommerce';
+
+export interface CheckoutStep {
+  step: string; // product | cart | checkout | methods | fill | guard | click
+  ok: boolean;
+  why: string; // page-influenced; for a stopped step it can be the stop code itself (then `reason` has the words)
+}
+
+/** The driver's record without its snapshots (src/scanner/checkout_check.py). Only the keys the dashboard reads are typed. */
+export interface CheckoutRecord {
+  steps: CheckoutStep[];
+  stopped?: string | null;
+  method?: string | null;
+  clicked?: boolean;
+  card_typed?: boolean;
+  card_last4?: string | null;
+  [key: string]: unknown;
+}
+
+export type CheckoutChange = 'new' | 'changed' | 'unchanged' | 'first' | 'gone';
+
+/** One script the checkout page loaded. Everything here is page-supplied text. */
+export interface CheckoutScript {
+  url: string;
+  host: string;
+  group: 'other' | 'own';
+  label: string;
+  vendor: string | null;
+  loaded_by: string;
+  after_method: boolean;
+  sha256: string | null;
+  change: CheckoutChange;
+  ver_from?: string | null; // a changed script whose only difference is its ?ver= (null: it had none, or has none now)
+  ver_to?: string | null;
+  finding: boolean; // tied to a finding
+}
+
+export interface CheckoutChanges {
+  new: number;
+  changed: number;
+  gone: number;
+  first_check: boolean; // true only when the site had no earlier checkout run that ran
+  comparison_failed?: boolean; // an earlier run exists but couldn't be compared with
+}
+
+export interface CheckoutConditions {
+  visitor: string; // 'default' = a desktop visitor
+  method: string;
+  card_typed: boolean;
+  card_last4: string | null;
+  clicked: boolean;
+  // what the click did; absent in reports made before it was recorded
+  place_order?: 'order_blocked' | 'no_order_request' | 'not_clicked' | 'clicked';
+  // typed: into the page's own card inputs; provider: the chosen method's card form is the provider's frame
+  card_form?: 'typed' | 'provider' | 'none';
+}
+
+export interface SiteCheckout {
+  requested: boolean;
+  state: CheckoutState;
+  reason: string | null; // the backend's own words for a skip or a stop
+  version: { version?: string; parts?: number[]; source?: string } | null;
+  record: CheckoutRecord | null;
+  notes: string[]; // why Place Order wasn't clicked or sent no order request, and that the card-read check is incomplete
+  summary: string | null; // the no-theft line; only for a run that ran with no checkout finding
+  scripts: CheckoutScript[]; // display list: other websites first; includes the gone ones
+  scripts_raw: unknown[]; // stored for the next run's comparison; never displayed
+  scripts_more: number;
+  changes: CheckoutChanges | null; // set by the worker; null only in reports made before it did
+  compared_with: string | null; // the job id of the earlier checkout run
+  conditions: CheckoutConditions;
+  blocked_requests: number;
 }
 
 export interface SiteChallenge {
@@ -216,8 +311,9 @@ export async function startScan(url: string, profile: string): Promise<string> {
 }
 
 /** `site`: a bare host or a URL; the API normalises it to the homepage. */
-export async function startSiteScan(site: string): Promise<string> {
-  const res = await http.post('/site-scan', { site });
+export async function startSiteScan(site: string, checkout = false): Promise<string> {
+  // `checkout` is sent only when ticked: it adds a product to the cart of a WooCommerce store.
+  const res = await http.post('/site-scan', checkout ? { site, checkout: true } : { site });
   return res.data.task_id as string;
 }
 

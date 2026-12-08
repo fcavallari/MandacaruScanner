@@ -203,6 +203,32 @@ Every page is loaded in a real browser, in a fresh context (no cookies or storag
 6. **Other pages.** Each picked page and the probe are loaded as `default`, `mobile-ios` and `googlebot`: up to 23 loads in all with the homepage (22 without a separate checkout load). Screenshots are full-page for the homepage's `default` load and viewport-only for the rest. Each load goes through the same per-load pipeline as a URL probe (redirects, page behaviours, click probe, static analysis, YARA).
 7. Each load is scored (site-mode scoring, below), each page's profiles are folded together for cloaking, and the findings are rolled up into the report and a verdict.
 
+### Checkout test run (opt-in)
+
+Tick **Also run a checkout test** in the Site survey form (or send `"checkout": true` to `POST /site-scan`) to have the survey act like a shopper on a WooCommerce store, so a card skimmer that only wakes up at checkout gets something to steal. It is off by default, and a normal survey never adds to a cart, types into a form or clicks Place Order.
+
+- **It runs only on WooCommerce 10.8.0 or later.** The version is read from the homepage's served HTML (the `generator` meta tag, else a core asset's `ver=`). A lower version, or no readable version, skips the run before the cart is touched. The report then says "Skipped: this check runs on WooCommerce 10.8 or later" or "Skipped: couldn't read the WooCommerce version".
+- **What it does:**
+  - one desktop visitor, in its own browser, for at most 90 s inside the survey's 150 s;
+  - it adds the cheapest in-stock simple product to the cart once and opens the checkout;
+  - it tries up to 5 payment methods;
+  - it fills fixed fake details (name "Mandacaru Check", `checkout-check@checkout-check.invalid`) and a published test card number (`5555555555554444`, `4000056655665556`, `6011111111111117` or `5200828282828210`, expiry 12/34, CVC 123) into the page's own card fields, never into a payment provider's frame;
+  - it clicks Place Order with an order guard armed. Once armed, the guard fails every request from the page, its frames and its workers that isn't GET, HEAD or OPTIONS. That includes the order request: `POST /wc/store/v1/checkout` for the block checkout, `POST /?wc-ajax=checkout` for the classic one. So no order is placed.
+  - If the guard can't show that it covers everything, Place Order isn't clicked ("Place Order wasn't clicked: the order guard isn't available").
+- **What it reports.** The report gets a **Checkout** section:
+  - the steps;
+  - the conditions (visitor, payment method, the last four digits of the test card, whether Place Order was clicked);
+  - the scripts the checkout loaded, labelled, and what changed since the site's previous checkout run;
+  - any of these findings:
+    - **The test card number was sent to another website** (Compromised);
+    - **…to an unexpected address on your own site** (Suspicious);
+    - **Code from outside your site reads the card number** (Suspicious);
+    - **Something covers the Place Order button** (Suspicious);
+    - card fields that appear once a payment method is chosen, while the payment provider's frame is hidden (Suspicious).
+  - With none of those, it says "No card theft was seen under these conditions." It never calls a checkout clean.
+- **Limits.** Requests to known payment providers are never counted as theft. The report keeps masked snippets (last four digits), URLs and hashes, never page or script bodies.
+- **Testing it.** `tools/woo-testbed/check_checkout_run.py` runs it against the local WooCommerce testbed with each test skimmer and checks that no order was created or changed (`docs/checkout-check-live.md`).
+
 ### Time budget
 
 | Limit | Value |
@@ -296,14 +322,14 @@ The site survey is for internal use. It has no rate limit and no per-site cap. T
 | Method & path | Description |
 |---------------|-------------|
 | `POST /scan` | Body `{"url": "https://…", "profile": "default", "compare_profiles": true}`. A URL with no scheme is probed as `https://`. Returns `201` with `task_id`. `400` for a non-public host, `422` for a scheme other than http(s) or an unknown profile, `503` if the queue is unavailable. |
-| `POST /site-scan` | Body `{"site": "example.com"}`, a bare host or a URL. Returns `201` with `task_id`. `400` for a non-public host, `422` for input that is empty, not http(s), has credentials in it or has a bad port, `503` if the queue is unavailable. |
+| `POST /site-scan` | Body `{"site": "example.com", "checkout": false}`, a bare host or a URL; `"checkout": true` adds the checkout test run (above). Returns `201` with `task_id`. `400` for a non-public host, `422` for input that is empty, not http(s), has credentials in it or has a bad port, `503` if the queue is unavailable. |
 | `GET /tasks?limit=20` | Most recent jobs (newest first, `limit` 1–100), with results where available. Each job has a `kind`: `url` or `site`. |
 | `GET /tasks/{id}/status` | `queued`, `running`, `completed` or `failed`, plus `error`. |
 | `GET /tasks/{id}/results` | Final URL, score, hops, findings and artifact list. `404` until the scan has a result. |
 | `GET /tasks/{id}/artifacts/{path}` | A stored artifact, e.g. `screenshots/landing_20261104_101500.png`. |
 | `GET /health` | Liveness check. |
 
-`/tasks` and `/tasks/{id}/results` return the same `result` object: `final_url`, `malicious_score`, `is_redirect_chain_detected`, `hops`, `artifacts`, `findings`, `decisive`, `variants` (each profile's landing, redirect count and own score, the requested one first), `cloaking` (landing per profile, or `null`), `yara` (rules loaded and what was scanned, or `null` when YARA is off) and `raw_error`. It also has `kind` (`url` or `site`; results stored before the site survey existed read as `url`). For a `site` job `final_url` is the homepage's `default` landing, `malicious_score` is the worst score of any load, `hops` is empty, and two more fields appear: `site` (the report: `site`, `entered`, `redirected_from`, `verdict`, `blocks`, `blocks_more`, `findings_more_total`, `external_scripts`, `checked`, `blocked_hosts`, `notes`) and `cleanup_url`.
+`/tasks` and `/tasks/{id}/results` return the same `result` object: `final_url`, `malicious_score`, `is_redirect_chain_detected`, `hops`, `artifacts`, `findings`, `decisive`, `variants` (each profile's landing, redirect count and own score, the requested one first), `cloaking` (landing per profile, or `null`), `yara` (rules loaded and what was scanned, or `null` when YARA is off) and `raw_error`. It also has `kind` (`url` or `site`; results stored before the site survey existed read as `url`). For a `site` job `final_url` is the homepage's `default` landing, `malicious_score` is the worst score of any load, `hops` is empty, and two more fields appear: `site` (the report: `site`, `entered`, `redirected_from`, `verdict`, `blocks`, `blocks_more`, `findings_more_total`, `external_scripts`, `checked`, `blocked_hosts`, `notes`, and `checkout`: the checkout test run, or `null` when it wasn't requested) and `cleanup_url`.
 
 ## Configuration
 

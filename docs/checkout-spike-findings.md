@@ -18,7 +18,13 @@ Visa debit number.
 ## Q1. What `/checkout/` does with an empty cart
 
 **Answer.** It depends on which page is the store's checkout page (`woocommerce_checkout_page_id`),
-not on block versus classic:
+not on block versus classic.
+
+> Note (2026-12-06, phase 2 Task 12): everything here uses `toggle.sh checkout block|classic`, which still repoints the page id.
+> The later `toggle.sh checkout classic-in-place` puts the classic checkout on `/checkout/` itself
+> (`docs/checkout-check-live.md`). These results don't apply to it.
+
+The answer by setting:
 
 - **The store's checkout page** answers `302` to `/cart/`. The cart says "Your cart is currently
   empty!" This holds for both kinds.
@@ -271,7 +277,9 @@ before the click: a GET beacon and a POST, both with the number. With the guard 
 
 **Where the skimmer renders.** The skimmer renders only where `is_checkout()` is true. After
 `toggle.sh checkout classic`, `/checkout/` (the block page, no longer the store's checkout) has no
-skimmer and sends nothing. `/checkout-classic/` fires.
+skimmer and sends nothing. `/checkout-classic/` fires. (This doesn't hold after the later
+`toggle.sh checkout classic-in-place`: there `/checkout/` holds the classic checkout, `is_checkout()` is true and the
+skimmer renders.)
 
 **Observed with** `skimmer_path.py`.
 

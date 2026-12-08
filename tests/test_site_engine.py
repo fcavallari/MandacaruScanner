@@ -175,3 +175,210 @@ async def test_site_scan_a_checkout_that_redirects_to_the_cart_is_still_the_chec
     # worded by where it landed: the cart, which was checked, never "your checkout page" alone
     assert checkout["checkout_state"] == "redirected"
     assert checkout["checkout_landing"] == default["landing"]
+
+
+# ---------- the checkout test run, with a fake engine (no browser) ----------
+
+WOO_10_8 = {"version": "10.8.0", "parts": [10, 8, 0], "source": "generator"}
+
+
+class _FakeEngine:
+    """Enough of MandacaruEngine for SiteScanner: browser sessions are counted, every load is a
+    hand-made result, and a load with a checkout driver plays the driver's part."""
+
+    def __init__(self, tmp_path, woocommerce=True, version=WOO_10_8, landing="https://shop.test/", run=None):
+        from mandacaru.src.intelligence.scorer import MandacaruScorer
+
+        self.task_id = "t"
+        self.scorer = MandacaruScorer()
+        self.yara_rules = None
+        self.tmp_path = str(tmp_path)
+        self.woocommerce, self.version, self.landing = woocommerce, version, landing
+        self.run = run  # None: the driver's run ends at once; "hang": it never returns
+        self.calls = []  # (url, profile, driver, browser, monotonic time)
+        self.sessions = []  # "open n" / "close n"
+        self.artifacts = self
+
+    def create_task_folder(self, task_id):
+        return self.tmp_path
+
+    def get_task_manifest(self, task_id):
+        return {"artifacts": []}
+
+    async def host_allowed(self, host):
+        return True
+
+    def browser_session(self):
+        from contextlib import asynccontextmanager
+
+        class Proxy:
+            blocked_hosts = []
+
+        @asynccontextmanager
+        async def session():
+            n = sum(1 for s in self.sessions if s.startswith("open"))
+            self.sessions.append("open {}".format(n))
+            try:
+                yield "browser {}".format(n), Proxy()
+            finally:
+                self.sessions.append("close {}".format(n))
+
+        return session()
+
+    async def _scan_in_context(self, browser, url, profile, task_folder, primary, options=None):
+        import asyncio
+        import time
+
+        from mandacaru.src.scanner.models import ScanResult
+
+        driver = options.checkout if options is not None else None
+        self.calls.append((url, profile, driver, browser, time.monotonic()))
+        final = self.landing if url.rstrip("/").endswith("shop.test") else url
+        result = ScanResult(target_url=url, final_url=final)
+        result.metadata = {"profile": profile, "main_status": 200, "served_bytes": 100, "links": [],
+                           "page_signals": {"title": "Shop"}, "challenge": False, "injections": [],
+                           "script_requests": [], "eval_stages": [], "woocommerce": self.woocommerce,
+                           "woocommerce_version": self.version}
+        if driver is not None:
+            if self.run == "hang":
+                await asyncio.sleep(3600)
+            driver.checkout_url = driver.root + "checkout/"
+            driver.record.update({"checkout_url": driver.checkout_url, "method": "stripe", "card_typed": True,
+                                  "clicked": True, "order_request_failed": True})
+            result.final_url = driver.checkout_url
+            result.metadata.update({"checkout": driver.record,
+                                    "checkout_requests": {"hits": [], "hits_more": 0, "requests": 4, "dropped": 0,
+                                                          "blocked_after_arm": 1},
+                                    "card_reads": {"reads": [], "dropped": 0, "unverifiable": None},
+                                    "checkout_scripts": [], "checkout_scripts_more": 0})
+        return result
+
+    def drivers(self):
+        return [c for c in self.calls if c[2] is not None]
+
+
+@pytest.mark.asyncio
+async def test_checkout_run_only_when_requested(tmp_path):
+    from mandacaru.src.scanner.site_engine import SiteScanner
+
+    engine = _FakeEngine(tmp_path)
+    out = await SiteScanner(engine).scan("https://shop.test/")
+    assert engine.drivers() == [] and engine.sessions == ["open 0", "close 0"]
+    assert out.report["checkout"] is None
+    assert [p["index"] for p in out.report["checked"]["pages"]] == [0, 1, 2]  # checkout page, then the probe
+
+    engine = _FakeEngine(tmp_path)
+    out = await SiteScanner(engine).scan("https://shop.test/", checkout=True, checkout_card="6011111111111117")
+    [(url, profile, driver, browser, _)] = engine.drivers()
+    assert (url, profile, browser) == ("https://shop.test/", "default", "browser 1")  # its own browser session
+    assert driver.card == "6011111111111117" and driver.store_host == "shop.test"
+    assert driver.survey_checkout_url == "https://shop.test/checkout/"
+    assert sorted(engine.sessions) == ["close 0", "close 1", "open 0", "open 1"]
+    section = out.report["checkout"]
+    assert (section["state"], section["version"], section["conditions"]["card_last4"]) == ("ran", WOO_10_8, "1117")
+    assert section["summary"] == "No card theft was seen under these conditions."
+    # the run is not a page: the checkout page and the probe keep their places, the probe last
+    pages = out.report["checked"]["pages"]
+    assert [p["index"] for p in pages] == [0, 1, 3] and pages[-1]["probe"] is True
+    assert out.report["verdict"]["verdict"] == "clean"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version, why", [({"version": "10.7.9", "parts": [10, 7, 9], "source": "generator"},
+                                           "Skipped: this check runs on WooCommerce 10.8 or later"),
+                                          (None, "Skipped: couldn't read the WooCommerce version")])
+async def test_checkout_run_skipped_old_version_never_touches_cart(tmp_path, version, why):
+    from mandacaru.src.scanner.site_engine import SiteScanner
+
+    engine = _FakeEngine(tmp_path, version=version)
+    out = await SiteScanner(engine).scan("https://shop.test/", checkout=True)
+    assert engine.drivers() == [] and engine.sessions == ["open 0", "close 0"]
+    section = out.report["checkout"]
+    assert (section["state"], section["reason"], section["version"], section["record"]) == ("skipped", why, version, None)
+    assert [p["index"] for p in out.report["checked"]["pages"]] == [0, 1, 2]
+
+
+@pytest.mark.asyncio
+async def test_checkout_run_not_woocommerce_never_touches_cart(tmp_path):
+    from mandacaru.src.scanner.site_engine import SiteScanner
+
+    engine = _FakeEngine(tmp_path, woocommerce=False)
+    out = await SiteScanner(engine).scan("https://shop.test/", checkout=True)
+    assert engine.drivers() == [] and engine.sessions == ["open 0", "close 0"]
+    assert (out.report["checkout"]["state"], out.report["checkout"]["reason"]) == ("not_woocommerce", None)
+    # a store whose homepage was sent to another site isn't checked out either
+    engine = _FakeEngine(tmp_path, landing="https://elsewhere.test/")
+    out = await SiteScanner(engine).scan("https://shop.test/", checkout=True)
+    assert engine.drivers() == [] and out.report["checkout"]["state"] == "not_woocommerce"
+
+
+@pytest.mark.asyncio
+async def test_checkout_run_starts_after_homepage_with_90s_deadline(tmp_path):
+    import time
+
+    from mandacaru.src.scanner.site_engine import SiteScanner
+
+    engine = _FakeEngine(tmp_path)
+    before = time.monotonic()
+    await SiteScanner(engine).scan("https://shop.test/", checkout=True)
+    after = time.monotonic()
+    profiles = [c[1] for c in engine.calls]
+    assert profiles[:4] == ["default", "mobile-ios", "googlebot", "search-clicker"]
+    assert engine.calls[4][2] is not None  # the run is first in line once the homepage is done
+    driver, started = engine.calls[4][2], engine.calls[4][4]
+    assert started >= max(c[4] for c in engine.calls[:4])
+    assert before + 90 <= driver.deadline <= after + 90
+
+    # never past the survey's own budget
+    engine = _FakeEngine(tmp_path)
+    before = time.monotonic()
+    await SiteScanner(engine, budget_s=30).scan("https://shop.test/", checkout=True)
+    after = time.monotonic()
+    driver = engine.drivers()[0][2]
+    assert before + 30 <= driver.deadline <= after + 30
+
+
+@pytest.mark.asyncio
+async def test_checkout_run_root_is_the_post_redirect_landing(tmp_path):
+    from mandacaru.src.scanner.site_engine import SiteScanner
+
+    engine = _FakeEngine(tmp_path, landing="https://shop.test:8443/")
+    await SiteScanner(engine).scan("http://shop.test/", checkout=True)
+    [(url, _, driver, _, _)] = engine.drivers()
+    assert driver.root == "https://shop.test:8443/" and url == "https://shop.test:8443/"
+
+
+@pytest.mark.asyncio
+async def test_checkout_run_root_drops_userinfo_and_keeps_the_landing_host(tmp_path):
+    """The landing is page-supplied: its userinfo never reaches the run's root. Its host (www twin
+    included) is kept, so the add-to-cart GET isn't redirected between apex and www."""
+    from mandacaru.src.scanner.site_engine import SiteScanner
+
+    engine = _FakeEngine(tmp_path, landing="https://user:pw@WWW.shop.test:8443/x")
+    await SiteScanner(engine).scan("https://shop.test/", checkout=True)
+    [(url, _, driver, _, _)] = engine.drivers()
+    assert driver.root == "https://www.shop.test:8443/" and url == driver.root
+
+
+@pytest.mark.asyncio
+async def test_checkout_run_does_not_start_on_a_landing_whose_port_does_not_parse(tmp_path):
+    from mandacaru.src.scanner.site_engine import SiteScanner
+
+    engine = _FakeEngine(tmp_path, landing="https://shop.test:99999/")
+    out = await SiteScanner(engine).scan("https://shop.test/", checkout=True)
+    assert engine.drivers() == [] and out.report["checkout"]["state"] == "not_finished"
+
+
+@pytest.mark.asyncio
+async def test_checkout_run_budget_cut_reports_not_finished_and_verdict_unchanged(tmp_path):
+    from mandacaru.src.scanner.site_engine import SiteScanner
+
+    engine = _FakeEngine(tmp_path, run="hang")
+    out = await SiteScanner(engine, budget_s=1.0, grace_s=0.2).scan("https://shop.test/", checkout=True)
+    assert len(engine.drivers()) == 1
+    assert sorted(engine.sessions) == ["close 0", "close 1", "open 0", "open 1"]  # the run's session was closed
+    section = out.report["checkout"]
+    assert (section["state"], section["record"], section["summary"]) == ("not_finished", None, None)
+    assert out.report["blocks"] == []
+    assert out.report["verdict"]["verdict"] == "clean"
+    assert out.report["checked"]["not_checked"] == 0

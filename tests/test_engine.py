@@ -740,6 +740,46 @@ async def test_egress_proxy_socks5(local_site):
         await proxy.stop()
 
 
+@pytest.mark.asyncio
+async def test_egress_proxy_refuse_all(local_site):
+    """The checkout gate's WebSocket stop: after refuse_all() no new connection opens, even to an
+    allowed host, and a tunnel opened before it still carries bytes."""
+    import struct
+    from urllib.parse import urlparse
+    from mandacaru.src.scanner.egress_proxy import EgressProxy
+
+    async def only_loopback_literal(host):
+        return host == "127.0.0.1"
+
+    async def connect(proxy_port, host, port):
+        r, w = await asyncio.open_connection("127.0.0.1", proxy_port)
+        w.write(b"\x05\x01\x00")
+        assert await r.readexactly(2) == b"\x05\x00"
+        w.write(b"\x05\x01\x00\x03" + bytes([len(host)]) + host.encode() + struct.pack("!H", port))
+        reply = await r.readexactly(10)
+        return reply[1], r, w
+
+    base, _hits = local_site
+    port = urlparse(base).port
+    proxy = EgressProxy(only_loopback_literal)
+    proxy_port = await proxy.start()
+    try:
+        rep, early_r, early_w = await connect(proxy_port, "127.0.0.1", port)
+        assert rep == 0x00
+        proxy.refuse_all()
+
+        rep, _r, w = await connect(proxy_port, "127.0.0.1", port)
+        assert rep == 0x02
+        w.close()
+        assert proxy.blocked_hosts == []  # a refusal, not a policy block
+
+        early_w.write(b"GET /via-proxy HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        assert (await early_r.read(12)).startswith(b"HTTP/1.")
+        early_w.close()
+    finally:
+        await proxy.stop()
+
+
 def _redirect_hops(result):
     from mandacaru.src.scanner.models import REDIRECT_MECHANISMS
 

@@ -21,6 +21,15 @@ _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
 _BAD_HOST_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 
 
+def host_of(url: Optional[str]) -> str:
+    """The URL's lower-case hostname without a trailing dot; '' when there is none or it doesn't
+    parse. How the site survey reads a host (the API reads the entered host the same way)."""
+    try:
+        return (urlsplit(url or "").hostname or "").rstrip(".")
+    except ValueError:
+        return ""
+
+
 def registrable_domain(host: str) -> str:
     """The registrable domain of ``host``, or '' for an IP, an empty host, or a host
     with no public suffix (such as ``localhost``)."""

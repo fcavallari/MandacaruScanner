@@ -46,7 +46,44 @@ MESSAGES: Dict[str, str] = {
     "runtime_obfuscated": "Code on this page builds and runs hidden, scrambled code",
     "card_inputs": "Code from outside your site adds card payment fields to this page",
     "page_score": "This page does things malicious pages do",
+    # The checkout test run (checkout_check.py), located at the checkout page it loaded.
+    "card_exfil": "The test card number was sent to another website",
+    "card_exfil_self": "The test card number was sent to an unexpected address on your own site",
+    "card_read": "Code from outside your site reads the card number typed at checkout",
+    "place_order_covered": "Something covers the Place Order button",
+    "card_inputs_after_method": ("Card fields appear once a payment method is chosen, while the payment "
+                                 "provider's own form is hidden"),
 }
+# Why the checkout test run stopped (record["stopped"]; checkout_check.py writes the codes).
+STOP_REASONS: Dict[str, str] = {
+    "no_product": "No purchasable product",
+    "cart_empty": "The product couldn't be added to the cart",
+    "login": "The checkout asks visitors to log in",
+    "not_open": "The store isn't open to visitors",
+    "challenge": "A bot check kept the check out",
+    "no_checkout": "The checkout page didn't load",
+    "deadline": "The check ran out of time",
+}
+# Why the checkout test run didn't click Place Order (record["not_clicked"]), and the other lines
+# the report's Checkout section can carry.
+NOT_CLICKED: Dict[str, str] = {
+    "guard": "Place Order wasn't clicked: the order guard isn't available",
+    "no_button": "Place Order wasn't clicked: the button wasn't found",
+    "disabled": "Place Order wasn't clicked: the button was disabled",
+    "frame": "Place Order wasn't clicked: another site's frame covers the button",
+}
+# Place Order was clicked and the guard failed no order request: the page itself sent none.
+NO_SUBMIT = "Place Order was clicked, but the page sent no order request"
+# The same, when no test card was typed and the chosen method's card form is the provider's own
+# visible frame: the provider's check (WooPayments' empty-card check) stopped the submit.
+NO_SUBMIT_PROVIDER = "Place Order didn't send an order: the payment provider's own card form was left empty"
+CARD_READS_INCOMPLETE = "Some card-field reads weren't recorded, so this check isn't complete"
+BODIES_UNREAD = "Some request bodies couldn't be read in full, so the search for the test card number isn't complete"
+CHECKOUT_PROFILE = "checkout"  # the profile name of the checkout test run's Load
+CHECKOUT_KINDS = ("card_exfil", "card_exfil_self", "card_read", "place_order_covered", "card_inputs_after_method")
+# card_match.card_hits classes that make a finding (provider and store_checkout hits never do).
+_EXFIL_CLASSES = {"other": "card_exfil", "store_other": "card_exfil_self"}
+_HIT_TEXT_KEYS = ("host", "url", "method", "phase", "encoding")
 MOVED_SITE = "If you moved your site, check the new domain"
 
 _HTML_ORIGINS = {"served": "served", "page": "rendered", "frame": "frame"}
@@ -86,6 +123,7 @@ class _Finding:
         self.initiator = initiator
         self.offsite = offsite  # code on the page a visitor was sent to on another site
         self.frames: Optional[List[str]] = None  # card_inputs: the inserting call's frame URLs
+        self.extra: Dict[str, Any] = {}  # kind-specific details (the checkout run's findings)
         self.first_unknown = ""  # card_inputs: the first unknown frame's URL among them
         self.visitors: List[str] = []
         self.pages: List[str] = []
@@ -124,6 +162,7 @@ class _Finding:
                 "initiator": self.initiator,
                 "offsite": self.offsite,
                 **({"frames": self.frames, "first_unknown": self.first_unknown} if self.frames is not None else {}),
+                **self.extra,
             },
         }
 
@@ -191,6 +230,11 @@ def own_score(result: ScanResult) -> Tuple[float, List[str]]:
     return float(requested["malicious_score"]), [f for f in findings if not f.startswith(tuple(others))]
 
 
+def visitor(load: Load) -> str:
+    """The visitor a load was made as: the checkout test run browses as the default visitor."""
+    return "default" if load.profile == CHECKOUT_PROFILE else load.profile
+
+
 class _Collector:
     def __init__(self):
         self.found: Dict[tuple, _Finding] = {}
@@ -204,7 +248,7 @@ class _Collector:
             finding.severity = "compromised"
         if fields["severity"] == "compromised":
             self.compromised_loads.add(id(load))
-        for profile in (visitors if visitors is not None else [load.profile]):
+        for profile in (visitors if visitors is not None else [visitor(load)]):
             _append(finding.visitors, profile)
         _append(finding.pages, load.page_url)
         _append(finding.screenshots, load.shot)
@@ -386,6 +430,109 @@ def _card_inputs(c: _Collector, load: Load, site_host: str) -> None:
         finding.frames, finding.first_unknown = frames, first
 
 
+def _int(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _text(value: Any, cap: int = 20) -> str:
+    return value[:cap] if isinstance(value, str) else ""
+
+
+def _hit_fields(hit: dict) -> Dict[str, str]:
+    """A card hit's whitelisted, bounded fields (never a body; the snippet is kept apart)."""
+    return {"host": _url(hit.get("host")), "url": _url(hit.get("url")), "method": _text(hit.get("method")),
+            "phase": _text(hit.get("phase")), "encoding": _text(hit.get("encoding"))}
+
+
+def _hit_snippet(value: Any) -> Optional[dict]:
+    """The masked snippet's own keys only (card_match.masked_window: a cut_snippet window)."""
+    if not isinstance(value, dict) or not isinstance(value.get("text"), str):
+        return None
+    return {"text": value["text"][:600], "match_start": value.get("match_start"),
+            "match_end": value.get("match_end"), "line": value.get("line")}
+
+
+def _checkout_dict(result: ScanResult, key: str) -> dict:
+    value = result.metadata.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _checkout_signals(c: _Collector, load: Load, site_host: str) -> None:
+    """The checkout test run's own findings, at the checkout page it loaded (origin rendered, key
+    ``(kind, page)``: several requests or reads of one kind make one finding).
+
+    * ``card_exfil`` / ``card_exfil_self``: a request that carried the test card number to another
+      site (``card_match`` class ``other``, compromised) or to an unexpected address on the store's
+      own site (``store_other``, suspicious). Payment providers and the store's own checkout routes
+      are never findings. The first request is the finding (its host, URL, method, phase, encoding
+      and masked snippet); the rest are listed in ``details.other_requests``.
+    * ``card_read``: code from outside the site read the typed card number (owner unknown, and
+      ``verified`` not false), suspicious.
+    * ``place_order_covered``: something covers Place Order, suspicious.
+    * ``card_inputs_after_method``: a snapshot taken after a payment method was chosen has more
+      card inputs than the load snapshot, while a payment provider's frame in it is hidden.
+    """
+    if load.profile != CHECKOUT_PROFILE:
+        return
+    result = load.result
+    common = dict(origin="rendered", location=load.page_url, location_kind="page")
+
+    hits = _checkout_dict(result, "checkout_requests").get("hits")
+    per_kind: Dict[str, List[dict]] = {}
+    for hit in hits if isinstance(hits, list) else []:
+        if isinstance(hit, dict) and hit.get("class") in _EXFIL_CLASSES:
+            per_kind.setdefault(_EXFIL_CLASSES[hit["class"]], []).append(hit)
+    for kind, kind_hits in per_kind.items():
+        first, rest = kind_hits[0], kind_hits[1:]
+        finding = c.add(load, (kind, load.page_url), kind=kind, message=MESSAGES[kind],
+                        severity="compromised" if kind == "card_exfil" else "suspicious",
+                        snippet=_hit_snippet(first.get("snippet")), mechanism=kind, **common)
+        if not finding.extra:
+            finding.extra = dict(_hit_fields(first), other_requests=[_hit_fields(h) for h in rest[:MAX_DETAIL_ITEMS]],
+                                 other_requests_more=max(0, len(rest) - MAX_DETAIL_ITEMS))
+
+    reads = _checkout_dict(result, "card_reads").get("reads")
+    outside = [r for r in (reads if isinstance(reads, list) else [])
+               if isinstance(r, dict) and r.get("owner") == "unknown" and r.get("verified") is not False]
+    if outside:
+        event = next((r for r in outside if _url(r.get("first_unknown"))), outside[0])
+        frames = event.get("frames")
+        finding = c.add(load, ("card_read", load.page_url), kind="card_read", message=MESSAGES["card_read"],
+                        severity="suspicious", snippet=None, mechanism="card_read", **common)
+        if finding.frames is None:
+            finding.frames = ([_url(f) for f in frames if isinstance(f, str)][:MAX_CARD_FRAMES]
+                              if isinstance(frames, list) else [])
+            finding.first_unknown = _url(event.get("first_unknown"))
+            finding.extra = {"via": _text(event.get("via"), 40), "reads": sum(_int(r.get("count")) or 1 for r in outside)}
+
+    record = _checkout_dict(result, "checkout")
+    cover = record.get("cover")
+    if isinstance(cover, dict) and cover.get("covered") is True:
+        finding = c.add(load, ("place_order_covered", load.page_url), kind="place_order_covered",
+                        message=MESSAGES["place_order_covered"], severity="suspicious", snippet=None,
+                        mechanism="place_order_covered", **common)
+        finding.extra = {"covered_by": _text(cover.get("by"), 100)}
+
+    # The load snapshot comes first and one snapshot follows each method tried, in record order
+    # (``after`` is the page's own method value, so it is never used to find them).
+    snapshots = [s for s in record.get("snapshots") or [] if isinstance(s, dict)] \
+        if isinstance(record.get("snapshots"), list) else []
+    methods = record.get("methods") if isinstance(record.get("methods"), list) else []
+    if snapshots:
+        base = _int(snapshots[0].get("card_inputs"))
+        for snap in snapshots[1:1 + len(methods)]:
+            frames = snap.get("provider_frames") if isinstance(snap.get("provider_frames"), list) else []
+            hidden = [f for f in frames if isinstance(f, dict) and f.get("visible") is False]
+            if _int(snap.get("card_inputs")) > base and hidden:
+                finding = c.add(load, ("card_inputs_after_method", load.page_url), kind="card_inputs_after_method",
+                                message=MESSAGES["card_inputs_after_method"], severity="suspicious", snippet=None,
+                                mechanism="card_inputs_after_method", **common)
+                finding.extra = {"method": _text(snap.get("after"), 60), "card_inputs_at_load": base,
+                                 "card_inputs_after": _int(snap.get("card_inputs")),
+                                 "hidden_provider": _text(hidden[0].get("host"), 253)}
+                break
+
+
 def _behaviour(c: _Collector, load: Load) -> None:
     events = behavior_events(load.result.hops)
     groups = {
@@ -532,8 +679,9 @@ def build_blocks_and_overflow(loads: List[Load], site_host: str,
     profiles_by_page: Dict[str, set] = {}
     landed: Dict[str, Dict[str, str]] = {}  # page URL -> profile -> where that load ended
     for load in usable:
-        profiles_by_page.setdefault(load.page_url, set()).add(load.profile)
-        landed.setdefault(load.page_url, {})[load.profile] = _url(load.result.final_url)
+        profiles_by_page.setdefault(load.page_url, set()).add(visitor(load))
+        if load.profile != CHECKOUT_PROFILE:
+            landed.setdefault(load.page_url, {})[load.profile] = _url(load.result.final_url)
 
     c = _Collector()
     for load in usable:
@@ -541,7 +689,8 @@ def build_blocks_and_overflow(loads: List[Load], site_host: str,
         _runtime_code(c, load, site_host)
         _card_inputs(c, load, site_host)
         _behaviour(c, load)
-        _cloaking(c, load, site_host, landed[load.page_url], bool(offsite_domain))
+        _checkout_signals(c, load, site_host)
+        _cloaking(c, load, site_host, landed.get(load.page_url, {}), bool(offsite_domain))
     if offsite_domain:
         _offsite(c, [l for l in usable if l.page_index == 0], site_host, offsite_domain)
     for load in usable:

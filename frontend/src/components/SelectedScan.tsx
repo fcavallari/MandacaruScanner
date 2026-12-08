@@ -99,7 +99,19 @@ function LandingShot({ taskId, shot, host }: { taskId: string; shot: ArtifactEnt
   );
 }
 
-export default function SelectedScan({ task, phase, onRetry, now = Date.now() }: { task: TaskState | null; phase: 'loading' | 'ready' | 'error'; onRetry?: () => void; now?: number }) {
+export default function SelectedScan({
+  task,
+  phase,
+  onRetry,
+  now = Date.now(),
+  jobDate,
+}: {
+  task: TaskState | null;
+  phase: 'loading' | 'ready' | 'error';
+  onRetry?: () => void;
+  now?: number;
+  jobDate?: (id: string) => string | null | undefined;
+}) {
   const artifacts = task?.result?.artifacts?.artifacts ?? [];
   const shot = pickShot(artifacts);
   // per-profile shots are linked from the Profiles table instead
@@ -157,7 +169,7 @@ export default function SelectedScan({ task, phase, onRetry, now = Date.now() }:
         </div>
       ) : task.kind === 'site' ? (
         <>
-          {task.result ? <SiteReport taskId={task.task_id} result={task.result} /> : <p className="text-[14px] text-muted m-0">This site survey has no report.</p>}
+          {task.result ? <SiteReport taskId={task.task_id} result={task.result} jobDate={jobDate} /> : <p className="text-[14px] text-muted m-0">This site survey has no report.</p>}
           <p className="font-mono text-[12px] text-faint m-0 mt-auto pt-2 border-t border-rule">
             site survey {task.task_id.slice(0, 8)} · {relativeTime(task.created_at, now)}
           </p>

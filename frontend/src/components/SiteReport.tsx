@@ -14,6 +14,7 @@ import type {
 } from '../lib/api';
 import { artifactUrl } from '../lib/api';
 import { profileLabel } from '../lib/format';
+import CheckoutSection from './CheckoutSection';
 
 /**
  * The site survey report, layout A (spec §6): grouped by where the code lives.
@@ -628,7 +629,8 @@ function ChallengeAlert({ data }: { data: SiteChallenge }) {
   );
 }
 
-export default function SiteReport({ taskId, result }: { taskId: string; result: ScanResultData }) {
+/** `jobDate` gives the creation time of a job the page already holds (the checkout section's earlier run). */
+export default function SiteReport({ taskId, result, jobDate }: { taskId: string; result: ScanResultData; jobDate?: (id: string) => string | null | undefined }) {
   const report = result.site;
   if (!report) {
     return <p className="text-[14px] text-muted m-0">This site survey has no report.</p>;
@@ -700,10 +702,15 @@ export default function SiteReport({ taskId, result }: { taskId: string; result:
         </div>
       ) : null}
 
-      {/* 4. external scripts */}
+      {/* 4. the checkout test run, when it was asked for (reports from before it existed have no key) */}
+      {report.checkout != null ? (
+        <CheckoutSection checkout={report.checkout} comparedDate={report.checkout.compared_with ? jobDate?.(report.checkout.compared_with) : null} />
+      ) : null}
+
+      {/* 5. external scripts */}
       {external}
 
-      {/* 5. what was checked */}
+      {/* 6. what was checked */}
       {v.verdict === 'clean' ? null : checked}
     </div>
   );

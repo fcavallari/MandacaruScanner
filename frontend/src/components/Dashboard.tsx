@@ -117,9 +117,9 @@ export default function Dashboard() {
   };
 
   /** Same contract for a site survey; polling and the list treat it like any other job. */
-  const handleSiteScan = async (site: string): Promise<string | null> => {
+  const handleSiteScan = async (site: string, checkout: boolean): Promise<string | null> => {
     try {
-      const taskId = await startSiteScan(site);
+      const taskId = await startSiteScan(site, checkout);
       setTasks((prev) => ({ ...prev, [taskId]: { task_id: taskId, status: 'queued', kind: 'site', target_url: site, profile: 'default' } }));
       setSelectedId(taskId);
       return null;
@@ -259,7 +259,7 @@ export default function Dashboard() {
           picks it); sums to the canvas. Intel's aggregates and the totals run full width beneath. */}
       <div className="mt-6 grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
         <div className="xl:col-span-8 min-w-0">
-          <SelectedScan task={selected} phase={phase} onRetry={retry} now={now} />
+          <SelectedScan task={selected} phase={phase} onRetry={retry} now={now} jobDate={(id) => tasks[id]?.created_at} />
         </div>
         <div className="xl:col-span-4 min-w-0">
           <ScanList tasks={ordered} selectedId={selected?.task_id ?? null} onSelect={selectProbe} phase={phase} onRetry={retry} now={now} />
