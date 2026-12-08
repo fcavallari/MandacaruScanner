@@ -95,7 +95,7 @@ def test_version_from_core_asset_only_not_extensions():
 def test_generator_wins_over_assets_and_lowest_reading_wins_within_a_source():
     from mandacaru.src.scanner.woo import woocommerce_version
 
-    asset = '<script src="/wp-content/plugins/woocommerce/assets/js/a.js?ver={}"></script>'
+    asset = '<script src="/wp-content/plugins/woocommerce/assets/js/frontend/a.js?ver={}"></script>'
     generator = '<meta name="generator" content="WooCommerce {}" />'
     # A generator tag beats a core asset of another version, in either order.
     page = generator.format("10.8.2") + asset.format("9.0.0")
@@ -107,6 +107,90 @@ def test_generator_wins_over_assets_and_lowest_reading_wins_within_a_source():
     # Two generator tags: the lowest wins (a numeric comparison, not a string one).
     assert woocommerce_version(generator.format("10.10.0") + generator.format("10.9.1")) == {
         "version": "10.9.1", "parts": [10, 9, 1], "source": "generator"}
+
+
+def test_a_bundled_library_with_a_bare_version_is_not_the_plugins_version():
+    """WooCommerce registers some bundled libraries under their own version with no ``-wc.`` suffix
+    (``accounting.min.js?ver=0.4.2``); read as the plugin's, the lowest-reading rule made a current
+    store look ancient (jumpbasketball.ca, wheelbase.co.uk, wyrmwoodgaming.com, 2026-12-08)."""
+    from mandacaru.src.scanner.woo import woocommerce_version
+
+    core = "https://shop.com/wp-content/plugins/woocommerce/assets/"
+    html = ('<script src="{0}js/accounting/accounting.min.js?ver=0.4.2"></script>'
+            '<script src="{0}js/jquery-blockui/jquery.blockUI.min.js?ver=2.7.0-wc.11.3.1"></script>'
+            '<script src="{0}js/frontend/woocommerce.min.js?ver=11.3.1"></script>'
+            "<link rel='stylesheet' href='{0}css/woocommerce.css?ver=11.3.1' />").format(core)
+    assert woocommerce_version(html) == {"version": "11.3.1", "parts": [11, 3, 1], "source": "asset"}
+    # Only WooCommerce's own scripts and stylesheets state its version.
+    only_library = '<script src="{}js/accounting/accounting.min.js?ver=0.4.2"></script>'.format(core)
+    assert woocommerce_version(only_library) is None
+    stylesheet = "<link rel='stylesheet' href='{}css/woocommerce-layout.css?ver=10.9.4' />".format(core)
+    assert woocommerce_version(stylesheet) == {"version": "10.9.4", "parts": [10, 9, 4], "source": "asset"}
+    # A directory outside the two can't be reached by walking back up from inside one.
+    dotted = '<script src="{}css/../js/accounting/accounting.min.js?ver=0.4.2"></script>'.format(core)
+    assert woocommerce_version(dotted) is None
+
+
+_CDN = '<script id="wc-jquery-blockui-js" src="https://c0.wp.com/p/woocommerce/{}/assets/js/{}"></script>'
+
+
+def test_version_from_jetpack_cdn_path():
+    """Jetpack's asset CDN serves core files from ``c0.wp.com/p/woocommerce/<version>/``, with no
+    ``ver=`` query, and such hosts often drop the generator tag (wholyme.com, 2026-12-08)."""
+    from mandacaru.src.scanner.woo import woocommerce_version
+
+    html = (_CDN.format("11.3.1", "jquery-blockui/jquery.blockUI.min.js")
+            + _CDN.format("11.3.1", "frontend/woocommerce.min.js")
+            # block assets stay on the store, with a content hash for a version
+            + '<script src="https://shop.com/wp-content/plugins/woocommerce/assets/client/blocks/'
+              'woocommerce/mini-cart.js?ver=2812becc5ece345551d2"></script>')
+    assert woocommerce_version(html) == {"version": "11.3.1", "parts": [11, 3, 1], "source": "cdn"}
+    protocol_relative = "<link rel='stylesheet' href='//c0.wp.com/p/woocommerce/10.8/assets/css/woocommerce.css' />"
+    assert woocommerce_version(protocol_relative) == {"version": "10.8", "parts": [10, 8, 0], "source": "cdn"}
+
+
+def test_version_from_a_cdn_path_an_optimizer_mirrored():
+    """NitroPack serves its own copy and keeps the CDN's host and path in the URL
+    (myhousesportsgear.com, 2026-12-08)."""
+    from mandacaru.src.scanner.woo import woocommerce_version
+
+    html = ('<script src="https://cdn-abc.nitrocdn.com/XyZ/assets/static/optimized/rev-cd82ad8/c0.wp.com/p/'
+            'woocommerce/11.3.1/assets/js/frontend/nitro-min-woocommerce.min.js"></script>')
+    assert woocommerce_version(html) == {"version": "11.3.1", "parts": [11, 3, 1], "source": "cdn"}
+
+
+def test_generator_wins_over_cdn_and_lowest_wins_across_cdn_and_asset():
+    from mandacaru.src.scanner.woo import woocommerce_version
+
+    asset = '<script src="/wp-content/plugins/woocommerce/assets/js/frontend/a.js?ver={}"></script>'
+    generator = '<meta name="generator" content="WooCommerce 10.8.2" />'
+    cdn = _CDN.format("{}", "frontend/woocommerce.min.js")
+    assert woocommerce_version(cdn.format("9.0.0") + generator)["source"] == "generator"
+    # The CDN path and a core asset's ``ver=`` are the same kind of statement: the lowest wins.
+    assert woocommerce_version(cdn.format("11.3.1") + asset.format("10.7.1")) == {
+        "version": "10.7.1", "parts": [10, 7, 1], "source": "asset"}
+    assert woocommerce_version(asset.format("11.3.1") + cdn.format("10.7.1") + cdn.format("10.9.0")) == {
+        "version": "10.7.1", "parts": [10, 7, 1], "source": "cdn"}
+
+
+@pytest.mark.parametrize("html", [
+    '<script src="https://c0.wp.com/p/woocommerce-payments/11.3.1/dist/checkout.js"></script>',
+    '<script src="https://c0.wp.com/p/jetpack/15.2/_inc/build/x.js"></script>',
+    '<script src="https://c0.wp.com/c/6.9.1/wp-includes/js/jquery/jquery.min.js"></script>',
+    '<script src="https://c0.wp.com/p/woocommerce/11.3.1-rc.1/assets/js/a.js"></script>',
+    '<script src="https://c0.wp.com/p/woocommerce/11.3.1.2/assets/js/a.js"></script>',
+    '<script src="https://c0.wp.com/p/woocommerce/11/assets/js/a.js"></script>',
+    '<script src="https://c0.wp.com/p/woocommerce/trunk/assets/js/a.js"></script>',
+    '<script src="https://evil-c0.wp.com.example/p/woocommerce/11.3.1/a.js"></script>',
+    '<script src="https://xc0.wp.com/p/woocommerce/11.3.1/a.js"></script>',
+    '<script src="https://c0.wp.com/x/p/woocommerce/11.3.1/a.js"></script>',
+    '<p>see c0.wp.com/p/woocommerce/11.3.1/ for the files</p>',
+], ids=["extension", "jetpack", "core", "rc", "four-parts", "one-part", "trunk", "other-host", "host-suffix",
+        "not-at-root", "prose"])
+def test_no_version_read_from_other_cdn_paths(html):
+    from mandacaru.src.scanner.woo import woocommerce_version
+
+    assert woocommerce_version(html) is None
 
 
 def test_two_part_version_has_three_parts():
@@ -126,8 +210,8 @@ def test_two_part_version_has_three_parts():
     '<meta name="generator" content="WooCommerce 10.8.2.1" />',
     '<meta name="generator" content="WooCommerce 100000.8.2" />',
     "<p>WooCommerce 10.8.2 is out</p>",
-    '<script src="/wp-content/plugins/woocommerce/assets/js/a.js?ver=wc-10.8.2"></script>',
-    '<script src="/wp-content/plugins/woocommerce/assets/js/a.js"></script>',
+    '<script src="/wp-content/plugins/woocommerce/assets/js/frontend/a.js?ver=wc-10.8.2"></script>',
+    '<script src="/wp-content/plugins/woocommerce/assets/js/frontend/a.js"></script>',
     '<script src="/themes/x/woocommerce/a.js?ver=10.8.2"></script>',
     # a bundled library carries its own version, with the Woo version after "-wc."
     '<script src="/wp-content/plugins/woocommerce/assets/js/jquery-blockui/jquery.blockUI.min.js?ver=2.7.0-wc.10.8.2"></script>',
@@ -270,7 +354,7 @@ def test_cart_item_count():
 def test_generator_reading_needs_the_content_to_end_at_the_version(content):
     from mandacaru.src.scanner.woo import woocommerce_version
 
-    asset = '<script src="/wp-content/plugins/woocommerce/assets/js/a.js?ver=10.7.0"></script>'
+    asset = '<script src="/wp-content/plugins/woocommerce/assets/js/frontend/a.js?ver=10.7.0"></script>'
     for tag in ('<meta property="og:description" content="{}">', "<meta property='og:description' content='{}'>"):
         found = woocommerce_version(tag.format(content) + asset)
         assert found == {"version": "10.7.0", "parts": [10, 7, 0], "source": "asset"}

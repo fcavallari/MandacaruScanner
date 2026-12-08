@@ -299,6 +299,34 @@ async def test_checkout_run_skipped_old_version_never_touches_cart(tmp_path, ver
 
 
 @pytest.mark.asyncio
+async def test_a_refused_homepage_is_not_called_not_woocommerce_or_clean(tmp_path):
+    """The host answers every visitor but the iPhone with a 403 block page (four stores on the live
+    instance, 2026-12-08): the report says the site refused the scanner, not that it isn't a store."""
+    from mandacaru.src.scanner.site_engine import SiteScanner
+
+    engine = _FakeEngine(tmp_path)
+    load = engine._scan_in_context
+
+    async def refusing(browser, url, profile, task_folder, primary, options=None):
+        result = await load(browser, url, profile, task_folder, primary, options)
+        if profile != "mobile-ios":
+            result.metadata.update({"main_status": 403, "woocommerce": False, "woocommerce_version": None})
+        return result
+
+    engine._scan_in_context = refusing
+    out = await SiteScanner(engine).scan("https://shop.test/", checkout=True)
+    assert engine.drivers() == []
+    assert out.report["checkout"]["state"] == "not_finished"
+    assert (out.report["verdict"]["verdict"], out.report["verdict"]["summary"]) == (
+        "couldnt_check", "This site refused our scanner")
+    home = {l["profile"]: (l["state"], l["reason"]) for l in out.report["checked"]["pages"][0]["loads"]}
+    assert home["default"] == ("not_checked", "refused") and home["mobile-ios"] == ("checked", None)
+    # Other pages answering 403 keep their state: only the homepage's status is read this way.
+    later = [l for page in out.report["checked"]["pages"][1:] for l in page["loads"] if l["profile"] == "default"]
+    assert later and all(l["state"] == "checked" for l in later)
+
+
+@pytest.mark.asyncio
 async def test_checkout_run_not_woocommerce_never_touches_cart(tmp_path):
     from mandacaru.src.scanner.site_engine import SiteScanner
 

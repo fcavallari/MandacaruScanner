@@ -272,7 +272,7 @@ class SiteScanner:
             landing_host = _host(landing)
             site_host, offsite_domain = resolve_site_host(
                 entered_host, "http://{}/".format(_netloc(landing_host, None)) if landing_host else "")
-            states = [classify_load(result, error) for result, error, _ in home]
+            states = [classify_load(result, error, homepage=True) for result, error, _ in home]
 
             # Links come from the first homepage landing that stayed on the site.
             links = None  # type: Optional[List[str]]
@@ -344,7 +344,7 @@ class SiteScanner:
                     result.metadata["blocked_hosts"] = own_blocked
                     blocked += own_blocked
                 engine.scorer.score(result, site_host=site_host)
-            state, reason = classify_load(result, error)
+            state, reason = classify_load(result, error, homepage=index == 0)
             loads.append(Load(page_index=index, page_url=url, profile=profile, state=state,
                               reason=reason, result=result, shot=shot))
         if run_outcome is not None:

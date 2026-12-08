@@ -40,6 +40,7 @@ LABELS = {
 # The couldn't-check summary says why the homepage wasn't checked (spec §5.5).
 COULDNT_CHECK = {
     "challenge": "This site showed our scanner a bot check",
+    "refused": "This site refused our scanner",
     "budget": "We ran out of time before the homepage loaded",
     "timeout": "The homepage took too long to load",
     None: "We couldn't reach this site",  # load_failed, or no homepage load at all
@@ -83,13 +84,29 @@ def _hostname(url: Any) -> str:
         return ""
 
 
-def classify_load(result: Optional[ScanResult], error: Optional[str]) -> Tuple[str, Optional[str]]:
-    """The state of one (page, profile) load and, when it wasn't checked, why (spec §5.5)."""
+def refused_status(status: Any) -> bool:
+    """The main document's status says the server turned the visitor away or failed: 401, 403,
+    407, 418, 429, 451 or any 5xx. Not 404 or 410, which are the site's own answer."""
+    return (isinstance(status, int) and not isinstance(status, bool)
+            and (status in (401, 403, 407, 418, 429, 451) or 500 <= status <= 599))
+
+
+def classify_load(result: Optional[ScanResult], error: Optional[str],
+                  homepage: bool = False) -> Tuple[str, Optional[str]]:
+    """The state of one (page, profile) load and, when it wasn't checked, why (spec §5.5).
+
+    ``homepage``: a homepage load answered with a ``refused_status`` is ``not_checked: refused``.
+    That page is a firewall's or the server's, not the site's (a bare "403 Forbidden", Wordfence's
+    503, "Country Blocked"), and no list of bot-check vendors keeps up with them; read as checked
+    it made the survey Clean and the store "not WooCommerce". Other pages keep their state: a
+    linked page may be private, and the 404 probe and the checkout page have their own wording."""
     if error or result is None:
         return "not_checked", (error if error in ("budget", "timeout") else "load_failed")
     metadata = result.metadata
     if metadata.get("challenge"):
         return "not_checked", "challenge"
+    if homepage and refused_status(metadata.get("main_status")):
+        return "not_checked", "refused"
     if metadata.get("navigation_failed"):
         return "not_checked", "load_failed"
     if "Timeout" in str(metadata.get("raw_error") or ""):
