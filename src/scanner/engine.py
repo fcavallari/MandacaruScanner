@@ -462,7 +462,8 @@ class MandacaruEngine:
                 if not await driver.prepare(ctx):
                     prepare_only = True
                     return result  # the finally closes the context; nothing was navigated
-                gate = CheckoutGate(browser, ctx, self.host_allowed, proxy=self.session_proxies.get(browser))
+                gate = CheckoutGate(browser, ctx, self.host_allowed, proxy=self.session_proxies.get(browser),
+                                    card=driver.card)
                 await gate.prepare()  # browser-wide Fetch, before the context has a page
             page = await ctx.new_page()
             behavior.watch(page)

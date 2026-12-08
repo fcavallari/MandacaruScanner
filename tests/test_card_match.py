@@ -159,6 +159,26 @@ def test_find_card_is_linear_on_a_64k_body():
     ("https://shop.test/wp-content/uploads/x.php?wc-ajax=update_order_review", "shop.test", "store_other"),
     ("https://shop.test/wp-includes/x.php?rest_route=/wc/store/v1/checkout", "shop.test", "store_other"),
     ("https://shop.test/x.PHP?wc-ajax=checkout", "shop.test", "store_other"),
+    # the dot check reads the path as the server does, percent-decoded
+    ("https://shop.test/wp-content/uploads/x%2Ephp?wc-ajax=checkout", "shop.test", "store_other"),
+    ("https://shop.test/wp-content/uploads/x%2ephp?rest_route=/wc/store/v1/checkout", "shop.test", "store_other"),
+    ("https://shop.test/wp-content/uploads/x%252Ephp?wc-ajax=checkout", "shop.test", "store_other"),
+    # PATH_INFO: a file before wp-json runs that file, not WordPress's REST API
+    ("https://shop.test/x.php/wp-json/wc/store/v1/checkout", "shop.test", "store_other"),
+    ("https://shop.test/wp-content/uploads/x%2Ephp/wp-json/wc/store/v1/checkout", "shop.test", "store_other"),
+    ("https://shop.test/index.php/wp-json/wc/store/v1/checkout", "shop.test", "store_checkout"),
+    # an encoded ../ a server normalises after decoding: the browser leaves it, nginx runs x.php
+    ("https://shop.test/wp-json/wc/store/v1/cart/..%2F..%2F..%2F..%2F..%2Fwp-content/uploads/x.php",
+     "shop.test", "store_other"),
+    ("https://shop.test/wp-json/wc/store/v1/cart/%2e%2e/%2e%2e/%2e%2e/%2e%2e/%2e%2e/up/x", "shop.test", "store_other"),
+    ("https://shop.test/wp-json/wc/store/v1/cart/..%5C..%5Cx", "shop.test", "store_other"),
+    ("https://shop.test/?rest_route=/wc/store/v1/cart/../../../x", "shop.test", "store_other"),
+    # WordPress's own folders never serve the routes, not even through an index.php in them
+    ("https://shop.test/wp-content/uploads/index.php?wc-ajax=checkout", "shop.test", "store_other"),
+    ("https://shop.test/wp-content/uploads/d/?wc-ajax=checkout", "shop.test", "store_other"),
+    ("https://shop.test/wp-content/uploads/index.php/wp-json/wc/store/v1/checkout", "shop.test", "store_other"),
+    ("https://shop.test/WP-Includes/?rest_route=/wc/store/v1/checkout", "shop.test", "store_other"),
+    ("https://shop.test/shop/wp-admin/?wc-ajax=checkout", "shop.test", "store_other"),
     ("https://shop.test/shop/?wc-ajax=checkout", "shop.test", "store_checkout"),   # a subdirectory install
     ("https://shop.test/index.php?wc-ajax=checkout", "shop.test", "store_checkout"),
     ("https://shop.test/index.php/?rest_route=/wc/store/v1/batch", "shop.test", "store_checkout"),

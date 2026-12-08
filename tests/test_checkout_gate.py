@@ -154,6 +154,59 @@ async def test_gate_counts_bodies_it_could_not_read():
     assert [m for m, _p in session.sent] == ["Fetch.continueRequest"] * 4  # still settled as before
 
 
+@pytest.mark.asyncio
+async def test_gate_finds_the_card_past_the_kept_bytes():
+    """A skimmer pads its POST past MAX_BODY_BYTES and puts the card at the end: the gate searches
+    the whole body before keeping MAX_BODY_BYTES of it, so card_hits still finds the number."""
+    from mandacaru.src.scanner.card_match import card_hits
+    from mandacaru.src.scanner.checkout_gate import MAX_BODY_BYTES, CheckoutGate
+
+    card = "5555555555554444"
+    padded = b"pad=" + b"x" * (MAX_BODY_BYTES * 2) + b"&cc=" + card.encode()
+    gate = CheckoutGate(None, None, allow_loopback, card=card)
+    session = FakeSession()
+    await gate._judge(session, "page", _paused("1", "POST", "http://evil.example.test/c", hasPostData=True,
+                                                postData=padded.decode()))
+    await gate._judge(session, "page", _paused("2", "POST", "http://evil.example.test/d", hasPostData=True,
+                                                postDataEntries=[{"bytes": base64.b64encode(padded).decode()}]))
+    await gate._judge(session, "page", _paused("3", "POST", "http://evil.example.test/e", hasPostData=True,
+                                                postData="pad=" + "y" * (MAX_BODY_BYTES * 2)))  # no card in it
+    assert all(len(r.body) <= MAX_BODY_BYTES for r in gate.requests)
+    hits, more = card_hits(gate.requests, card, "127.0.0.1")
+    assert [h["url"] for h in hits] == ["http://evil.example.test/c", "http://evil.example.test/d"]
+    assert hits[0]["class"] == "other" and card not in str(hits) and more == 0
+    assert gate.bodies_unread == 0  # every byte was searched
+
+
+@pytest.mark.asyncio
+async def test_gate_counts_bodies_it_cut_unsearched():
+    """A body the gate keeps only part of without having searched the rest (no card given, or a
+    body past the search cap) and a partly-inline body are counted as unread."""
+    from mandacaru.src.scanner import checkout_gate
+    from mandacaru.src.scanner.checkout_gate import MAX_BODY_BYTES, CheckoutGate
+
+    big = "x" * (MAX_BODY_BYTES + 10)
+    gate = CheckoutGate(None, None, allow_loopback)  # no card: the cut part was never searched
+    session = FakeSession()
+    await gate._judge(session, "page", _paused("1", "POST", "http://127.0.0.1/a", hasPostData=True, postData=big))
+    await gate._judge(session, "page", _paused("2", "POST", "http://127.0.0.1/b", hasPostData=True,
+                                                postDataEntries=[{"bytes": base64.b64encode(b"cc=1").decode()},
+                                                                 {}]))  # a file-backed second part
+    assert [r.body_unread for r in gate.requests] == [True, True]
+    assert gate.requests[1].body == b"cc=1"
+    assert gate.bodies_unread == 2
+
+    carded = CheckoutGate(None, None, allow_loopback, card="5555555555554444")
+    orig = checkout_gate.MAX_SCAN_BODY_BYTES
+    checkout_gate.MAX_SCAN_BODY_BYTES = MAX_BODY_BYTES * 2
+    try:
+        await carded._judge(session, "page", _paused("3", "POST", "http://127.0.0.1/c", hasPostData=True,
+                                                     postData="x" * (MAX_BODY_BYTES * 3)))
+    finally:
+        checkout_gate.MAX_SCAN_BODY_BYTES = orig
+    assert carded.requests[0].body_unread is True and carded.bodies_unread == 1
+
+
 class FakeBrowserSession(FakeSession):
     """Answers Target.getTargetInfo from `targets`; any other id is "No target with given id found"."""
 

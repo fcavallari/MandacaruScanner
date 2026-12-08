@@ -11,7 +11,7 @@ or grouped). A number sent through anything else (XOR, a cipher, per-digit escap
 import base64
 import hashlib
 from typing import Dict, List, Optional, Sequence, Tuple
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from .code_origin import PAYMENT_PROVIDERS, _owner_key
 from .site_identity import on_site
@@ -196,24 +196,66 @@ def _exempt_route(route: str) -> bool:
     return route in _EXEMPT_ROUTES or route.startswith(_EXEMPT_ROUTE_TREE)
 
 
+# WordPress's own folders: no store route is served from under them, not even by an index.php there.
+_WP_DIRS = frozenset({"wp-content", "wp-includes", "wp-admin"})
+
+
+def _decoded(path: str) -> str:
+    """``path`` percent-decoded until it stops changing (at most 4 rounds), as a server or a
+    rewrite in front of PHP may read it; still encoded after that, ``""``."""
+    for _ in range(4):
+        decoded = unquote(path)
+        if decoded == path:
+            return path
+        path = decoded
+    return "" if unquote(path) != path else path
+
+
+def _traverses(segments: List[str]) -> bool:
+    """A ``.`` or ``..`` segment or a backslash: a server may normalise the path to another file."""
+    return any(segment in (".", "..") or "\\" in segment for segment in segments)
+
+
+def _off_front_controller(segments: List[str]) -> bool:
+    """A segment names a file other than WordPress's ``index.php`` (it has a ``.``) or is one of
+    WordPress's own folders."""
+    return any(("." in segment and segment.lower() != "index.php") or segment.lower() in _WP_DIRS
+               for segment in segments)
+
+
 def _is_store_route(path: str, query: str) -> bool:
     """The path or query names one of the exempt store routes. Segments are matched whole
-    (``/wc/store/v1/checkoutX`` is not the checkout) and ``rest_route`` is read URL-decoded."""
-    segments = path.split("/")
+    (``/wc/store/v1/checkoutX`` is not the checkout) and ``rest_route`` is read URL-decoded.
+
+    Only WordPress's front controller serves them (the root, a subdirectory install, or
+    index.php, as wc_ajax_url and rest_url build them): never another file, such as a skimmer's
+    own /wp-content/uploads/x.php?wc-ajax=checkout drop or its PATH_INFO
+    (/x.php/wp-json/wc/store/v1/checkout), nor anything under wp-content, wp-includes or wp-admin
+    (an index.php or a directory index there). The path is read percent-decoded, as the server
+    reads it (x%2Ephp is x.php), and one with a ``.``/``..`` segment or a backslash
+    (``/wp-json/wc/store/v1/cart/..%2F..%2Fx.php``, which nginx normalises) is never exempt.
+
+    The exemption isn't tied to the store root's own path: the survey's root is the domain's, a
+    subdirectory install serves the routes under its own directory, and another application's
+    index.php elsewhere on the host still reads as the front controller."""
+    decoded = _decoded(path)
+    segments = decoded.split("/")
+    if not decoded or _traverses(segments):
+        return False
     if "wp-json" in segments:  # also a WordPress install in a subdirectory
-        rest = "/" + "/".join(segments[segments.index("wp-json") + 1:])
-        if _exempt_route(rest):
+        at = segments.index("wp-json")
+        if _exempt_route("/" + "/".join(segments[at + 1:])) and not _off_front_controller(segments[:at]):
             return True
-    # The query forms only on WordPress's front controller (the root, a subdirectory install, or
-    # index.php), as wc_ajax_url and rest_url build them: never on another file, such as a
-    # skimmer's own /wp-content/uploads/x.php?wc-ajax=checkout drop.
-    if any("." in segment and segment.lower() != "index.php" for segment in segments):
+    if _off_front_controller(segments):
         return False
     params = parse_qsl(query, keep_blank_values=True)
     last = {}  # type: Dict[str, str]
     for key, value in params:  # PHP keeps the last of a repeated key
         last[key] = value
-    return _exempt_route(last.get("rest_route", "")) or last.get("wc-ajax") in _EXEMPT_AJAX
+    route = last.get("rest_route", "")
+    if route and _traverses(route.split("/")):
+        route = ""
+    return _exempt_route(route) or last.get("wc-ajax") in _EXEMPT_AJAX
 
 
 def request_class(url: str, store_host: str) -> str:

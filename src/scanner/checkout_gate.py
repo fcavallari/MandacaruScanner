@@ -37,10 +37,12 @@ from urllib.parse import unquote_plus, urlparse, urlsplit
 from playwright.async_api import CDPSession
 from playwright.async_api import Error as PlaywrightError
 
+from .card_match import find_card
 from .egress_proxy import EgressProxy
 from .netguard import HostCheck, url_is_allowed
 
-MAX_BODY_BYTES = 65536
+MAX_BODY_BYTES = 65536   # kept per request, for card_hits; the whole body is searched first
+MAX_SCAN_BODY_BYTES = 16 * 1024 * 1024  # searched per request; a longer body counts as unread
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 MAX_URL_CHARS = 65536    # a recorded URL is page-supplied too
 MAX_KNOWN_IDS = 5000     # frame and target ids remembered; past it a request is unattributed
@@ -64,28 +66,39 @@ class GateRequest:
     target: str
     resource_type: str
     method_override: Optional[str] = None
-    # CDP said there was a body (hasPostData) but sent none of its bytes (a file-backed or streamed
-    # body): it wasn't searched. Blob bodies (fetch, sendBeacon) do come inline in Chromium 148.
+    # Some of the body wasn't searched for the card: CDP said there was a body (hasPostData) but
+    # sent none or only part of its bytes (a file-backed or streamed part), the body was longer
+    # than MAX_SCAN_BODY_BYTES, or it was cut to MAX_BODY_BYTES with no card to search for.
+    # Blob bodies (fetch, sendBeacon) do come inline in Chromium 148.
     body_unread: bool = False
 
 
-def _cut_b64(data: str) -> bytes:
-    """At most MAX_BODY_BYTES of a base64 payload, decoding no more than that."""
-    return base64.b64decode(data[:(MAX_BODY_BYTES // 3 + 1) * 4])[:MAX_BODY_BYTES]
+def _cut_b64(data: str, limit: int) -> bytes:
+    """At most ``limit`` bytes of a base64 payload, decoding no more than that."""
+    return base64.b64decode(data[:(limit // 3 + 1) * 4])[:limit]
 
 
-def _body(request: dict) -> bytes:
+def _body(request: dict) -> Tuple[bytes, bool]:
+    """(the body, up to MAX_SCAN_BODY_BYTES, incomplete). Incomplete when an entry came without
+    its bytes (a file-backed or streamed part) or the body ran past MAX_SCAN_BODY_BYTES."""
+    limit = MAX_SCAN_BODY_BYTES
     entries = request.get("postDataEntries")
     if isinstance(entries, list) and entries:
-        out = b""
+        out, incomplete = b"", False
         for entry in entries:
-            if len(out) >= MAX_BODY_BYTES:
+            if len(out) > limit:
+                incomplete = True
                 break
             if isinstance(entry, dict) and isinstance(entry.get("bytes"), str):
-                out += _cut_b64(entry["bytes"])
-        return out[:MAX_BODY_BYTES]
+                out += _cut_b64(entry["bytes"], limit + 1 - len(out))
+            else:
+                incomplete = True
+        return out[:limit], incomplete or len(out) > limit
     data = request.get("postData")
-    return data[:MAX_BODY_BYTES].encode("utf-8", "replace")[:MAX_BODY_BYTES] if isinstance(data, str) else b""
+    if not isinstance(data, str):
+        return b"", False
+    out = data[:limit + 1].encode("utf-8", "replace")
+    return out[:limit], len(data) > limit or len(out) > limit
 
 
 def _php_name(key: str) -> str:
@@ -178,13 +191,14 @@ class _Child:
 
 class CheckoutGate:
     def __init__(self, browser, ctx, host_allowed: HostCheck, max_requests: int = 2000,
-                 proxy: Optional[EgressProxy] = None):
+                 proxy: Optional[EgressProxy] = None, card: Optional[str] = None):
         self.browser, self.ctx, self.host_allowed = browser, ctx, host_allowed
         self.max_requests, self.proxy = max_requests, proxy
+        self.card = card  # the test number: each whole body is searched for it before it is cut
         self.requests: List[GateRequest] = []
         self.failed_after_arm: List[GateRequest] = []  # failed while armed, capped at max_requests too
         self.dropped = 0          # requests not kept in `requests` (past max_requests)
-        self.bodies_unread = 0    # requests with a body CDP didn't send inline (see GateRequest.body_unread)
+        self.bodies_unread = 0    # requests with a body not wholly searched (see GateRequest.body_unread)
         self.blocked_hosts: List[str] = []
         self.problems: List[str] = []  # why the gate isn't confirmed; any entry makes it false for good
         self._armed = self._prepared = self._started = self._closed = False
@@ -465,17 +479,42 @@ class CheckoutGate:
         def sent(ev: dict) -> None:
             frame = ev.get("response") or {}
             data = frame.get("payloadData") if isinstance(frame.get("payloadData"), str) else ""
+            limit = MAX_SCAN_BODY_BYTES
             try:
-                body = _cut_b64(data) if frame.get("opcode") == 2 else data[:MAX_BODY_BYTES].encode("utf-8", "replace")
+                if frame.get("opcode") == 2:
+                    full = _cut_b64(data, limit + 1)
+                else:
+                    full = data[:limit + 1].encode("utf-8", "replace")
             except ValueError:
-                body = b""
-            self._record(sockets.get(str(ev.get("requestId")), ""), "WEBSOCKET", body[:MAX_BODY_BYTES], kind,
-                         "WebSocket", None)
+                full = b""
+            body, cut = self._kept(full[:limit])
+            rec = self._record(sockets.get(str(ev.get("requestId")), ""), "WEBSOCKET", body, kind,
+                               "WebSocket", None)
+            if cut or len(full) > limit:
+                self._unread(rec)
 
         self._listen(session, "Network.webSocketCreated", created)
         self._listen(session, "Network.webSocketFrameSent", sent)
 
     # ---------- requests
+
+    def _kept(self, body: bytes) -> Tuple[bytes, bool]:
+        """(at most MAX_BODY_BYTES of ``body`` to keep, cut unsearched). The whole body is searched
+        for the card first; when the card lies past the first MAX_BODY_BYTES, the kept bytes are a
+        window around it, so card_hits finds it. With no card, a longer body is cut unsearched."""
+        if len(body) <= MAX_BODY_BYTES:
+            return body, False
+        if not self.card:
+            return body[:MAX_BODY_BYTES], True
+        found = find_card(body, self.card)
+        if found is None:
+            return body[:MAX_BODY_BYTES], False
+        start = max(0, min(found[1] - MAX_BODY_BYTES // 2, len(body) - MAX_BODY_BYTES))
+        return body[start:start + MAX_BODY_BYTES], False
+
+    def _unread(self, rec: GateRequest) -> None:
+        rec.body_unread = True
+        self.bodies_unread += 1
 
     def _record(self, url: str, method: str, body: bytes, kind: str, resource_type: str,
                 headers: Any) -> GateRequest:
@@ -503,11 +542,11 @@ class CheckoutGate:
         try:
             host_blocked = not await url_is_allowed(url, self._cached_host_allowed)
             armed = self._armed  # read after the await: a request paused before arm() is judged armed
-            body = _body(req)
+            full, incomplete = _body(req)
+            body, cut = self._kept(full)
             rec = self._record(url, method, body, kind, ev.get("resourceType") or "", req.get("headers"))
-            if not body and req.get("hasPostData") is True:
-                rec.body_unread = True
-                self.bodies_unread += 1
+            if incomplete or cut or (not full and req.get("hasPostData") is True):
+                self._unread(rec)
             # WordPress honours an override on any method; read from the whole URL, not the recorded cut
             unsafe = method not in SAFE_METHODS or _read_override(url, req.get("headers"))[1]
             fail = host_blocked or (armed and unsafe)
