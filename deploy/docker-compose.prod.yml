@@ -1,0 +1,95 @@
+# Production override for a single DigitalOcean droplet. Use it on top of the base file:
+#
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml up -d --build
+#
+# Needs a .env next to docker-compose.yml with DOMAIN, POSTGRES_PASSWORD, BASIC_AUTH_USER
+# and BASIC_AUTH_HASH (deploy/deploy.sh creates it on the droplet; secrets never leave it).
+#
+# Changes from the dev stack:
+# - Caddy is the only thing listening (80/443). It serves the dashboard at / and the API
+#   at /api/, so the browser talks to one origin and nothing else is published, and it
+#   asks for a shared username and password before either.
+# - The Postgres password (and role and database name) come from .env instead of the
+#   dev defaults.
+# - Each scan worker runs one scan at a time. Celery's default (one process per core)
+#   would allow 8 parallel scans of up to 6 Chrome contexts each, far more than 8 GB.
+# - Every service restarts on failure and after a reboot.
+
+# Pinned so volume names don't change when the checkout folder is renamed.
+name: mandacaru
+
+# Role and database name come from .env too. Postgres applies POSTGRES_USER / POSTGRES_DB
+# only when it creates the data directory, so a stack first started before the package
+# rename keeps pnakotic_admin / pnakotic_memory in its .env (deploy.sh adds them there).
+x-db-url: &db-url postgresql+psycopg2://${POSTGRES_USER:-mandacaru_admin}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-mandacaru_memory}
+
+services:
+  db:
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mandacaru_admin}
+      POSTGRES_DB: ${POSTGRES_DB:-mandacaru_memory}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+
+  redis:
+    restart: unless-stopped
+
+  api:
+    restart: unless-stopped
+    ports: !reset []
+    environment:
+      DATABASE_URL: *db-url
+      CORS_ORIGINS: https://${DOMAIN:?set DOMAIN in .env}
+    # deploy.sh runs `up --wait`, which waits for this before it reports success. The
+    # start period covers the alembic upgrade that runs before uvicorn.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  worker:
+    restart: unless-stopped
+    command: celery -A mandacaru.src.workers.celery_app worker -Q celery --concurrency 1 --loglevel=info
+    environment:
+      DATABASE_URL: *db-url
+
+  site-worker:
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: *db-url
+
+  frontend:
+    restart: unless-stopped
+    ports: !reset []
+    build:
+      context: ./frontend
+      args:
+        # Same origin as the dashboard; Caddy strips /api before it reaches the API.
+        VITE_API_BASE: /api
+
+  caddy:
+    image: caddy:2.8.4-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+      BASIC_AUTH_USER: ${BASIC_AUTH_USER:?set BASIC_AUTH_USER in .env}
+      BASIC_AUTH_HASH: ${BASIC_AUTH_HASH:?set BASIC_AUTH_HASH in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+      - frontend
+
+volumes:
+  caddy_data:
+  caddy_config:

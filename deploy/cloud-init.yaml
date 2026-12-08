@@ -1,0 +1,71 @@
+#cloud-config
+# First-boot setup for the Mandacaru droplet (Debian 13). provision.sh passes this as
+# user data. Debian rather than Ubuntu 24.04+: Ubuntu's AppArmor restriction on
+# unprivileged user namespaces breaks Chrome's sandbox inside containers.
+
+package_update: true
+package_upgrade: true
+packages:
+  - ca-certificates
+  - curl
+  - gnupg
+  - rsync
+  - unattended-upgrades
+  - fail2ban
+  - python3-systemd
+
+write_files:
+  # Keep container logs from filling the disk.
+  - path: /etc/docker/daemon.json
+    content: |
+      {
+        "log-driver": "json-file",
+        "log-opts": { "max-size": "20m", "max-file": "3" }
+      }
+  - path: /etc/apt/apt.conf.d/20auto-upgrades
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+  # Key-only SSH (DigitalOcean already disables root passwords when a key is given).
+  # Port 22 is open to the internet, so this and fail2ban are what protect it.
+  - path: /etc/ssh/sshd_config.d/10-mandacaru.conf
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin prohibit-password
+  # Debian logs to the journal only (no /var/log/auth.log), so read sshd from there.
+  - path: /etc/fail2ban/jail.d/sshd.local
+    content: |
+      [sshd]
+      enabled = true
+      backend = systemd
+      maxretry = 5
+      findtime = 10m
+      bantime = 1h
+
+runcmd:
+  # Docker Engine + Compose plugin from Docker's own apt repository.
+  - install -m 0755 -d /etc/apt/keyrings
+  - curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+  - chmod a+r /etc/apt/keyrings/docker.asc
+  - sh -c 'echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo $VERSION_CODENAME) stable" > /etc/apt/sources.list.d/docker.list'
+  - apt-get update
+  - apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  - systemctl enable --now docker
+  # 4 GB swap as a cushion for Chrome memory spikes (not a substitute for RAM).
+  - fallocate -l 4G /swapfile
+  - chmod 600 /swapfile
+  - mkswap /swapfile
+  - swapon /swapfile
+  - echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  - sysctl -w vm.swappiness=10
+  - echo 'vm.swappiness=10' > /etc/sysctl.d/99-swappiness.conf
+  - systemctl restart ssh
+  - systemctl enable fail2ban
+  - systemctl restart fail2ban
+  - mkdir -p /opt/mandacaru/pnakotic
+  # runcmd has no errexit, so a failed step above would not stop this list. Write the
+  # marker deploy.sh waits for only when what it relies on is actually up; otherwise
+  # deploy.sh times out and prints cloud-init's status instead of deploying onto a
+  # half-provisioned host.
+  - sh -c 'docker info >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 && systemctl is-active --quiet ssh && systemctl is-active --quiet fail2ban && swapon --show=NAME --noheadings | grep -qx /swapfile && touch /var/lib/mandacaru-ready'

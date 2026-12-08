@@ -1,0 +1,33 @@
+# Caddy gets a Let's Encrypt certificate for $DOMAIN on first start, redirects HTTP to
+# HTTPS, and renews on its own. Port 80 answers only the ACME challenge and the redirect.
+#
+# Access control: one shared username and password (HTTP basic auth) in front of the
+# whole site, dashboard and API alike. The API has no login of its own, and without this
+# anyone could make the server open arbitrary URLs in Chrome. deploy.sh generates the
+# password on the droplet and puts only its bcrypt hash in .env.
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	basic_auth {
+		{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
+	}
+
+	# API: /api/scan -> api:8000/scan, and so on.
+	handle_path /api/* {
+		reverse_proxy api:8000
+	}
+
+	# Dashboard (static build served by nginx in the frontend container).
+	handle {
+		reverse_proxy frontend:80
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Frame-Options "DENY"
+		-Server
+	}
+}

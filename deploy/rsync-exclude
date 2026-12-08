@@ -1,0 +1,14 @@
+/.git/
+/.env
+/.claude/
+/.superpowers/
+/.taste-skill/
+/artifacts/
+/yara-rules/
+/frontend/node_modules/
+/frontend/dist/
+.pytest_cache/
+__pycache__/
+*.pyc
+.venv/
+venv/
