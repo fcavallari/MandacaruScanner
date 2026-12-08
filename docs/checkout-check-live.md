@@ -79,7 +79,13 @@ The final review asked for the browser gate tests to run once inside the worker 
 - **Image.** Built from commit d7243db (`git archive d7243db | docker build --build-arg BROWSER_CHANNEL=chromium -t mandacaru-gatecheck:d7243db -`), on an arm64 (aarch64) host, so the browser is full Chromium 156.0.8078.4 from Playwright 1.64.1, not Google Chrome stable. The image was removed afterwards; no compose service, container, volume or network of any stack was used.
 - **Run.** `docker run --rm --init --shm-size 1g --security-opt seccomp=seccomp_profile.json` (the site-worker's settings), as the image's `mandacaru` user. pytest and pytest-asyncio were installed with `pip install --user` inside the throwaway container, then `python3 -m pytest -p no:cacheprovider -rs tests/test_checkout_gate.py tests/test_checkout_check.py`.
 - **Result.** 94 passed, 0 skipped, 0 failed, in 7 min 22 s (46 in `test_checkout_gate.py`, 48 in `test_checkout_check.py`). With `-rs` no skip was reported, so every browser test launched Chromium inside the sandboxed container.
-- **Not covered.** The droplet runs the amd64 image with `BROWSER_CHANNEL=chrome` (Google Chrome stable). That build was not run in Linux; its only gate measurement is the macOS one in `docs/checkout-gate-measurement.md`.
+- **amd64 with Chrome stable (the droplet's build).** Covered later the same day; see the next section.
+
+## Gate tests in the amd64 image with Chrome stable (2026-12-07)
+
+- **Image.** Built from commit d5a9b61 (`git archive d5a9b61 | docker build --platform linux/amd64 --build-arg BROWSER_CHANNEL=chrome -t mandacaru-gatecheck-amd64:d5a9b61 -`), the droplet's build: x86_64, Google Chrome 158.0.8127.107 (stable channel). It ran under OrbStack's amd64 emulation on an arm64 Mac, not on amd64 hardware. The image was removed afterwards; no compose service, container, volume or network of any stack was used.
+- **Run.** The same `docker run --rm --init --shm-size 1g --security-opt seccomp=seccomp_profile.json` settings, as `mandacaru`, from `/app/mandacaru`. The two test files hard-code full Chromium (`channel="chromium"`), which this image doesn't have: run as they are, 45 passed and 51 skipped. Inside the throwaway container only, they were pointed at `channel="chrome"` (`sed` on the container's copies; the repo is unchanged), then `python3 -m pytest -p no:cacheprovider -rs tests/test_checkout_gate.py tests/test_checkout_check.py`.
+- **Result.** 95 passed, 1 skipped, 0 failed, in 9 min 18 s. The skip is the default-build test (`channel` None, chrome-headless-shell), which this image doesn't ship.
 
 ## Migration 0003 against Postgres
 

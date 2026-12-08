@@ -440,7 +440,7 @@ makes it false, and the run doesn't click.
 
 Task 2 should know these were not measured:
 
-- **Platform.** Only macOS builds were run, not the Linux Docker images. (Later, 2026-12-07: the gate and driver tests passed, 94 of 94 with no skips, inside the arm64 worker image with full Chromium 156; the amd64 image with Chrome stable is still unrun. See `docs/checkout-check-live.md`.)
+- **Platform.** Only macOS builds were run, not the Linux Docker images. (Later, 2026-12-07: the gate and driver tests passed, 94 of 94 with no skips, inside the arm64 worker image with full Chromium 156; the amd64 image with Chrome stable 158.0.8127.107, run under emulation and with the tests pointed at `channel="chrome"`, passed 95 with 1 skip, the default-build test. See `docs/checkout-check-live.md`.)
 - **Frames and workers.** Not tested: an iframe nested inside a cross-site iframe (the recursion
   handles it in code), workers started by a SharedWorker, or a SharedWorker started inside a
   same-site iframe.
