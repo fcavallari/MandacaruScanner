@@ -10,3 +10,7 @@ SKILL.md
 **/__pycache__
 *.pyc
 .git
+# Secrets: on the droplet, deploy.sh writes the Postgres password and the dashboard
+# login hash to .env in the build context. They are passed in at run time, never baked in.
+.env
+.env.*
