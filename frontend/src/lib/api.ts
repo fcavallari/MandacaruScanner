@@ -66,6 +66,7 @@ export interface SiteFindingDetails {
   mechanism: string;
   profiles: string[];
   screenshots: string[]; // rel paths under the task folder
+  sources?: string[]; // page source folders (rel paths, e.g. pages/0/default/source) of the loads behind it; absent in older reports
   scoring: string[];
   initiator: string | null;
   offsite?: boolean; // code on the page a visitor was sent to on another site; `pages` are the owner's pages that sent them

@@ -886,3 +886,27 @@ def test_checkout_messages_and_not_clicked_copy():
     assert NO_SUBMIT_PROVIDER == ("Place Order didn't send an order: the payment provider's own card form "
                                   "was left empty")
     assert CARD_READS_INCOMPLETE == "Some card-field reads weren't recorded, so this check isn't complete"
+
+
+def test_a_finding_lists_the_page_source_of_each_load_it_came_from():
+    from _support import _load, _yara_hop
+    from mandacaru.src.scanner.site_findings import build_blocks
+
+    loads = [_load(i, f"https://s.com/p{i}/", "default", [_yara_hop("served", f"https://s.com/p{i}/", "r1", 5, True, 5, "FOOT")])
+             for i in range(2)]
+    loads[0].source = "pages/0/default/source"  # loads[1] kept none (no source written)
+    [b] = build_blocks(loads, "s.com", None)
+    assert b["findings"][0]["details"]["sources"] == ["pages/0/default/source"]
+
+
+def test_a_cloaking_finding_keeps_the_sent_away_visitors_page_source():
+    from _support import _load
+    from mandacaru.src.scanner.site_findings import build_blocks
+
+    default = _load(0, "https://s.com/", "default", score=0.5)
+    phone = _load(0, "https://s.com/", "mobile-ios", final_url="https://scam.example/x")
+    default.source, phone.source = "pages/0/default/source", "pages/0/mobile-ios/source"
+    default.result.metadata["cloaking"] = {"decisive": False, "landings": {"default": "s.com", "mobile-ios": "scam.example"},
+                                           "steered": ["mobile-ios"], "common": "s.com"}
+    [f] = [f for b in build_blocks([default, phone], "s.com", None) for f in b["findings"] if f["kind"] == "cloaking"]
+    assert "pages/0/mobile-ios/source" in f["details"]["sources"]

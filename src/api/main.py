@@ -37,6 +37,9 @@ STUCK_JOB_TIMEOUT = timedelta(minutes=int(os.getenv("STUCK_JOB_TIMEOUT_MINUTES",
 # Longer than the running timeout: a busy queue legitimately holds jobs for a while.
 QUEUED_JOB_TIMEOUT = timedelta(minutes=int(os.getenv("QUEUED_JOB_TIMEOUT_MINUTES", "60")))
 SWEEP_INTERVAL_SECONDS = int(os.getenv("SWEEP_INTERVAL_SECONDS", "60"))
+# Every non-PNG artifact (saved page source): no scripts, no subresources, a unique origin even if
+# a browser renders it.
+ARTIFACT_CSP = "sandbox; default-src 'none'"
 
 # Set once create_all has succeeded; until then each sweep retries it (DB came up late).
 _db_ready = False
@@ -315,7 +318,12 @@ def list_recent_tasks(limit: int = Query(20, ge=1, le=100)):
 
 @app.get("/tasks/{task_id}/artifacts/{file_path:path}")
 def get_artifact(task_id: str, file_path: str):
-    """Serve a single artifact (e.g. screenshots/landing_*.png) for a task."""
+    """Serve a single artifact (e.g. screenshots/landing_*.png) for a task.
+
+    Screenshots are PNGs; everything else (the page source kept for a flagged load, see
+    page_source.py) is the attacker's HTML and scripts, so it goes out as plain text the browser
+    may neither sniff nor render: run from this origin, a skimmer would reach the dashboard's API.
+    """
     try:
         base = task_folder_for(task_id)  # validated + traversal-safe
     except (ValueError, PermissionError):
@@ -323,7 +331,10 @@ def get_artifact(task_id: str, file_path: str):
     full = os.path.abspath(os.path.join(base, file_path))
     if not full.startswith(base + os.sep) or not os.path.isfile(full):
         raise HTTPException(404, "Artifact not found")
-    return FileResponse(full)
+    if full.lower().endswith(".png"):
+        return FileResponse(full, media_type="image/png", headers={"X-Content-Type-Options": "nosniff"})
+    return FileResponse(full, media_type="text/plain; charset=utf-8",
+                        headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": ARTIFACT_CSP})
 
 
 @app.get("/health")

@@ -28,6 +28,7 @@ from .checkout_scripts import script_list
 from .eval_capture import EvalCapture
 from .snippets import cut_snippet
 from .yara_scan import YARA_MECHANISM, ScriptCollector, load_rules, scan_buffers, MAX_BUFFER_BYTES, MAX_FRAMES
+from .page_source import is_threat, prune_page_sources, write_page_source
 from .egress_proxy import EgressProxy
 from .netguard import HostCheck, host_is_public, url_is_allowed
 from .script_trace import ScriptTracer, find_injections
@@ -306,41 +307,52 @@ class MandacaruEngine:
         task_folder = self.artifacts.create_task_folder(self.task_id)
         names = [profile_name] + ([n for n in PROFILES if n != profile_name] if compare else [])
 
-        async with self.browser_session() as (browser, proxy):
-            outcomes = await asyncio.gather(
-                *(self._scan_in_context(browser, target_url, name, task_folder, primary=(i == 0))
-                  for i, name in enumerate(names)),
-                return_exceptions=True,
-            )
+        try:
+            async with self.browser_session() as (browser, proxy):
+                outcomes = await asyncio.gather(
+                    *(self._scan_in_context(browser, target_url, name, task_folder, primary=(i == 0))
+                      for i, name in enumerate(names)),
+                    return_exceptions=True,
+                )
 
-        # The requested profile is the job: any error there fails it. A comparison profile may
-        # fail on a hostile page (browser errors only); anything else (a bug, Celery's
-        # SoftTimeLimitExceeded) still propagates.
-        for outcome in outcomes:
-            if isinstance(outcome, BaseException) and not isinstance(outcome, BROWSER_ERRORS):
-                raise outcome
-        if isinstance(outcomes[0], BaseException):
-            raise outcomes[0]
+            # The requested profile is the job: any error there fails it. A comparison profile may
+            # fail on a hostile page (browser errors only); anything else (a bug, Celery's
+            # SoftTimeLimitExceeded) still propagates.
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException) and not isinstance(outcome, BROWSER_ERRORS):
+                    raise outcome
+            if isinstance(outcomes[0], BaseException):
+                raise outcomes[0]
 
-        result = outcomes[0]
-        # The proxy is shared, so its blocks can't be told apart per profile; they go on the job.
-        blocked = list(dict.fromkeys(result.metadata.pop("guard_blocked_hosts", []) + proxy.blocked_hosts))
-        if blocked:
-            result.metadata["blocked_hosts"] = blocked
+            result = outcomes[0]
+            # The proxy is shared, so its blocks can't be told apart per profile; they go on the job.
+            blocked = list(dict.fromkeys(result.metadata.pop("guard_blocked_hosts", []) + proxy.blocked_hosts))
+            if blocked:
+                result.metadata["blocked_hosts"] = blocked
+            self.scorer.score(result)
+            threat = is_threat(result)
+            if compare:
+                variants: Dict[str, object] = {}
+                for name, outcome in zip(names[1:], outcomes[1:]):
+                    if isinstance(outcome, BaseException):
+                        variants[name] = str(outcome).replace("\x00", "").strip()[:256]
+                        continue
+                    own_blocked = outcome.metadata.pop("guard_blocked_hosts", [])
+                    if own_blocked:
+                        outcome.metadata["blocked_hosts"] = own_blocked
+                    self.scorer.score(outcome)
+                    threat = threat or is_threat(outcome)
+                    variants[name] = outcome
+                self.scorer.combine(result, profile_name, variants)
+                threat = threat or is_threat(result)  # cloaking can lift the combined score
+        except BaseException:
+            await asyncio.to_thread(prune_page_sources, task_folder, set())  # a failed job keeps none
+            raise
+        # A threat keeps every profile's page source (cloaking shows in their differences); else none.
+        keep = {o.metadata["page_source"] for o in outcomes
+                if isinstance(o, ScanResult) and o.metadata.get("page_source")} if threat else set()
+        await asyncio.to_thread(prune_page_sources, task_folder, keep)
         result.metadata["artifact_manifest"] = self.artifacts.get_task_manifest(self.task_id)
-        self.scorer.score(result)
-        if compare:
-            variants: Dict[str, object] = {}
-            for name, outcome in zip(names[1:], outcomes[1:]):
-                if isinstance(outcome, BaseException):
-                    variants[name] = str(outcome).replace("\x00", "").strip()[:256]
-                    continue
-                own_blocked = outcome.metadata.pop("guard_blocked_hosts", [])
-                if own_blocked:
-                    outcome.metadata["blocked_hosts"] = own_blocked
-                self.scorer.score(outcome)
-                variants[name] = outcome
-            self.scorer.combine(result, profile_name, variants)
         return result
 
     @asynccontextmanager
@@ -443,6 +455,9 @@ class MandacaruEngine:
         # scorer reads the injection evidence (body_markers) and the CDN-blocked scripts.
         scripts: Optional[ScriptCollector] = ScriptCollector()
         documents: List[tuple] = []  # (source, url, html) for YARA: the landing page and its frames
+        # The landing's rendered DOM and its frame documents, for YARA and the kept page source.
+        content, content_url = "", ""
+        frame_docs: List[Tuple[str, str]] = []  # (url, html)
         evals = EvalCapture()  # kept in every mode (bounded, eval_capture.py)
         cards: Optional[CardWatcher] = CardWatcher() if site else None  # card inputs inserted, and by whom
         cards_present = 0
@@ -702,9 +717,9 @@ class MandacaruEngine:
             if error_page:
                 result.metadata["navigation_failed"] = final_url
             is_html = not content_type or content_type.startswith(HTML_CONTENT_TYPES)
-            content = ""
             if not page.is_closed() and not error_page and is_html:
                 try:
+                    content_url = page.url
                     content = await page.content()
                 except BROWSER_ERRORS as e:
                     print(f"[engine] page.content() failed: {str(e)[:200]}")
@@ -716,16 +731,18 @@ class MandacaruEngine:
             signals["content_type"] = content_type
             signals["error_page"] = error_page
             result.metadata["page_signals"] = signals
+            # Ad slots are iframes, often cross-origin: their documents are where injected code
+            # tends to be. Bounded count; a frame that's gone is skipped. Read in every mode: a
+            # flagged load keeps them as page source even when no YARA rules are loaded.
+            for frame in (page.frames[1:MAX_FRAMES + 1] if not page.is_closed() else []):
+                try:
+                    frame_docs.append((frame.url, await frame.content()))
+                except BROWSER_ERRORS:
+                    pass
             if rules:
                 if content:
-                    documents.append(("page", page.url, content))
-                # Ad slots are iframes, often cross-origin: their documents are where injected
-                # code tends to be. Bounded count; a frame that's gone is skipped.
-                for frame in (page.frames[1:MAX_FRAMES + 1] if not page.is_closed() else []):
-                    try:
-                        documents.append(("frame", frame.url, await frame.content()))
-                    except BROWSER_ERRORS:
-                        pass
+                    documents.append(("page", content_url, content))
+                documents += [("frame", url, html) for url, html in frame_docs]
             if content:
                 # No try/except here on purpose: a bug (or SoftTimeLimitExceeded) must fail the job.
                 findings = self.analyst.analyze_content(content)
@@ -887,6 +904,15 @@ class MandacaruEngine:
                 hit = {m.get("buffer_index") for m in matches}
                 for i, entry in enumerate(eval_stages):
                     entry["yara_matched"] = eval_index.get(i) in hit
+
+        # The page source beside the screenshot; scan() and the site survey prune it unless the
+        # load turns out to be a threat (page_source.py).
+        source = await asyncio.to_thread(
+            write_page_source, task_folder, shot_dir,
+            (served_url, served) if site and served is not None else None,
+            (content_url, content) if content else None, frame_docs)
+        if source is not None:
+            result.metadata["page_source"] = source
 
         # What the page tried to do to the visitor, after the context is gone (no late events).
         result.hops = intercepted + behavior.hops()

@@ -21,6 +21,7 @@ from .checkout_check import CheckoutDriver
 from .engine import BROWSER_ERRORS, LoadOptions, MandacaruEngine
 from .models import ScanResult
 from .page_picker import pick_pages, probe_url
+from .page_source import prune_page_sources, sources_in
 from .site_findings import CHECKOUT_PROFILE, Load
 from .site_identity import host_of, on_site, resolve_site_host
 from .site_report import build_report, classify_load
@@ -109,6 +110,12 @@ def _shot(task_folder: str, shot_dir: str, since: float) -> Optional[str]:
         if mtime >= since and (best is None or (mtime, name) > best):
             best = (mtime, name)
     return os.path.join(shot_dir, best[1]) if best else None
+
+
+def _source(result: Optional[ScanResult]) -> Optional[str]:
+    """The page source folder a load wrote (engine: ``metadata["page_source"]``), if any."""
+    source = result.metadata.get("page_source") if result is not None else None
+    return source if isinstance(source, str) else None
 
 
 def _raise_bugs(tasks) -> None:
@@ -236,7 +243,18 @@ class SiteScanner:
     async def scan(self, homepage_url: str, checkout: bool = False, checkout_card: str = TEST_CARDS[0]) -> SiteOutcome:
         """Survey the site from ``homepage_url``. ``checkout`` (opt-in, off by default) adds the
         checkout test run (checkout_check.py) on a WooCommerce store whose version allows it; it
-        is the only way a survey touches a cart. ``checkout_card`` is the published test number."""
+        is the only way a survey touches a cart. ``checkout_card`` is the published test number.
+
+        Only the loads the report's findings name keep their page source (page_source.py); a
+        survey that fails keeps none."""
+        task_folder = self.engine.artifacts.create_task_folder(self.engine.task_id)
+        try:
+            return await self._scan(homepage_url, checkout, checkout_card)
+        except BaseException:
+            await asyncio.to_thread(prune_page_sources, task_folder, set())
+            raise
+
+    async def _scan(self, homepage_url: str, checkout: bool, checkout_card: str) -> SiteOutcome:
         engine = self.engine
         task_folder = engine.artifacts.create_task_folder(engine.task_id)
         deadline = time.monotonic() + self.budget_s
@@ -346,7 +364,7 @@ class SiteScanner:
                 engine.scorer.score(result, site_host=site_host)
             state, reason = classify_load(result, error, homepage=index == 0)
             loads.append(Load(page_index=index, page_url=url, profile=profile, state=state,
-                              reason=reason, result=result, shot=shot))
+                              reason=reason, result=result, shot=shot, source=_source(result)))
         if run_outcome is not None:
             # The run's Load sits just before the probe; its page is the checkout URL it loaded.
             result, error, shot = run_outcome
@@ -359,7 +377,7 @@ class SiteScanner:
             state, reason = classify_load(result, error)
             page = (driver.checkout_url if driver is not None and driver.checkout_url else None) or guess or run_root
             loads.append(Load(page_index=run_index, page_url=page, profile=CHECKOUT_PROFILE, state=state,
-                              reason=reason, result=result, shot=shot))
+                              reason=reason, result=result, shot=shot, source=_source(result)))
 
         # Fold each page's other checked profiles into its default load (cloaking, worst score).
         by_page = {}  # type: Dict[int, List[Load]]
@@ -378,6 +396,9 @@ class SiteScanner:
         report = build_report(entered_host, site_host, offsite_domain, loads,
                               rules.count if rules else 0, blocked, notes, checkout_index=checkout_index,
                               checkout=run_state)
+        # Page source stays only where a finding points researchers to it (and the manifest below
+        # lists only what stayed).
+        await asyncio.to_thread(prune_page_sources, task_folder, sources_in(report))
         default_error = home[0][1]
         if default is not None:
             raw_error = default.metadata.get("raw_error")
