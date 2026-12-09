@@ -1291,7 +1291,7 @@ def test_yara_rule_selection_and_broken_files(yara_rules_dir):
 def test_yara_rule_selection_takes_experimental_js_rules(tmp_path):
     # Experimental browser rules in raw/ are named exp_js_* / exp_html_*. Other exp_ and
     # exploratory_ rules target server files and stay out.
-    from pnakotic.src.scanner.yara_scan import _rule_files
+    from mandacaru.src.scanner.yara_scan import _rule_files
 
     raw = tmp_path / "raw"
     raw.mkdir()
