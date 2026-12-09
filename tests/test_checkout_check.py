@@ -35,6 +35,7 @@ async def _run(server, flavour, tmp_path, monkeypatch, engine=None, driver=None,
     else:
         monkeypatch.delenv("BROWSER_CHANNEL", raising=False)
     monkeypatch.setattr(checkout_check, "CLICK_WAIT_S", click_wait_s, raising=False)
+    monkeypatch.setattr(checkout_check, "LINGER_S", 0.0, raising=False)
     engine = engine or _site_engine(tmp_path)
     root = server.root(flavour)
 
@@ -49,7 +50,7 @@ async def _run(server, flavour, tmp_path, monkeypatch, engine=None, driver=None,
     driver = driver or Skim(root, "127.0.0.1", CARD, time.monotonic() + deadline_s)
     launched = False
     try:
-        async with engine.browser_session() as (browser, _proxy):
+        async with engine.browser_session(checkout=True) as (browser, _proxy):
             launched = True
             result = await engine._scan_in_context(
                 browser, root, "default", engine.artifacts.create_task_folder("checkout-job"), primary=False,
@@ -418,6 +419,129 @@ async def test_send_to_store_admin_ajax_is_store_other(checkout_server, tmp_path
 
 
 @pytest.mark.asyncio
+async def test_trusted_keystrokes_reach_a_keydown_skimmer(checkout_server, tmp_path, monkeypatch):
+    """The fields are typed with real key events, so a skimmer that reads trusted keydowns gets the number."""
+    since = len(checkout_server.collected)
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="keys")
+    record = r.metadata["checkout"]
+    assert record["card_typed"] is True and "card_number" in record["keyboard"]
+    sent = [c["body"] for c in _collected(checkout_server, since) if c["query"] == "k=keys"]
+    assert sent == [b"k=" + CARD.encode()]
+    hits = r.metadata["checkout_requests"]["hits"]
+    assert any(h["class"] == "other" and h["url"].endswith("/collect?k=keys") for h in hits)
+    assert record["clicked"] is True and checkout_server.order_hits() == {}
+    assert r.metadata["eval_stages"] == [] and _no_card_in(r.metadata)
+
+
+@pytest.mark.asyncio
+async def test_skimmer_silent_for_automation_fires_for_the_checkout_browser(checkout_server, tmp_path, monkeypatch):
+    """navigator.webdriver is false in the checkout run's browser, which looks like Windows in the
+    store's time zone."""
+    since = len(checkout_server.collected)
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="nowebdriver")
+    sent = [c["body"] for c in _collected(checkout_server, since) if c["query"] == "k=nowebdriver"]
+    assert len(sent) == 1 and sent[0].startswith(b"num=" + CARD.encode())
+    assert b"&p=Win32" in sent[0] and b"&tz=UTC" not in sent[0]
+    assert any(h["url"].endswith("/collect?k=nowebdriver") for h in r.metadata["checkout_requests"]["hits"])
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_card_form_injected_after_the_mouse_moves_is_filled(checkout_server, tmp_path, monkeypatch):
+    since = len(checkout_server.collected)
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="late")
+    record = r.metadata["checkout"]
+    assert record["mouse_moved"] is True
+    sent = [c["body"] for c in _collected(checkout_server, since) if c["query"] == "k=late"]
+    assert sent and sent[-1] == b"cc=" + CARD.encode()
+    assert any(h["url"].endswith("/collect?k=late") for h in r.metadata["checkout_requests"]["hits"])
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_card_form_known_only_by_placeholders_is_filled(checkout_server, tmp_path, monkeypatch):
+    """A fake form whose inputs say what they take only in their placeholders is typed into too."""
+    since = len(checkout_server.collected)
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="plainform")
+    record = r.metadata["checkout"]
+    assert record["card_by_label"] == ["card_number", "card_expiry", "card_cvc"]
+    sent = {c["query"]: c["body"] for c in _collected(checkout_server, since) if c["query"].startswith("k=plain")}
+    assert sent.get("k=plain") == b"cc=" + CARD.encode()
+    assert sent.get("k=plain2") == b"ex=12 / 34&cv=123"
+    assert any(h["url"].endswith("/collect?k=plain") for h in r.metadata["checkout_requests"]["hits"])
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_late_card_form_known_only_by_placeholders_is_waited_for(checkout_server, tmp_path, monkeypatch):
+    """The card method has only a provider's frame, no card input of its own (``provider``, as
+    juan-bernal.com's hidden Stripe form): a fake form known only by its placeholders, put in 4 s
+    after a method is chosen, is seen as card inputs (by the methods loop or the injection wait,
+    whichever comes later than it) and the number is typed into it."""
+    since = len(checkout_server.collected)
+    r, _ = await _run(checkout_server, "provider", tmp_path, monkeypatch, skim="lateplain")
+    record = r.metadata["checkout"]
+    assert record["card_by_label"] == ["card_number", "card_expiry", "card_cvc"]
+    sent = [c["body"] for c in _collected(checkout_server, since) if c["query"] == "k=lateplain"]
+    assert sent and sent[-1] == b"cc=" + CARD.encode()
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_card_form_rerendered_by_the_details_is_read_again(checkout_server, tmp_path, monkeypatch):
+    """Typing the details takes the fake form out and puts a new one in: the card inputs are read
+    after the details, so the number goes into the form that is on the page."""
+    since = len(checkout_server.collected)
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="replain")
+    record = r.metadata["checkout"]
+    assert record["card_by_label"] == ["card_number", "card_expiry", "card_cvc"]
+    sent = [c["body"] for c in _collected(checkout_server, since) if c["query"] == "k=replain"]
+    assert sent and sent[-1] == b"cc=" + CARD.encode()
+    assert checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
+async def test_lone_card_number_label_gets_nothing(checkout_server, tmp_path, monkeypatch):
+    """A "Card number" field with no expiry or code beside it (a loyalty card) is not a card form:
+    the test number is never typed into it."""
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="loyalty")
+    record = r.metadata["checkout"]
+    assert record["card_by_label"] == []
+    assert record["card_typed"] is True  # the store's own named card inputs still are
+    assert not any(c["query"] == "k=loyal" and c["body"] != b"v=" for c in checkout_server.collected)
+    assert checkout_server.order_hits() == {}
+
+
+def test_card_label_role_reads_placeholders():
+    from mandacaru.src.scanner.checkout_check import card_label_role
+
+    assert card_label_role("Card number ") == "card_number"
+    assert card_label_role("Número de tarjeta") == "card_number"
+    assert card_label_role("Kartennummer") == "card_number"
+    assert card_label_role("MM / YY") == "card_expiry"
+    assert card_label_role("MM/AA") == "card_expiry"
+    assert card_label_role("Expiry date") == "card_expiry"
+    assert card_label_role("CVV") == "card_cvc"
+    assert card_label_role("Security code") == "card_cvc"
+    from mandacaru.src.scanner.checkout_check import card_form_roles
+
+    assert card_form_roles(["card_number", "card_cvc"]) and card_form_roles(["card_expiry", "card_number"])
+    assert not card_form_roles(["card_number"]) and not card_form_roles(["card_expiry", "card_cvc", None])
+    for other in ("Search here...", "Your card number is safe with us",
+                  "Gift card", "Coupon code", "Expressway", "", None):
+        assert card_label_role(other) is None
+
+
+@pytest.mark.asyncio
+async def test_card_kept_in_storage_is_found(checkout_server, tmp_path, monkeypatch):
+    r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="stash")
+    record = r.metadata["checkout"]
+    assert r.metadata["checkout_requests"]["hits"] == []
+    assert record["card_stored"] == [{"where": "localStorage", "key": "_wcx", "encoding": "base64"}]
+    assert _no_card_in(r.metadata) and checkout_server.order_hits() == {}
+
+
+@pytest.mark.asyncio
 async def test_clean_checkout_with_gtm_and_klaviyo_shaped_scripts(checkout_server, tmp_path, monkeypatch):
     since = len(checkout_server.collected)
     r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="clean")
@@ -579,15 +703,19 @@ async def test_frame_in_a_shadow_root_over_place_order_is_never_clicked(checkout
 
 @pytest.mark.asyncio
 async def test_focus_moved_into_a_frame_gets_nothing_typed(checkout_server, tmp_path, monkeypatch):
-    """No keyboard input: a focus handler that sends focus to a provider-shaped frame (whose window
-    focuses its own card field) receives nothing, and the store's field still gets the number."""
+    """A focus handler that sends focus to a provider-shaped frame (whose window focuses its own card
+    field) gets no key, input or change: typing happens only while the store's field holds the focus,
+    so each field falls back to the setter, and the store's field still gets the number. The frame's
+    field does get focus (the page's own handler moves it there when the driver focuses a field)."""
     since_log = len(checkout_server.requests(host="localhost"))
     since = len(checkout_server.collected)
     r, _ = await _run(checkout_server, "classic", tmp_path, monkeypatch, skim="focussteal")
     record = r.metadata["checkout"]
     assert record["card_typed"] is True and "card_number" in record["filled"]
-    assert any(q["path"] == "/provider-frame.html" for q in checkout_server.requests(host="localhost")[since_log:])
-    assert not any(q["path"] == "/frame-typed" for q in checkout_server.requests(host="localhost")[since_log:])
+    assert record["keyboard"] == []  # focus never stayed on a store field
+    log = checkout_server.requests(host="localhost")[since_log:]
+    assert any(q["path"] == "/provider-frame.html" for q in log)
+    assert {q["query"] for q in log if q["path"] == "/frame-typed"} <= {"e=focus"}
     sent = [c["body"] for c in _collected(checkout_server, since) if c["query"] == "k=steal"]
     assert sent == [b"num=" + CARD.encode()]  # the field's own value, set once
     assert record["clicked"] is True and record["order_request_failed"] is True
@@ -737,6 +865,17 @@ def test_order_requests_are_the_two_order_routes_posted_without_override():
     assert not is_order_request(req("not a url"), shop)
 
 
+def test_store_locale_follows_the_stores_country_domain():
+    from mandacaru.src.scanner.checkout_check import store_locale
+
+    assert store_locale("rattanwarehouse.co.uk") == ("Europe/London", "en-GB")
+    assert store_locale("www.5minuteblinds.com.au") == ("Australia/Sydney", "en-AU")
+    assert store_locale("zosp.gr") == ("Europe/Athens", "el-GR")
+    assert store_locale("juan-bernal.com") == ("America/New_York", "en-US")
+    assert store_locale("127.0.0.1") == ("America/New_York", "en-US")
+    assert store_locale("") == ("America/New_York", "en-US")
+
+
 def test_card_field_roles_and_values():
     from mandacaru.src.scanner.checkout_check import card_role, card_value
 
@@ -843,6 +982,8 @@ async def test_method_from_is_marked_when_the_first_method_left_the_list():
     driver._ready = true
     driver._settle = nothing
     driver._visible_cards = zero
+    driver._wander = nothing
+    driver._wait_for_injected_cards = nothing
     driver._fill_form = stop  # end the run after the methods
     await driver._checkout(Page(), None, None, "f", None)
     assert driver.record["methods"] == ["b"]

@@ -16,11 +16,11 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from .models import RedirectHop, ScanResult, REDIRECT_MECHANISMS
 from ..intelligence.scorer import MandacaruScorer
-from .profiles import PROFILES
+from .profiles import CHECKOUT_DESKTOP, PROFILES
 from .static_analyzer import StaticAnalyst, SIGNATURE_MECHANISMS, MAX_CONTENT_CHARS
 from .artifacts import ArtifactManager
 from .behavior import BehaviorRecorder
-from .card_match import card_hits
+from .card_match import card_hits, outbound_summary
 from .card_read import CardReadWatcher, summarize_reads
 from .card_watch import CARD_SELECTOR, CardWatcher, summarize as summarize_card_inputs
 from .checkout_gate import CheckoutGate
@@ -94,7 +94,12 @@ def served_woocommerce_version(served: Optional[bytes]) -> Optional[dict]:
     return woocommerce_version(served.decode("utf-8", "replace")) if served is not None else None
 
 
-def launch_options(proxy_port: int) -> dict:
+# The checkout test run's own browser only: navigator.webdriver false, as in a shopper's Chrome.
+# Skimmers that stay quiet for automated browsers test it first (woo field run, 2026-12-09).
+CHECKOUT_ARGS = ["--disable-blink-features=AutomationControlled"]
+
+
+def launch_options(proxy_port: int, checkout: bool = False) -> dict:
     """Keyword arguments for chromium.launch().
 
     BROWSER_CHANNEL selects the browser. Empty (default): Playwright's bundled Chromium,
@@ -104,7 +109,7 @@ def launch_options(proxy_port: int) -> dict:
     ships them. The Docker image sets it; local development usually leaves it unset.
     """
     opts = dict(
-        headless=True, args=CHROMIUM_ARGS, chromium_sandbox=True,
+        headless=True, args=CHROMIUM_ARGS + (CHECKOUT_ARGS if checkout else []), chromium_sandbox=True,
         proxy={"server": f"socks5://127.0.0.1:{proxy_port}"},
     )
     channel = os.environ.get("BROWSER_CHANNEL", "").strip()
@@ -344,10 +349,11 @@ class MandacaruEngine:
         return result
 
     @asynccontextmanager
-    async def browser_session(self) -> AsyncIterator[Tuple[Browser, EgressProxy]]:
+    async def browser_session(self, checkout: bool = False) -> AsyncIterator[Tuple[Browser, EgressProxy]]:
         """One browser behind its own egress proxy, closed (browser, then proxy) on exit.
 
         Also loads the YARA rules into self.yara_rules for the loads run in the session.
+        ``checkout``: the checkout test run's own session, launched with ``CHECKOUT_ARGS``.
         """
         # Compiled once per worker process; None when YARA_RULES_DIR is unset (scanning off).
         self.yara_rules = await asyncio.to_thread(load_rules)
@@ -357,7 +363,7 @@ class MandacaruEngine:
             proxy = EgressProxy(self.host_allowed)
             proxy_port = await proxy.start()
             try:
-                browser = await p.chromium.launch(**launch_options(proxy_port))
+                browser = await p.chromium.launch(**launch_options(proxy_port, checkout=checkout))
             except BaseException:
                 await proxy.stop()
                 raise
@@ -401,12 +407,13 @@ class MandacaruEngine:
         of the tracer's records with the collected bodies' hashes (driver.method_from marks the
         records after the first method selection). The context closes before gate.close().
         """
-        profile = PROFILES[profile_name]
+        driver = options.checkout if options is not None else None
+        # The checkout run plays a Windows shopper (profiles.CHECKOUT_DESKTOP) in the store's time zone.
+        profile = CHECKOUT_DESKTOP if driver is not None else PROFILES[profile_name]
         result = ScanResult(target_url=target_url)
         result.metadata["profile"] = profile_name
         intercepted: List[RedirectHop] = []
         site = bool(options and options.site)
-        driver = options.checkout if options is not None else None
         if driver is not None and driver.host_allowed is None:
             driver.host_allowed = self.host_allowed  # the cart and checkout URLs keep to the scan's policy
         if options is not None and options.shot_dir:
@@ -426,6 +433,10 @@ class MandacaruEngine:
         links: List[str] = []
 
         # Set viewport and mobile emulation from profile
+        context_options: Dict[str, Any] = {}
+        if driver is not None:
+            from .checkout_check import store_locale
+            context_options["timezone_id"], context_options["locale"] = store_locale(driver.store_host)
         ctx = await browser.new_context(
             user_agent=profile.user_agent_for(browser.version),
             viewport=profile.viewport,
@@ -433,6 +444,7 @@ class MandacaruEngine:
             is_mobile=profile.is_mobile,
             has_touch=profile.has_touch,
             service_workers="block",  # SW fetches would run outside the guarded page
+            **context_options,
         )
         guard: Optional[EgressGuard] = None
         gate: Optional[CheckoutGate] = None
@@ -475,10 +487,15 @@ class MandacaruEngine:
                 cdp = guard.cdp
             # The UA string alone is not enough: client hints would still say HeadlessChrome.
             try:
-                await cdp.send("Emulation.setUserAgentOverride", {
+                override = {
                     "userAgent": profile.user_agent_for(browser.version),
                     "userAgentMetadata": profile.user_agent_metadata(browser.version),
-                })
+                }
+                if profile.nav_platform:
+                    override["platform"] = profile.nav_platform
+                if "locale" in context_options:  # the override would otherwise reset Accept-Language
+                    override["acceptLanguage"] = context_options["locale"]
+                await cdp.send("Emulation.setUserAgentOverride", override)
             except PlaywrightError as e:
                 print(f"[engine] client-hint override failed: {str(e)[:200]}")
 
@@ -815,6 +832,11 @@ class MandacaruEngine:
             }
             if driver.record.get("guard") is not None:  # the count at the context's end, as above
                 driver.record["guard"]["blocked_after_arm"] = len(gate.failed_after_arm)
+            # Data sent to other sites (POSTs, beacons, WebSocket frames): where, how much, and whether
+            # it held the test email. A skimmer that sent the details but not a matchable number shows here.
+            from .checkout_check import EMAIL
+            driver.record["outbound"], driver.record["outbound_more"] = outbound_summary(
+                gate.requests, driver.store_host, EMAIL)
 
         served_url = str(served_resp.url) if served_resp is not None else final_url
         if driver is not None and gate is not None and reads is not None:

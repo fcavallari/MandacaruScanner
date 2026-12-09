@@ -189,7 +189,7 @@ class SiteScanner:
             options = LoadOptions(site=True, shot_dir=shot_dir, full_page=False, checkout=driver)
             since = time.time()
             try:
-                async with self.engine.browser_session() as (browser, proxy):
+                async with self.engine.browser_session(checkout=True) as (browser, proxy):
                     try:
                         result = await self.engine._scan_in_context(browser, root, "default", task_folder,
                                                                     primary=False, options=options)
