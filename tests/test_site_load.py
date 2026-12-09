@@ -36,6 +36,28 @@ async def test_site_load_captures_served_links_scripts_and_injection(site_server
 
 @requires_browser
 @pytest.mark.asyncio
+async def test_site_load_writes_page_source_next_to_the_screenshot(site_server, tmp_path):
+    from mandacaru.src.scanner.engine import LoadOptions
+
+    engine = _site_engine(tmp_path)
+    async with engine.browser_session() as (browser, _proxy):
+        r = await engine._scan_in_context(browser, f"{site_server}/checkout-frames", "default",
+                                          engine.artifacts.create_task_folder("j"), primary=False,
+                                          options=LoadOptions(site=True, shot_dir="pages/3/default"))
+    assert r.metadata["page_source"] == os.path.join("pages", "3", "default", "source")
+    folder = tmp_path / "j" / "pages" / "3" / "default" / "source"
+    index = json.loads((folder / "index.json").read_text())
+    kinds = [f["kind"] for f in index["files"]]
+    assert kinds[:2] == ["served", "rendered"] and "frame" in kinds  # the same-site /about frame
+    served = (folder / "served.html.txt").read_bytes()
+    assert len(served) == r.metadata["served_bytes"] and b"<iframe" in served
+    assert "<iframe" in (folder / "rendered.html.txt").read_text()
+    frame = next(f for f in index["files"] if f["kind"] == "frame" and f["url"].endswith("/about"))
+    assert (folder / frame["file"]).stat().st_size == frame["bytes"] > 0
+
+
+@requires_browser
+@pytest.mark.asyncio
 async def test_site_load_flags_challenge(site_server, tmp_path):
     from mandacaru.src.scanner.engine import LoadOptions
 

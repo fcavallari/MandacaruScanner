@@ -29,6 +29,16 @@ async def test_site_scan_compromised_with_snippet_and_merged_footer(site_server,
     assert pages[0]["loads"][0]["screenshot"].startswith("pages/0/default/landing_")
     assert out.worst_score == 1.0 and out.final_url == f"{site_server}/"
     assert any(a["rel_path"] == pages[0]["loads"][0]["screenshot"] for a in out.artifact_manifest["artifacts"])
+    # The flagged loads keep their page source; every other load's is gone.
+    from mandacaru.src.scanner.page_source import sources_in
+    sources = footer[0]["findings"][0]["details"]["sources"]
+    assert "pages/0/default/source" in sources
+    assert (tmp_path / "site-job" / "pages" / "0" / "default" / "source" / "served.html.txt").is_file()
+    kept = {str(p.relative_to(tmp_path / "site-job")) for p in (tmp_path / "site-job").rglob("source")}
+    assert kept == sources_in(r)
+    listed = {a["rel_path"].rsplit("/source/", 1)[0] + "/source" for a in out.artifact_manifest["artifacts"]
+              if "/source/" in a["rel_path"]}
+    assert listed == kept
 
 
 @requires_browser
@@ -40,6 +50,7 @@ async def test_site_scan_googlebot_only_visitor(site_server, tmp_path, yara_rule
     out = await SiteScanner(_site_engine(tmp_path)).scan(f"{site_server}/g/")
     f = out.report["blocks"][0]["findings"][0]
     assert f["visitors"] == ["googlebot"]
+    assert f["details"]["sources"] == ["pages/0/googlebot/source"]  # the visitor that saw it, no other
 
 
 @requires_browser
@@ -63,6 +74,9 @@ async def test_site_scan_phone_only_redirect_to_another_site_is_suspicious(site_
     assert f["severity"] == "suspicious" and f["visitors"] == ["mobile-ios"]
     assert f["message"] == "Some visitors are sent to a different website"
     assert "/plain/" in f["snippet"]["text"] and "localhost" in f["snippet"]["text"]
+    # The phone's page is the evidence: its source is kept with the finding.
+    assert "pages/0/mobile-ios/source" in f["details"]["sources"]
+    assert (tmp_path / "site-job" / "pages" / "0" / "mobile-ios" / "source" / "rendered.html.txt").is_file()
 
 
 @requires_browser

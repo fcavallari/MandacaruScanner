@@ -12,9 +12,14 @@ import type {
   SiteVerdict,
   Snippet,
 } from '../lib/api';
+import type { ArtifactEntry } from '../lib/api';
 import { artifactUrl } from '../lib/api';
 import { profileLabel } from '../lib/format';
 import CheckoutSection from './CheckoutSection';
+import PageSourceLinks, { sourceFiles } from './PageSourceLinks';
+
+/** The task's artifact manifest, for the page source links in finding details. */
+const Artifacts = React.createContext<ArtifactEntry[]>([]);
 
 /**
  * The site survey report, layout A (spec §6): grouped by where the code lives.
@@ -166,6 +171,10 @@ function FindingDetails({ taskId, finding, block }: { taskId: string; finding: S
   const d = finding.details;
   const profiles = d?.profiles ?? [];
   const screenshots = d?.screenshots ?? [];
+  const artifacts = React.useContext(Artifacts);
+  const sources = (d?.sources ?? [])
+    .map((folder) => ({ folder, files: sourceFiles(artifacts, folder) }))
+    .filter((s) => s.files.length > 0);
   const scoring = d?.scoring ?? [];
   return (
     <details>
@@ -264,6 +273,15 @@ function FindingDetails({ taskId, finding, block }: { taskId: string; finding: S
                 >
                   {shotLabel(rel)}
                 </a>
+              ))}
+            </span>
+          </DetailRow>
+        ) : null}
+        {sources.length > 0 ? (
+          <DetailRow label="Page source">
+            <span className="flex flex-col gap-1">
+              {sources.map((s) => (
+                <PageSourceLinks key={s.folder} taskId={taskId} files={s.files} label={shotLabel(s.folder + '/')} />
               ))}
             </span>
           </DetailRow>
@@ -650,6 +668,7 @@ export default function SiteReport({ taskId, result, jobDate }: { taskId: string
   const external = <ExternalScripts data={report.external_scripts} />;
 
   return (
+    <Artifacts.Provider value={result.artifacts?.artifacts ?? []}>
     <div className="flex flex-col gap-6">
       {/* 1. the verdict */}
       <div>
@@ -720,5 +739,6 @@ export default function SiteReport({ taskId, result, jobDate }: { taskId: string
       {/* 6. what was checked */}
       {v.verdict === 'clean' ? null : checked}
     </div>
+    </Artifacts.Provider>
   );
 }

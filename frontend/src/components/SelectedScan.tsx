@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import type { ArtifactEntry, TaskState } from '../lib/api';
 import { artifactUrl } from '../lib/api';
-import { hostnameOf, redirectCount, relativeTime, verdictOf } from '../lib/format';
+import { hostnameOf, profileLabel, redirectCount, relativeTime, verdictOf } from '../lib/format';
 import DepthGauge from './DepthGauge';
 import FieldScene, { EmptyGround } from './FieldScene';
+import PageSourceLinks, { sourceFiles, sourceFolders } from './PageSourceLinks';
 import ProfileSplit from './ProfileSplit';
 import RedirectChain from './RedirectChain';
 import SiteReport, { SiteVerdictPill } from './SiteReport';
@@ -54,6 +55,13 @@ function StatusMark({ task }: { task: TaskState }) {
       );
     }
   }
+}
+
+/** Whose page source a folder holds: screenshots/source is the requested profile's, profiles/<name>/source the others'. */
+function sourceProfile(folder: string, requested: string | undefined): string {
+  const m = /^profiles\/([^/]+)\/source$/.exec(folder);
+  if (m) return profileLabel(m[1]);
+  return requested ? profileLabel(requested) : 'Landing page';
 }
 
 /** The landing screenshot: the newest PNG under screenshots/ (names carry a timestamp). */
@@ -114,8 +122,14 @@ export default function SelectedScan({
 }) {
   const artifacts = task?.result?.artifacts?.artifacts ?? [];
   const shot = pickShot(artifacts);
+  // Page source is kept only for a probe that found a threat: the requested profile's first.
+  const sources = sourceFolders(artifacts)
+    .sort((a, b) => Number(b === 'screenshots/source') - Number(a === 'screenshots/source') || a.localeCompare(b))
+    .map((folder) => ({ folder, files: sourceFiles(artifacts, folder) }));
   // per-profile shots are linked from the Profiles table instead
-  const otherArtifacts = artifacts.filter((a) => a !== shot && !a.rel_path.startsWith('profiles/'));
+  const otherArtifacts = artifacts.filter(
+    (a) => a !== shot && !a.rel_path.startsWith('profiles/') && !a.rel_path.startsWith('screenshots/source/'),
+  );
 
   return (
     <section id="selected-probe" aria-label="Selected probe" className="bg-surface border border-line rounded-card p-6 flex flex-col gap-6 min-h-[380px] h-full">
@@ -230,6 +244,22 @@ export default function SelectedScan({
               cloaking={task.result.cloaking}
               artifacts={artifacts}
             />
+          ) : null}
+
+          {sources.length > 0 ? (
+            <div>
+              <p className="text-[15px] font-semibold text-ink m-0 mb-2.5">Page source</p>
+              <div className="flex flex-col gap-1.5">
+                {sources.map((s) => (
+                  <PageSourceLinks
+                    key={s.folder}
+                    taskId={task.task_id}
+                    files={s.files}
+                    label={sourceProfile(s.folder, task.result?.variants?.[0]?.profile)}
+                  />
+                ))}
+              </div>
+            </div>
           ) : null}
 
           {otherArtifacts.length > 0 ? (

@@ -100,6 +100,7 @@ class Load:
     reason: Optional[str]
     result: Optional[ScanResult]
     shot: Optional[str]
+    source: Optional[str] = None  # the load's page source folder (page_source.py), relative to the task folder
 
 
 class _Finding:
@@ -130,6 +131,7 @@ class _Finding:
         self.loaded_by: List[str] = []
         self.loaded: List[str] = []
         self.screenshots: List[str] = []
+        self.sources: List[str] = []  # page source folders of the loads it came from (kept for researchers)
         self.scoring: List[str] = []
 
     def out(self, profiles_by_page: Dict[str, set]) -> dict:
@@ -158,6 +160,7 @@ class _Finding:
                 "mechanism": self.mechanism,
                 "profiles": visitors,
                 "screenshots": self.screenshots[:MAX_DETAIL_ITEMS],
+                "sources": self.sources[:MAX_DETAIL_ITEMS],
                 "scoring": self.scoring[:MAX_DETAIL_ITEMS],
                 "initiator": self.initiator,
                 "offsite": self.offsite,
@@ -252,6 +255,7 @@ class _Collector:
             _append(finding.visitors, profile)
         _append(finding.pages, load.page_url)
         _append(finding.screenshots, load.shot)
+        _append(finding.sources, load.source)
         return finding
 
 
@@ -608,7 +612,10 @@ def _landing_snippet(visitors: List[str], landed: Dict[str, str], cloaking: dict
             "match_end": start + len(lines[0][1]), "line": None}
 
 
-def _cloaking(c: _Collector, load: Load, site_host: str, landed: Dict[str, str], offsite_homepage: bool) -> None:
+def _cloaking(c: _Collector, load: Load, site_host: str, landed: Dict[str, str], offsite_homepage: bool,
+              sources: Optional[Dict[str, str]] = None) -> None:
+    """``sources``: the page's loads' page source folders by profile; the sent-away visitors'
+    are kept with the finding (theirs is the page that shows the cloaking)."""
     cloaking = _cloaking_decisive(load)
     severity = "compromised"
     if cloaking is None:
@@ -620,6 +627,8 @@ def _cloaking(c: _Collector, load: Load, site_host: str, landed: Dict[str, str],
     finding = c.add(load, ("cloaking", load.page_url), visitors=visitors or [load.profile], severity=severity,
                     kind="cloaking", message=MESSAGES["cloaking"], snippet=_landing_snippet(visitors, landed, cloaking),
                     origin=None, location=load.page_url, location_kind="page", mechanism="cloaking")
+    for profile in visitors:
+        _append(finding.sources, (sources or {}).get(profile))
     for text in _cloaking_strings(load):
         _append(finding.scoring, text)
 
@@ -678,10 +687,13 @@ def build_blocks_and_overflow(loads: List[Load], site_host: str,
               for l in sorted(loads, key=lambda l: l.page_index) if usable_load(l)]
     profiles_by_page: Dict[str, set] = {}
     landed: Dict[str, Dict[str, str]] = {}  # page URL -> profile -> where that load ended
+    sources: Dict[str, Dict[str, str]] = {}  # page URL -> profile -> that load's page source folder
     for load in usable:
         profiles_by_page.setdefault(load.page_url, set()).add(visitor(load))
         if load.profile != CHECKOUT_PROFILE:
             landed.setdefault(load.page_url, {})[load.profile] = _url(load.result.final_url)
+            if load.source:
+                sources.setdefault(load.page_url, {})[load.profile] = load.source
 
     c = _Collector()
     for load in usable:
@@ -690,7 +702,8 @@ def build_blocks_and_overflow(loads: List[Load], site_host: str,
         _card_inputs(c, load, site_host)
         _behaviour(c, load)
         _checkout_signals(c, load, site_host)
-        _cloaking(c, load, site_host, landed.get(load.page_url, {}), bool(offsite_domain))
+        _cloaking(c, load, site_host, landed.get(load.page_url, {}), bool(offsite_domain),
+                  sources.get(load.page_url, {}))
     if offsite_domain:
         _offsite(c, [l for l in usable if l.page_index == 0], site_host, offsite_domain)
     for load in usable:

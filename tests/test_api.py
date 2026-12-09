@@ -814,6 +814,27 @@ def test_artifact_paths_share_one_validator(tmp_path):
     assert am.create_task_folder("abc-1") == resolve_task_folder(str(tmp_path), "abc-1")
 
 
+def test_saved_page_source_is_served_as_inert_plain_text(client, tmp_path):
+    # A flagged page's HTML holds the attacker's scripts: served from the API's origin as HTML,
+    # it would run in the researcher's browser. Only PNGs keep an image type; everything else
+    # is plain text the browser may not sniff or render.
+    folder = tmp_path / "artifacts" / "srcjob" / "screenshots"
+    (folder / "source").mkdir(parents=True)
+    (folder / "source" / "rendered.html.txt").write_text("<script>alert(1)</script>")
+    (folder / "source" / "index.json").write_text("{}")
+    (folder / "source" / "sneaky.html").write_text("<script>alert(2)</script>")
+    (folder / "landing_1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    for name in ("source/rendered.html.txt", "source/index.json", "source/sneaky.html"):
+        resp = client.get(f"/tasks/srcjob/artifacts/screenshots/{name}")
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == "text/plain; charset=utf-8"
+        assert resp.headers["x-content-type-options"] == "nosniff"
+        assert "sandbox" in resp.headers["content-security-policy"]
+    png = client.get("/tasks/srcjob/artifacts/screenshots/landing_1.png")
+    assert png.headers["content-type"] == "image/png" and png.headers["x-content-type-options"] == "nosniff"
+    assert "content-security-policy" not in png.headers  # "Open full page" shows the PNG as a document
+
+
 def test_scan_rejects_unknown_profile(client):
     # Used to fall back to "default" silently, reporting a persona that never ran.
     resp = client.post("/scan", json={"url": "http://8.8.8.8/", "profile": "no-such-persona"})

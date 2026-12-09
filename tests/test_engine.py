@@ -912,6 +912,32 @@ async def test_clipboard_command_is_decisive(local_site, tmp_path, path, via):
 
 @requires_browser
 @pytest.mark.asyncio
+async def test_a_flagged_probe_keeps_its_page_source(local_site, tmp_path):
+    base, _ = local_site
+    result = await _local_engine(tmp_path).scan(f"{base}/clickfix")
+    assert result.malicious_score == 1.0
+    folder = tmp_path / "local-job" / "screenshots" / "source"
+    assert "navigator.clipboard" in (folder / "rendered.html.txt").read_text()
+    listed = {a["rel_path"] for a in result.metadata["artifact_manifest"]["artifacts"]}
+    assert {"screenshots/source/rendered.html.txt", "screenshots/source/index.json"} <= listed
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_a_probe_without_a_threat_keeps_no_page_source(local_site, tmp_path, monkeypatch):
+    from mandacaru.src.scanner import engine as engine_mod
+
+    # Every local page lands on the IP 127.0.0.1 (ip_landing, 0.5), so "no threat" is forced here.
+    monkeypatch.setattr(engine_mod, "is_threat", lambda result: False)
+    base, _ = local_site
+    result = await _local_engine(tmp_path).scan(f"{base}/clickfix", compare=True)
+    assert not list((tmp_path / "local-job").rglob("source"))
+    listed = [a["rel_path"] for a in result.metadata["artifact_manifest"]["artifacts"]]
+    assert listed and not [p for p in listed if "/source/" in p]
+
+
+@requires_browser
+@pytest.mark.asyncio
 async def test_password_form_page_signals(local_site, tmp_path):
     base, _hits = local_site
     result = await _local_engine(tmp_path).scan(f"{base}/pw")
@@ -1133,9 +1159,13 @@ async def test_every_profile_loads_and_cloaking_is_recorded(local_site, tmp_path
     assert any(f.startswith("[mobile-ios] ClickFix lure text") for f in result.metadata["scoring_findings"])
     # the job's own chain is still the requested (desktop) profile's
     assert result.is_redirect_chain_detected is False
-    shots = [a["rel_path"] for a in result.metadata["artifact_manifest"]["artifacts"]]
+    listed = [a["rel_path"] for a in result.metadata["artifact_manifest"]["artifacts"]]
+    shots = [r for r in listed if r.endswith(".png")]
     assert sum(r.startswith("screenshots/") for r in shots) == 1  # the dashboard's landing shot
     assert {r.split("/")[1] for r in shots if r.startswith("profiles/")} == set(PROFILES) - {"default"}
+    # A threat (ip_landing here) keeps every profile's page source: the cloaked one is the evidence.
+    assert "profiles/mobile-ios/source/rendered.html.txt" in listed
+    assert "screenshots/source/rendered.html.txt" in listed
 
 
 @requires_browser
