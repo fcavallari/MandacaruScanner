@@ -59,6 +59,9 @@ services:
 
   site-worker:
     restart: unless-stopped
+    # Prefetch 1: with acks_late a busy worker otherwise reserves the next surveys (4 by
+    # default) while another site-worker replica sits idle.
+    command: celery -A mandacaru.src.workers.celery_app worker -Q site --concurrency 1 --prefetch-multiplier 1 -O fair --loglevel=info
     environment:
       DATABASE_URL: *db-url
 

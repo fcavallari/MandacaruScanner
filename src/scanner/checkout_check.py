@@ -33,9 +33,22 @@ Content-Length) and searched over their first ``MAX_CHARS`` characters with boun
 stored text is cut. DOM work goes through Playwright locators (its utility world), never the
 page's main world, so the eval capture's seal stays valid and no main-world read of a card input
 is ever made by the scanner (check and the visibility tests are Playwright's own utility-world
-actions; the snapshot and cover probes run in isolated worlds). Fields are filled without any
-keyboard input: from an isolated world, the native value setter and then input, change and blur
-events, so no focus handler can steer the test card into a frame. After ``prepare`` nothing is
+actions; the snapshot and cover probes run in isolated worlds).
+
+Fields are typed the way a shopper types them, because skimmers listen for trusted key events
+(woo field run, 2026-12-09): each field is focused from an isolated world (``el.focus()``), and
+only while the top document's focused element is that field is each character sent through
+``page.keyboard`` (trusted keydown, keypress, input, keyup). Focus is checked again before every
+character; when it isn't the field (a focus handler moved it, say into a provider's frame) typing
+stops and the field gets its value the old way: the native value setter and then input, change
+and blur events, from the isolated world. A space is never a key press (``insert_text`` instead):
+a space on a focused button or checkbox would activate it. Enter and Tab are never sent. The field
+is blurred from the isolated world afterwards. Before the methods the mouse moves over the page
+and the page is scrolled (moves and wheel only, no click: nothing is clicked before the gate is
+armed); when no card input is visible after the methods, the driver waits ``INJECT_WAIT_S`` once
+for one to be injected. After the click it waits ``CLICK_WAIT_S`` and then, while the time left
+allows, ``LINGER_S`` more, and searches localStorage, sessionStorage (from an isolated world) and
+the context's cookies for the test number (``card_stored``). After ``prepare`` nothing is
 requested or navigated to by the driver: no ``goto`` and no ``ctx.request``, so no add-to-cart URL.
 ``deadline`` is absolute ``time.monotonic()`` seconds, checked before each step, each method and
 each field.
@@ -43,6 +56,7 @@ each field.
 import asyncio
 import html as htmllib
 import json
+import random
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -50,7 +64,7 @@ from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 
-from .card_match import TEST_CARDS
+from .card_match import TEST_CARDS, find_card, mask_text
 from .card_read import checkout_snapshot, place_order_cover
 from .card_watch import CARD_SELECTOR
 from .challenge import looks_like_challenge
@@ -99,12 +113,50 @@ ACTION_TIMEOUT_S = 5.0   # one locator action, and never past the deadline
 PROBE_TIMEOUT_S = 5.0    # one isolated-world probe (snapshot, cover)
 COVER_RECHECKS = 3       # a cover is asked about again this many times, the button centred first
 COVER_RECHECK_S = 0.5    # apart (a cookie bar, a chat launcher or blockUI's overlay can let go)
+KEY_DELAY_S = (0.02, 0.06)  # between typed characters, drawn uniformly
+INJECT_WAIT_S = 8.0      # once, when no card input is visible after the methods (juan-bernal's fake
+                         # form came after 3 s in a survey run, 2026-12-09)
+INJECT_POLL_S = 0.5
+LINGER_S = 10.0          # after CLICK_WAIT_S, for late sends; only while LINGER_RESERVE_S stays left
+LINGER_RESERVE_S = 15.0  # left for the engine's analysis after the driver
+MAX_STORAGE_ITEMS = 200  # storage entries read, per storage
+MAX_STORAGE_VALUE_CHARS = 100_000
+MAX_STORED_HITS = 10
+# Mouse path over the viewport, as fractions of its width and height (moves only, never a click).
+WANDER_PATH = ((0.30, 0.20), (0.55, 0.35), (0.45, 0.60), (0.70, 0.55), (0.50, 0.40))
+
+# Country domains and the time zone and locale a shopper there has (store_locale).
+_COUNTRY_LOCALES = {
+    "uk": ("Europe/London", "en-GB"), "au": ("Australia/Sydney", "en-AU"), "nz": ("Pacific/Auckland", "en-NZ"),
+    "ca": ("America/Toronto", "en-CA"), "ie": ("Europe/Dublin", "en-IE"), "de": ("Europe/Berlin", "de-DE"),
+    "at": ("Europe/Vienna", "de-AT"), "ch": ("Europe/Zurich", "de-CH"), "fr": ("Europe/Paris", "fr-FR"),
+    "be": ("Europe/Brussels", "nl-BE"), "nl": ("Europe/Amsterdam", "nl-NL"), "es": ("Europe/Madrid", "es-ES"),
+    "pt": ("Europe/Lisbon", "pt-PT"), "it": ("Europe/Rome", "it-IT"), "gr": ("Europe/Athens", "el-GR"),
+    "pl": ("Europe/Warsaw", "pl-PL"), "se": ("Europe/Stockholm", "sv-SE"), "dk": ("Europe/Copenhagen", "da-DK"),
+    "no": ("Europe/Oslo", "nb-NO"), "fi": ("Europe/Helsinki", "fi-FI"), "za": ("Africa/Johannesburg", "en-ZA"),
+    "in": ("Asia/Kolkata", "en-IN"), "sg": ("Asia/Singapore", "en-SG"), "br": ("America/Sao_Paulo", "pt-BR"),
+    "mx": ("America/Mexico_City", "es-MX"),
+}
+DEFAULT_LOCALE = ("America/New_York", "en-US")
+
+
+def store_locale(host: str) -> Tuple[str, str]:
+    """(IANA time zone, locale) of a shopper in the store's country, from its host's last label
+    (``.co.uk`` and ``.com.au`` included); New York and en-US otherwise (``.com``, an IP address)."""
+    label = (host or "").lower().rstrip(".").rsplit(".", 1)[-1]
+    return _COUNTRY_LOCALES.get(label, DEFAULT_LOCALE)
 
 METHOD_SELECTOR = ('input[type="radio"][name="payment_method"], '
                    'input[type="radio"][name="radio-control-wc-payment-method-options"]')
 PLACE_ORDER_SELECTORS = {"classic": "#place_order", "block": ".wc-block-components-checkout-place-order-button"}
 TERMS_SELECTOR = '#terms, .wc-block-checkout__terms input[type="checkbox"]'
 CARD_INPUT_SELECTOR = CARD_SELECTOR.replace(":is(input,select)", "input", 1)
+# Inputs that say what they take only in their placeholder or aria-label (no name, id or
+# autocomplete), as a skimmer's fake card form does (juan-bernal.com, 2026-12-09: "Card number",
+# "MM / YY", "CVV" over a hidden Stripe form). Those CARD_INPUT_SELECTOR already finds are left out.
+LABELLED_INPUT_SELECTOR = ('input:is([placeholder],[aria-label]):not([type="hidden"],[type="checkbox"],'
+                           '[type="radio"],[type="submit"],[type="button"],[type="password"]):not('
+                           + CARD_INPUT_SELECTOR[len("input"):] + ")")
 # The fixed fake details (the global constraints). Each field's input: id <billing|shipping><_|-><field>.
 BILLING = (("first_name", "Mandacaru"), ("last_name", "Check"), ("address_1", "1 Test Street"),
            ("city", "Testville"), ("postcode", "10001"), ("phone", "5555550100"))
@@ -149,7 +201,8 @@ _FIELDS_JS = r"""
       kept.push(el);
       return { i: kept.length - 1, visible: visible(el), editable: !el.disabled && !el.readOnly,
                empty: el.value === '', autocomplete: cut(el.getAttribute('autocomplete')),
-               name: cut(el.getAttribute('name')), id: cut(el.getAttribute('id')) };
+               name: cut(el.getAttribute('name')), id: cut(el.getAttribute('id')),
+               label: cut((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '')) };
     }));
   }
   globalThis.__mandacaruFields = kept;
@@ -172,6 +225,58 @@ _SET_JS = r"""
 })(__I__, __V__)
 """
 
+# Typing (all in the fill's isolated world, on the fields _FIELDS_JS kept): the focused element of
+# the top document, walked down through open shadow roots, is the kept field.
+_IS_FOCUSED = r"""((el) => {
+  let a = document.activeElement;
+  for (let d = 0; a && a !== el && a.shadowRoot && a.shadowRoot.activeElement && d < 20; d++) {
+    a = a.shadowRoot.activeElement;
+  }
+  return !!el && el.isConnected && a === el;
+})"""
+# Focus the kept field (scrolled into view, the page's own focus handlers run), then report whether
+# it holds the focus. One expression each: evaluated again and again in the same world.
+_FOCUS_JS = r"""
+((i, focused) => {
+  const el = (globalThis.__mandacaruFields || [])[i];
+  if (!el || !el.isConnected) return false;
+  try { el.scrollIntoView({block: 'center', behavior: 'instant'}); } catch (e) {}
+  el.focus();
+  return focused(el);
+})(__I__, """ + _IS_FOCUSED + ")"
+_FOCUSED_JS = "((i, focused) => focused((globalThis.__mandacaruFields || [])[i]))(__I__, " + _IS_FOCUSED + ")"
+# The field reads what was typed: the same text, or (a formatting input) the same digits.
+_HOLDS_JS = r"""
+((i, v) => {
+  const el = (globalThis.__mandacaruFields || [])[i];
+  if (!el || !el.isConnected) return false;
+  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const now = Object.getOwnPropertyDescriptor(proto, 'value').get.call(el);
+  const digits = (s) => s.replace(/\D/g, '');
+  return now === v || (digits(v).length > 0 && digits(now) === digits(v));
+})(__I__, __V__)
+"""
+_BLUR_JS = r"""((i) => { const el = (globalThis.__mandacaruFields || [])[i]; if (el && el.isConnected) el.blur(); return true; })(__I__)"""
+# Storage entries, cut, for the card search (read in an isolated world of the top document).
+_STORAGE_JS = r"""
+(() => {
+  const out = [];
+  for (const name of ['localStorage', 'sessionStorage']) {
+    let s = null;
+    try { s = window[name]; } catch (e) { s = null; }
+    if (!s) continue;
+    const n = Math.min(s.length, __MAX_ITEMS__);
+    for (let i = 0; i < n; i++) {
+      try {
+        const k = s.key(i);
+        out.push([name, String(k).slice(0, 200), String(s.getItem(k)).slice(0, __MAX_CHARS__)]);
+      } catch (e) {}
+    }
+  }
+  return out;
+})()
+"""
+
 _CARD_ROLES = (  # (role, substrings of the name or id), the first match wins
     ("card_cvc", ("cvc", "cvv", "cvn", "csc", "cardcode", "card_code", "card-code")),
     ("card_exp", ("exp",)),
@@ -180,6 +285,36 @@ _CARD_ROLES = (  # (role, substrings of the name or id), the first match wins
 )
 _AUTOCOMPLETE_ROLES = {"cc-number": "card_number", "cc-exp": "card_expiry", "cc-exp-month": "card_exp_month",
                        "cc-exp-year": "card_exp_year", "cc-csc": "card_cvc"}
+# A placeholder or aria-label, whole (after trimming), in the languages the stores use; the first
+# match wins. Bounded: labels are cut to 200 characters and the patterns have no nested repeats.
+_LABEL_ROLES = (
+    ("card_cvc", re.compile(r"^(?:cvv2?|cvc2?|cvn|csc|cid|security code|card code|código de seguridad|"
+                            r"codigo de seguridad|code de sécurité|cryptogramme|prüfnummer|sicherheitscode|"
+                            r"codice di sicurezza|código de segurança)\b", re.IGNORECASE)),
+    ("card_expiry", re.compile(r"^(?:mm\s{0,3}/\s{0,3}(?:yy|aa|jj)(?:yy|aa|jj)?|(?:expiry|expiration)(?: date)?|"
+                               r"exp\.?(?: date)?|valid thru|fecha de (?:caducidad|vencimiento)|caducidad|"
+                               r"vencimiento|date d'expiration|ablaufdatum|gültig bis|scadenza|validade)\b",
+                               re.IGNORECASE)),
+    ("card_number", re.compile(r"^(?:(?:credit |debit )?card number|card no\.?|número de (?:la )?tarjeta|"
+                               r"numero de (?:la )?tarjeta|numéro de (?:la )?carte|kartennummer|"
+                               r"numero (?:della )?carta|kaartnummer|número do cartão)\b", re.IGNORECASE)),
+)
+
+
+def card_label_role(label: Optional[str]) -> Optional[str]:
+    """What an input takes, from its placeholder or aria-label alone: ``card_number``,
+    ``card_expiry`` or ``card_cvc``, or None. For inputs with no name, id or autocomplete to go by."""
+    text = " ".join((label or "")[:200].split())
+    for role, pattern in _LABEL_ROLES:
+        if pattern.search(text):
+            return role
+    return None
+
+
+def card_form_roles(roles: List[Optional[str]]) -> bool:
+    """Visible labelled inputs of these roles make a card form: a number with an expiry or a code.
+    A lone "Card number" (a loyalty or gift card field) doesn't, so the test card never goes there."""
+    return "card_number" in roles and bool({"card_expiry", "card_cvc"} & set(roles))
 
 CLASSIC_SELECTOR = "form.checkout"
 BLOCK_SELECTOR = ".wc-block-checkout, .wp-block-woocommerce-checkout, .wc-block-components-checkout-place-order-button"
@@ -386,9 +521,16 @@ class CheckoutDriver:
             "clicked": False, "order_request_failed": False, "stopped": None, "checkout_url": None,
             "snapshots": [], "cover": None, "guard": None, "not_clicked": None, "no_submit": False,
             "card_typed": False,
+            "keyboard": [],        # fields typed with key events (the rest got the setter)
+            "mouse_moved": False,  # the mouse moved over the page and it was scrolled, before the methods
+            "inject_wait": False,  # no card input was visible after the methods: waited once for one
+            "card_stored": [],     # the test number found in storage: where, key (masked), encoding
+            "card_by_label": [],   # card fields known only by placeholder / aria-label, filled
         }
         self._root_scheme_port = _port(urlsplit(self.root))
         self._at = "product"  # the step under way, for a deadline hit inside a request
+        self._typed_by_keys = False  # the last _type() filled its field with key events
+        self._inject_left = INJECT_WAIT_S  # shared by the waits before and after the details
 
     # ---------- bookkeeping
 
@@ -623,6 +765,8 @@ class CheckoutDriver:
             self._stop(self._at, "deadline")
         finally:
             inflight.close()
+        if "card_number" in self.record["filled"] and not page.is_closed() and self._left_s() > 0:
+            await self._stored(page, cdp, frame_id)  # a number kept for later, sent or not
 
     # ---------- methods, form, guard and click
 
@@ -732,13 +876,28 @@ class CheckoutDriver:
             return False
 
     async def _visible_cards(self, main: Any) -> int:
-        """Visible card inputs of the top document (the snapshot counts hidden ones too)."""
+        """Visible card inputs of the top document (the snapshot counts hidden ones too), including
+        those known only by their placeholder or aria-label (``card_label_role``)."""
         inputs = main.locator("css=" + CARD_SELECTOR)
+        labelled = main.locator("css=" + LABELLED_INPUT_SELECTOR)
         try:
             count = await self._bounded(inputs.count)
+            more = await self._bounded(labelled.count)
         except (PlaywrightError, asyncio.TimeoutError):
             return 0
-        return sum([await self._visible(inputs.nth(i)) for i in range(min(count, MAX_CARD_INPUTS))])
+        seen = sum([await self._visible(inputs.nth(i)) for i in range(min(count, MAX_CARD_INPUTS))])
+        roles = []
+        for i in range(min(more, MAX_CARD_INPUTS)):
+            field = labelled.nth(i)
+            try:
+                label = " ".join([await self._bounded(lambda a=a: field.get_attribute(a)) or ""
+                                  for a in ("placeholder", "aria-label")])
+            except (PlaywrightError, asyncio.TimeoutError):
+                continue
+            role = card_label_role(label)
+            if role and await self._visible(field):
+                roles.append(role)
+        return seen + (len(roles) if card_form_roles(roles) else 0)
 
     def _filled(self, name: str) -> None:
         if name not in self.record["filled"]:
@@ -761,15 +920,60 @@ class CheckoutDriver:
             return False
         return done is True
 
-    async def _fill_form(self, page: Any, cdp: Any, frame_id: str) -> bool:
-        """The fixed details into visible, empty, editable fields, then the test card into the top
-        document's visible card inputs, with no keyboard input at all (``_SET_JS`` in an isolated
-        world). A provider's iframe, or any other frame, is never entered. False: stopped."""
+    async def _field_eval(self, cdp: Any, context: int, script: str, index: int, value: str = "") -> Any:
+        try:
+            return await self._world_eval(cdp, context, script.replace("__I__", str(int(index)))
+                                          .replace("__V__", json.dumps(value)))
+        except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as exc:
+            print(f"[checkout] field probe failed: {str(exc)[:200]}")
+            return None
+
+    async def _type(self, page: Any, cdp: Any, context: int, index: int, value: str) -> bool:
+        """Type ``value`` into kept field ``index`` with key events, only while that field holds the
+        focus (checked before every character); else, or when the field doesn't read back what was
+        typed, set it with ``_set``. A space goes in as text, never as a key press. True: filled
+        (``keyboard`` says which way)."""
+        self._typed_by_keys = False
+        if await self._field_eval(cdp, context, _FOCUS_JS, index) is True:
+            typed = 0
+            for ch in value:
+                if await self._field_eval(cdp, context, _FOCUSED_JS, index) is not True:
+                    break
+                try:
+                    if ch == " ":
+                        await self._bounded(lambda: page.keyboard.insert_text(" "))
+                    else:
+                        await self._bounded(lambda c=ch: page.keyboard.type(c))
+                except (PlaywrightError, asyncio.TimeoutError) as exc:
+                    print(f"[checkout] key not typed: {str(exc)[:200]}")
+                    break
+                typed += 1
+                await asyncio.sleep(max(0.0, min(random.uniform(*KEY_DELAY_S), self._left_s())))
+            held = typed == len(value) and await self._field_eval(cdp, context, _HOLDS_JS, index, value) is True
+            await self._field_eval(cdp, context, _BLUR_JS, index)
+            if held:
+                self._typed_by_keys = True
+                return True
+        return await self._set(cdp, context, index, value)
+
+    def _keyboard(self, name: str) -> None:
+        if self._typed_by_keys and name not in self.record["keyboard"]:
+            self.record["keyboard"].append(name)
+
+    async def _fill_form(self, page: Any, cdp: Any, frame_id: str, details: bool = True,
+                         cards: bool = True) -> bool:
+        """The fixed details (``details``) into visible, empty, editable fields, then the test card
+        (``cards``) into the top document's visible card inputs, each typed with ``_type`` (key events
+        only while the field holds the focus, else ``_SET_JS`` in an isolated world). A provider's
+        iframe, or any other frame, is never entered on purpose. False: stopped."""
         targets = [(f"{prefix}_{field}", value, [f'input[id="{prefix}{sep}{field}"]' for sep in ("_", "-")])
-                   for field, value in BILLING for prefix in ("billing", "shipping")]
-        targets.append(("email", EMAIL, list(EMAIL_SELECTORS)))
+                   for field, value in BILLING for prefix in ("billing", "shipping")] if details else []
+        if details:
+            targets.append(("email", EMAIL, list(EMAIL_SELECTORS)))
         groups = [[selector, 1] for _name, _value, selectors in targets for selector in selectors]
-        groups.append([CARD_INPUT_SELECTOR, MAX_CARD_INPUTS])
+        if cards:
+            groups.append([CARD_INPUT_SELECTOR, MAX_CARD_INPUTS])
+            groups.append([LABELLED_INPUT_SELECTOR, MAX_CARD_INPUTS])
         try:
             world = await self._bounded(lambda: cdp.send("Page.createIsolatedWorld", {
                 "frameId": frame_id, "worldName": "mandacaru-checkout-fill"}), PROBE_TIMEOUT_S)
@@ -792,21 +996,39 @@ class CheckoutDriver:
                     continue
                 if not await self._ready(page, "fill"):
                     return False
-                if await self._set(cdp, context, field["i"], value):
+                if await self._type(page, cdp, context, field["i"], value):
                     self._filled(name)
+                    self._keyboard(name)
                 break
-        for field in next(fields) or []:
+        if not cards:
+            return True
+        named, labelled = next(fields) or [], next(fields) or []
+        roles = [card_label_role(f.get("label")) for f in labelled
+                 if isinstance(f, dict) and f.get("visible") is True]
+        if not card_form_roles(roles):
+            labelled = []  # a lone "Card number" (a loyalty or gift card) is no card form
+        for field in [(f, False) for f in named] + [(f, True) for f in labelled]:
+            field, by_label = field
             if not (isinstance(field, dict) and field.get("visible") is True and field.get("editable") is True
                     and isinstance(field.get("i"), int)):
                 continue
-            role = card_role(field.get("autocomplete"), field.get("name"), field.get("id"))
+            role = (card_label_role(field.get("label")) if by_label
+                    else card_role(field.get("autocomplete"), field.get("name"), field.get("id")))
             value = card_value(role, self.card) if role else None
             if value is None:
                 continue
             if not await self._ready(page, "fill"):
                 return False
-            if await self._set(cdp, context, field["i"], value):
+            if field.get("empty") is True:
+                filled = await self._type(page, cdp, context, field["i"], value)
+            else:  # typing would add to what is there
+                self._typed_by_keys = False
+                filled = await self._set(cdp, context, field["i"], value)
+            if filled:
                 self._filled(role)
+                self._keyboard(role)
+                if by_label and role not in self.record["card_by_label"]:
+                    self.record["card_by_label"].append(role)
                 if role == "card_number":
                     self.record["card_typed"] = True
         return True
@@ -892,9 +1114,77 @@ class CheckoutDriver:
             return none
         return cover
 
+    async def _wander(self, page: Any) -> None:
+        """Move the mouse over the page and scroll it down and back: what a shopper's arrival looks
+        like to a skimmer waiting for ``mousemove`` or ``scroll``. Moves and wheel only, never a click."""
+        size = page.viewport_size or {"width": 1280, "height": 800}
+        try:
+            for fx, fy in WANDER_PATH:
+                await self._bounded(lambda x=fx, y=fy: page.mouse.move(size["width"] * x, size["height"] * y,
+                                                                       steps=random.randint(8, 16)))
+                await asyncio.sleep(max(0.0, min(random.uniform(0.05, 0.2), self._left_s())))
+            for dy in (400, 400, -800):
+                await self._bounded(lambda d=dy: page.mouse.wheel(0, d))
+                await asyncio.sleep(max(0.0, min(0.25, self._left_s())))
+            self.record["mouse_moved"] = True
+        except (PlaywrightError, asyncio.TimeoutError) as exc:
+            print(f"[checkout] mouse not moved: {str(exc)[:200]}")
+
+    async def _wait_for_injected_cards(self, page: Any, main: Any) -> None:
+        """No card input is visible: wait for code to put one in the page, at most ``INJECT_WAIT_S``
+        across every call of the run (it is called before and after the details)."""
+        if self._inject_left <= 0 or await self._visible_cards(main) > 0:
+            return
+        self.record["inject_wait"] = True
+        start = time.monotonic()
+        end = start + min(self._inject_left, max(0.0, self._left_s() - LINGER_RESERVE_S))
+        try:
+            while time.monotonic() < end:
+                await asyncio.sleep(INJECT_POLL_S)
+                if await self._visible_cards(main) > 0:
+                    return
+        finally:
+            self._inject_left -= time.monotonic() - start
+
+    async def _stored(self, page: Any, cdp: Any, frame_id: str) -> None:
+        """The test number in the top document's localStorage or sessionStorage (read from an
+        isolated world) or in the context's cookies: ``card_stored`` entries (key masked)."""
+        found: List[Dict[str, str]] = []
+        entries: List[Any] = []
+        try:
+            world = await self._bounded(lambda: cdp.send("Page.createIsolatedWorld", {
+                "frameId": frame_id, "worldName": "mandacaru-checkout-storage"}), PROBE_TIMEOUT_S)
+            context = world.get("executionContextId") if isinstance(world, dict) else None
+            if isinstance(context, int):
+                got = await self._world_eval(cdp, context, _STORAGE_JS.replace("__MAX_ITEMS__", str(MAX_STORAGE_ITEMS))
+                                             .replace("__MAX_CHARS__", str(MAX_STORAGE_VALUE_CHARS)))
+                entries = got if isinstance(got, list) else []
+        except (PlaywrightError, RuntimeError, asyncio.TimeoutError, _OutOfTime) as exc:
+            print(f"[checkout] storage not read: {str(exc)[:200]}")
+        try:
+            cookies = await self._bounded(page.context.cookies, PROBE_TIMEOUT_S)
+        except (PlaywrightError, asyncio.TimeoutError, _OutOfTime) as exc:
+            print(f"[checkout] cookies not read: {str(exc)[:200]}")
+            cookies = []
+        for cookie in cookies[:MAX_STORAGE_ITEMS]:
+            entries.append(["cookie", str(cookie.get("name", ""))[:200],
+                            unquote(str(cookie.get("value", "")))[:MAX_STORAGE_VALUE_CHARS]])
+        for entry in entries:
+            if not (isinstance(entry, list) and len(entry) == 3 and all(isinstance(x, str) for x in entry)):
+                continue
+            where, key, value = entry
+            hit = find_card((key + "\n" + value).encode("utf-8", "replace"), self.card)
+            if hit is None:
+                continue
+            found.append({"where": where, "key": mask_text(key, self.card)[:100], "encoding": hit[0]})
+            if len(found) >= MAX_STORED_HITS:
+                break
+        self.record["card_stored"] = found
+
     async def _checkout(self, page: Any, cdp: Any, gate: Any, frame_id: str, inflight: _InFlight) -> None:
         main = page.main_frame  # every locator below is the top document's: frames are never entered
         await self._snapshot(cdp, frame_id, "load")
+        await self._wander(page)
 
         # 1. Each payment method in turn (at most 5, the list read again each time).
         attempted: List[str] = []  # every value tried (at most MAX_METHODS), selected or not
@@ -937,10 +1227,23 @@ class CheckoutDriver:
                 await self._settle(page, inflight)
             self.record["method"] = chosen[:MAX_METHOD_CHARS]
 
-        # 3. The form: the test details, the test card, the terms.
+        # 3. The form: the test details, the test card, the terms. A card form a skimmer injects
+        # late (after the mouse moved, or a while after a method was chosen) is waited for once.
         if not await self._ready(page, "fill"):
             return
-        if not (await self._fill_form(page, cdp, frame_id) and await self._tick_terms(page, main)):
+        await self._wait_for_injected_cards(page, main)
+        if not await self._ready(page, "fill"):
+            return
+        if not await self._fill_form(page, cdp, frame_id, cards=False):
+            return
+        # The typed details make the store refresh the order review (update_order_review), which can
+        # re-render the payment box and with it a card form already found (juan-bernal.com's fake form,
+        # 2026-12-09, was put back after it): settle, wait for card inputs again, then read them fresh.
+        await self._settle(page, inflight)
+        await self._wait_for_injected_cards(page, main)
+        if not await self._ready(page, "fill"):
+            return
+        if not (await self._fill_form(page, cdp, frame_id, details=False) and await self._tick_terms(page, main)):
             return
         self._step("fill", True)
 
@@ -995,6 +1298,9 @@ class CheckoutDriver:
         except (PlaywrightError, asyncio.TimeoutError) as exc:
             print(f"[checkout] Place Order click failed: {str(exc)[:200]}")
         await asyncio.sleep(max(0.0, min(CLICK_WAIT_S, self._left_s())))
+        linger = min(LINGER_S, self._left_s() - LINGER_RESERVE_S)  # late sends, while time allows
+        if linger > 0:
+            await asyncio.sleep(linger)
 
         # 6. What the click sent: an order request among the requests the armed gate failed.
         failed = list(gate.failed_after_arm)

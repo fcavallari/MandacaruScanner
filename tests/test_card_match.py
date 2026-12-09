@@ -281,6 +281,39 @@ def test_masked_window_edges():
     assert n not in snippet["text"] and len(snippet["text"].encode()) <= 600
 
 
+def test_outbound_summary_groups_sends_to_other_sites():
+    from mandacaru.src.scanner.card_match import outbound_summary
+
+    email = "checkout-check@checkout-check.invalid"
+    requests = [
+        _request("https://evil.example/c", b"e=checkout-check%40checkout-check.invalid", phase="before"),
+        _request("https://evil.example/c", b"x" * 10, phase="after"),
+        _request("wss://evil.example/ws", b"{\"email\":\"" + email.encode() + b"\"}", method="WebSocket"),
+        _request("https://evil.example/pixel.gif", method="GET"),          # a page view: left out
+        _request("https://api.stripe.com/v1/tokens", b"card=1"),           # a provider: left out
+        _request("https://shop.example/wp-admin/admin-ajax.php", b"a=1"),  # the store's own site: left out
+    ]
+    out, more = outbound_summary(requests, "shop.example", email)
+    assert more == 0
+    assert out == [
+        {"host": "evil.example", "method": "POST", "count": 2,
+         "bytes": len(b"e=checkout-check%40checkout-check.invalid") + 10, "email": True,
+         "phases": ["before", "after"]},
+        {"host": "evil.example", "method": "WebSocket", "count": 1,
+         "bytes": len(email) + len("{\"email\":\"\"}"), "email": True, "phases": ["after"]},
+    ]
+    many = [_request(f"https://h{i}.example/c") for i in range(35)]
+    out, more = outbound_summary(many, "shop.example", email, limit=30)
+    assert len(out) == 30 and more == 5
+
+
+def test_mask_text_hides_the_number():
+    from mandacaru.src.scanner.card_match import mask_text
+
+    masked = mask_text("cc_5555555555554444_x", "5555555555554444")
+    assert "5555555555554444" not in masked and masked.endswith("4444_x")
+
+
 def test_card_hits_cap_and_skip():
     from mandacaru.src.scanner.card_match import card_hits
 

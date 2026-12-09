@@ -11,7 +11,7 @@ or grouped). A number sent through anything else (XOR, a cipher, per-digit escap
 import base64
 import hashlib
 from typing import Dict, List, Optional, Sequence, Tuple
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from .code_origin import PAYMENT_PROVIDERS, _owner_key
 from .site_identity import on_site
@@ -280,6 +280,54 @@ def request_class(url: str, store_host: str) -> str:
 
 def _mask_url(url: bytes, number: str) -> str:
     return _masked(url, number)[0].decode("utf-8", "replace").replace("\x00", "")
+
+
+def mask_text(text: str, number: str) -> str:
+    """``text`` with every form of ``number`` in it masked to its last four digits."""
+    return _mask_url(str(text or "").encode("utf-8", "replace")[:MAX_SCAN_BYTES], number)
+
+
+MAX_OUTBOUND = 30  # outbound_summary entries kept
+
+
+def outbound_summary(requests: list, store_host: str, email: str,
+                     limit: int = MAX_OUTBOUND) -> Tuple[List[dict], int]:
+    """The data the checkout page sent to other sites (``request_class`` ``other``), grouped by
+    host and method: ``host``, ``method`` (``WebSocket`` for a socket's frames), ``count``,
+    ``bytes`` (summed body sizes as recorded), ``email`` (the test email, plain or URL-encoded,
+    was in a URL or body) and ``phases``. GETs and HEADs are left out (page views and pixels).
+    At most ``limit`` groups, in first-seen order, and how many more there were. No body is kept."""
+    needles = [email.encode("utf-8")] if email else []
+    if email:
+        needles.append(quote(email, safe="").encode("ascii"))
+    groups: Dict[Tuple[str, str], dict] = {}
+    beyond = set()
+    for request in requests:
+        method = str(getattr(request, "method", "") or "")
+        if method.upper() in ("GET", "HEAD", "OPTIONS"):
+            continue
+        url = str(getattr(request, "url", "") or "")
+        if request_class(url, store_host) != "other":
+            continue
+        host = _host(url)[:MAX_URL_CHARS]
+        key = (host, method[:20])
+        body = request.body if isinstance(request.body, (bytes, bytearray)) else b""
+        if key not in groups:
+            if len(groups) >= limit:
+                beyond.add(key)
+                continue
+            groups[key] = {"host": host, "method": method[:20], "count": 0, "bytes": 0, "email": False,
+                           "phases": []}
+        entry = groups[key]
+        entry["count"] += 1
+        entry["bytes"] += len(body)
+        head = url.encode("utf-8", "replace")[:MAX_SCAN_BYTES]
+        if not entry["email"] and any(n in head or n in body for n in needles):
+            entry["email"] = True
+        phase = str(getattr(request, "phase", "") or "")
+        if phase and phase not in entry["phases"]:
+            entry["phases"].append(phase)
+    return list(groups.values()), len(beyond)
 
 
 def card_hits(requests: list, number: str, store_host: str, limit: int = 20) -> Tuple[List[dict], int]:

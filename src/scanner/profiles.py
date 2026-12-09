@@ -28,6 +28,8 @@ class BrowserProfile:
     hint_platform: str = "Linux"
     hint_platform_version: str = ""
     hint_model: str = ""
+    # navigator.platform (Emulation.setUserAgentOverride's `platform`); "" leaves the browser's own.
+    nav_platform: str = ""
 
     def user_agent_for(self, browser_version: str) -> str:
         return self.user_agent.replace("{chrome}", _major(browser_version))
@@ -57,6 +59,16 @@ def _major(browser_version: str) -> str:
 
 DESKTOP_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome}.0.0.0 Safari/537.36"
 DESKTOP_VIEWPORT = {"width": 1920, "height": 1080}
+WINDOWS_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/{chrome}.0.0.0 Safari/537.36")
+
+# The checkout test run's visitor (engine.py uses it whenever a CheckoutDriver runs the load): a
+# Windows desktop, the shopper skimmers are written for; some skip Linux visitors. Not in
+# PROFILES, so the API can't be asked for it and the survey's own loads are unchanged.
+CHECKOUT_DESKTOP = BrowserProfile(
+    name="Checkout Desktop (Windows)", user_agent=WINDOWS_UA, viewport=DESKTOP_VIEWPORT,
+    hint_platform="Windows", hint_platform_version="15.0.0", nav_platform="Win32",
+)
 
 PROFILES = {
     "default": BrowserProfile(name="Default Desktop", user_agent=DESKTOP_UA, viewport=DESKTOP_VIEWPORT),

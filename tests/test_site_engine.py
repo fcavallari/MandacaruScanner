@@ -208,7 +208,7 @@ class _FakeEngine:
     async def host_allowed(self, host):
         return True
 
-    def browser_session(self):
+    def browser_session(self, checkout=False):
         from contextlib import asynccontextmanager
 
         class Proxy:
