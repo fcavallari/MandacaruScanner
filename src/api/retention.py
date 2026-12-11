@@ -44,7 +44,8 @@ def _expired_record(job: models.ScanJob, now: datetime) -> models.ExpiredScan:
     return models.ExpiredScan(
         id=job.id,
         kind=job.kind or "url",
-        target_url=None if job.kind == "paste" else job.target_url,
+        # Pasted text has no target (its job's target_url is empty); a pasted URL keeps its URL.
+        target_url=job.target_url or None,
         profile=job.profile,
         site_host=job.site_host,
         compare=options["compare"],

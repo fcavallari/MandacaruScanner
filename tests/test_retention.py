@@ -130,7 +130,8 @@ def test_an_old_paste_goes_with_its_body(Session, artifacts):
     from mandacaru.src.database import models
 
     with Session() as s:
-        _job(s, "paste-1", 31, kind="paste", target="paste")
+        _job(s, "paste-1", 31, kind="paste", target="")
+        _job(s, "paste-url", 31, kind="paste", target="https://cdn.example/app.js")
         _body(s, "c" * 64, days_seen=31)
         _occurrence(s, "paste-1", "c" * 64)
         s.commit()
@@ -140,8 +141,10 @@ def test_an_old_paste_goes_with_its_body(Session, artifacts):
     with Session() as s:
         assert s.query(models.ScanJob).count() == 0
         assert s.query(models.ScriptBody).count() == 0
-        record = s.get(models.ExpiredScan, "paste-1")
-    assert (record.kind, record.target_url) == ("paste", None)
+        text = s.get(models.ExpiredScan, "paste-1")
+        url = s.get(models.ExpiredScan, "paste-url")
+    assert (text.kind, text.target_url) == ("paste", None)
+    assert (url.kind, url.target_url) == ("paste", "https://cdn.example/app.js")
 
 
 def test_each_purged_job_leaves_a_record_with_its_options(Session, artifacts):
