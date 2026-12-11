@@ -17,7 +17,7 @@ from sqlalchemy import func
 
 from ..analysis import jsdecoder, runs
 from ..database import models
-from ..database.script_store import store_paste
+from ..database.script_store import PASTE, store_paste
 from ..database.session import SessionLocal
 from ..workers.celery_app import dispatch_analysis, dispatch_emulation, run_paste_fetch
 
@@ -36,7 +36,7 @@ REFERRERS = {"none": runs.NO_REFERRER, "search": "https://www.google.com/"}
 SOURCE_STATES = (jsdecoder.COULD_NOT_READ, jsdecoder.TOO_LARGE)
 # Scanner marks (stamped on each occurrence at scan time): a mark of one of these kinds means a
 # scanner finding points at the script; "obfuscator:<marker>" means it shows obfuscation.
-FINDING_MARKS = ("yara:", "runtime_code", "injection", "flagged_script")
+FINDING_MARKS = ("yara:", "runtime_code", "injection")
 
 
 # ---------- expired and missing scans ----------
@@ -517,7 +517,7 @@ def create_text_paste(text: str) -> dict:
     db = SessionLocal()
     try:
         # target_url is "" for pasted text: /tasks returns it for every row, so it never holds the text.
-        db.add(models.ScanJob(id=job_id, target_url="", profile="default", kind="paste", status="completed"))
+        db.add(models.ScanJob(id=job_id, target_url="", profile="default", kind=PASTE, status="completed"))
         db.commit()
         sha = store_paste(db, job_id, data)
         _queue_now(db, sha, jsdecoder.current_build())
@@ -532,7 +532,7 @@ def create_url_paste(url: str) -> dict:
     job_id = str(uuid.uuid4())
     db = SessionLocal()
     try:
-        job = models.ScanJob(id=job_id, target_url=url, profile="default", kind="paste", status="queued")
+        job = models.ScanJob(id=job_id, target_url=url, profile="default", kind=PASTE, status="queued")
         db.add(job)
         db.commit()
         try:

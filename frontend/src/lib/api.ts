@@ -368,7 +368,7 @@ export interface ScriptRow {
   occurrences: ScriptOccurrence[];
   differing: boolean; // its URL served other code to other loads of this scan
   cut_from: number | null;
-  scanner_marks: string[]; // yara:<rule>, runtime_code, injection, flagged_script, obfuscator:<marker>
+  scanner_marks: string[]; // yara:<rule>, runtime_code, injection, obfuscator:<marker>
   scanner_finding: boolean;
   obfuscation: boolean;
   site_count: number; // distinct registered domains among unexpired scans that ran it

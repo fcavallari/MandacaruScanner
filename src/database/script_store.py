@@ -6,7 +6,7 @@ ascending hash order (so two loads sharing bodies can't deadlock each other) and
 """
 import hashlib
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, List, Optional
 
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -125,12 +125,3 @@ def store_load(session: Session, job_id: str, profile: str, page_url: str, final
                 raise
     return []  # pragma: no cover - the loop returns or raises
 
-
-def analysed_or_queued(session: Session, hashes: Iterable[str], build: str) -> set:
-    """The hashes that already have an analysis row for ``build``."""
-    hashes = list(hashes)
-    if not hashes:
-        return set()
-    rows = session.query(models.ScriptAnalysis.sha256).filter(
-        models.ScriptAnalysis.build == build, models.ScriptAnalysis.sha256.in_(hashes))
-    return {sha for (sha,) in rows}

@@ -116,7 +116,6 @@ def run_scan_worker(job_id: str, url: str, profile: str, task_folder: Optional[s
         _forget_scripts(db, job_id)
         db.commit()
 
-        # artifacts land in ARTIFACTS_DIR/<job_id>; every load's scripts go to the script store
         engine = MandacaruEngine(task_id=job_id, script_sink=make_script_sink(job_id, url))
 
         # EXECUTION: Bridge Sync Celery -> Async Playwright
@@ -293,7 +292,6 @@ def run_site_scan_worker(job_id: str, homepage_url: str, checkout: bool = False)
         _forget_scripts(db, job_id)
         db.commit()
 
-        # artifacts land in ARTIFACTS_DIR/<job_id>; every load's scripts go to the script store
         engine = MandacaruEngine(task_id=job_id, script_sink=make_script_sink(job_id, homepage_url))
         outcome = run_async(SiteScanner(engine).scan(homepage_url, checkout=checkout,
                                                      checkout_card=pick_test_card(job_id)))
@@ -377,7 +375,7 @@ def run_paste_fetch(job_id: str, url: str):
         job.status = "running"
         job.updated_at = utcnow()
         db.commit()
-        db.query(models.ScanScript).filter_by(job_id=job_id).delete()  # a re-delivered message
+        _forget_scripts(db, job_id)  # a re-delivered message
         db.commit()
 
         outcome = run_async(paste_fetch.fetch(MandacaruEngine(task_id=job_id), url))

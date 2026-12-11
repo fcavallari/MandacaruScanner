@@ -2,7 +2,7 @@ import React from 'react';
 import type { CheckoutChange, CheckoutScript, CheckoutStep, SiteCheckout } from '../lib/api';
 import { API_BASE } from '../lib/api';
 import { profileLabel } from '../lib/format';
-import { scriptHash, SHA256 } from '../lib/route';
+import { JOB_ID, scriptHash, SHA256 } from '../lib/route';
 import type { KeptScripts } from './ScriptsTab';
 
 /**
@@ -198,7 +198,6 @@ function ScriptGroup({ title, scripts, kept }: { title: string; scripts: Checkou
   );
 }
 
-const JOB_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** "Compared with the check of <date>" when the page already knows that job's date; else the job itself, linked
  *  to the API's results (the dashboard has no page per job). */

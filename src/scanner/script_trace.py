@@ -273,7 +273,6 @@ def find_injections(records: List[Dict[str, Any]], page_url: str, served_html: O
             "markers": markers,
             "body_markers": _markers_of(script_bodies[url]) if url in script_bodies else [],
             "context": context,
-            # The kept bodies of the loaded script and of the initiating file, when kept.
             "body_sha256": _sha256(script_bodies[url]) if url in script_bodies else None,
             "initiator_sha256": _sha256(initiator_body) if initiator_body is not None else None,
         })

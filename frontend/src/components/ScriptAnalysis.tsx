@@ -11,9 +11,9 @@ import type {
   ScriptEmulation,
   ScriptOccurrence,
 } from '../lib/api';
-import { emulateScript, expiredFrom, rawScriptUrl, retryAnalysis, scriptDetail, statusOf } from '../lib/api';
+import { detailOf, emulateScript, expiredFrom, rawScriptUrl, retryAnalysis, scriptDetail, statusOf } from '../lib/api';
 import { defang, defangText } from '../lib/defang';
-import { profileLabel, relativeTime } from '../lib/format';
+import { KIND_WORDS, profileLabel, relativeTime } from '../lib/format';
 import { KindTag, Severity, bytes, occurrenceWhere, plural } from './ScriptsTab';
 import { Bar, ErrorNote } from './states';
 
@@ -317,8 +317,6 @@ function markWords(mark: string): React.ReactNode {
       return 'Runtime code with obfuscator markers that no rule matched';
     case 'injection':
       return 'Injected into the page by code with obfuscator markers';
-    case 'flagged_script':
-      return 'A CDN refused it as malware';
     default:
       return <span className="font-mono text-[12px]">{mark}</span>;
   }
@@ -345,7 +343,6 @@ function ScannerFindings({ marks }: { marks: string[] }) {
 
 /* ---------- context ---------- */
 
-const KIND_WORDS: Record<string, string> = { url: 'URL probe', site: 'Site survey', paste: 'Paste' };
 
 function Occurrence({ o }: { o: ScriptOccurrence }) {
   return (
@@ -682,7 +679,7 @@ export default function ScriptAnalysis({
       awaited.current = res.referrer;
       setTick((t) => t + 1);
     } catch (err) {
-      const d = err && typeof err === 'object' && 'response' in err ? (err as { response?: { data?: { detail?: unknown } } }).response?.data?.detail : null;
+      const d = detailOf(err);
       setEmulateError(typeof d === 'string' ? d : 'No signal from the field station.');
     } finally {
       setEmulating(false);
@@ -714,7 +711,6 @@ export default function ScriptAnalysis({
 
   return (
     <div className="flex flex-col gap-6 min-w-0">
-      {/* the header: the way back, then the actions */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         {back ? <BackLink back={back} /> : <span />}
         <span className="flex flex-wrap items-center gap-3">
@@ -735,7 +731,6 @@ export default function ScriptAnalysis({
         </p>
       ) : null}
 
-      {/* 1. context and where the analysis stands */}
       <div className="flex flex-col gap-3">
         <Context detail={detail} paste={paste} />
         {waiting ? <Waiting>{shown?.stale ? 'Analysed by an older JSDecoder build; refreshing…' : 'Reading it again…'}</Waiting> : null}
@@ -762,7 +757,6 @@ export default function ScriptAnalysis({
         ) : null}
       </div>
 
-      {/* 2. JSDecoder findings beside the recovered hosts (a nothing-recognised result says so instead) */}
       {report && (state === 'read' || state === 'partly_read') ? (
         <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,260px)] gap-6 items-start">
           <Findings report={report} />
@@ -770,10 +764,8 @@ export default function ScriptAnalysis({
         </div>
       ) : null}
 
-      {/* 3. the scanner's own findings on this script */}
       {paste ? null : <ScannerFindings marks={detail.scanner_marks ?? []} />}
 
-      {/* emulated runs */}
       {detail.emulations.length > 0 ? (
         <Section title="Emulated runs" meta={String(detail.emulations.length)}>
           <ul className="m-0 p-0 list-none border border-line rounded-card overflow-hidden">
@@ -790,10 +782,8 @@ export default function ScriptAnalysis({
         </p>
       ) : null}
 
-      {/* 4. decoded layers, the last one open */}
       {report && readSomething ? <Layers report={report} /> : null}
 
-      {/* 5. the code */}
       {code ? (
         <Section title={code.label} meta={<span className="font-mono num">{bytes(code.text.length)}</span>}>
           <CodeBlock code={code.text} label={code.label} />

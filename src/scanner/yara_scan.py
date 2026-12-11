@@ -381,7 +381,7 @@ async def scan_buffers(rules: YaraRules, buffers: List[Tuple[str, str, bytes]],
             if per_buffer:
                 instance = _first_instance(m)
                 finding["buffer_index"] = index
-                finding["rule_key"] = key[0]  # namespace:rule, what the folded findings are keyed by
+                finding["rule_key"] = key[0]
                 # The buffer's bytes as scanned are the kept body (script_capture hashes the same bytes).
                 finding["sha256"] = hashlib.sha256(data).hexdigest()
                 finding["offset"] = instance.offset if instance else None

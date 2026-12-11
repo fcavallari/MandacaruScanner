@@ -12,7 +12,7 @@ import ScanList from './ScanList';
 import type { OlderState } from './ScanList';
 import { DEFAULT_SCRIPTS_VIEW } from './ScriptsTab';
 import type { ScriptsViewState } from './ScriptsTab';
-import { API_BASE, expiredFrom, fetchJob, listTasks, startPaste, startScan, startSiteScan, statusOf, taskResults, taskStatus } from '../lib/api';
+import { API_BASE, detailOf, expiredFrom, fetchJob, listTasks, startPaste, startScan, startSiteScan, statusOf, taskResults, taskStatus } from '../lib/api';
 import type { ExpiredScan, TaskState } from '../lib/api';
 import { clockTime, computeFinding, computeIntel, computeKpis } from '../lib/format';
 import { jobHash, navigate, routeJobId, useRoute } from '../lib/route';
@@ -47,9 +47,7 @@ function FindingLine({ text }: { text: string }) {
 
 /** The API's reason for a rejected job, framed for the form. `fallback` covers pydantic's list of field errors. */
 export function rejection(err: unknown, fallback: string): string {
-  const detail = err && typeof err === 'object' && 'response' in err
-    ? (err as { response?: { data?: { detail?: unknown } } }).response?.data?.detail
-    : null;
+  const detail = detailOf(err);
   if (typeof detail === 'string') return `Can't inspect that. ${/[.!?]$/.test(detail) ? detail : `${detail}.`}`;
   if (Array.isArray(detail)) {
     const msgs = detail

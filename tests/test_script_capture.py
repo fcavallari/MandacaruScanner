@@ -39,7 +39,7 @@ async def test_a_3_mb_script_is_kept_as_2_000_000_bytes_with_its_original_length
     from mandacaru.src.scanner.script_capture import build_load_captures
     from mandacaru.src.scanner.yara_scan import ScriptCollector
 
-    body = b"var a = 1;\n" * 300_000 + b"/*end*/"  # 3 000 007 bytes
+    body = b"var a = 1;\n" * 300_000 + b"/*end*/"  # 3 300 007 bytes
     body = body[:3_000_000]
     c = ScriptCollector()
     c._on_response(_Resp("https://cdn.test/big.js", body, frame_url="https://shop.test/p"))

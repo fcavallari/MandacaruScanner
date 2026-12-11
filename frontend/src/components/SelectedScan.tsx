@@ -6,7 +6,7 @@ import { routeHash, SHA256 } from '../lib/route';
 import ScriptAnalysis from './ScriptAnalysis';
 import ScriptsTab, { keptScripts, ScriptLinks, scriptsMatchingRule } from './ScriptsTab';
 import type { KeptScripts, ScriptsViewState } from './ScriptsTab';
-import { hostnameOf, profileLabel, redirectCount, relativeTime, verdictOf } from '../lib/format';
+import { hostnameOf, KIND_WORDS, profileLabel, redirectCount, relativeTime, verdictOf } from '../lib/format';
 import DepthGauge from './DepthGauge';
 import FieldScene, { EmptyGround } from './FieldScene';
 import PageSourceLinks, { sourceFiles, sourceFolders } from './PageSourceLinks';
@@ -33,7 +33,6 @@ export type LeadState =
 /** Which part of a scan the card shows. */
 export type ScanView = { tab: 'report' } | { tab: 'scripts' } | { tab: 'script'; sha: string; from: 'scripts' | 'report' };
 
-const KIND_WORDS: Record<string, string> = { url: 'URL probe', site: 'Site survey', paste: 'Paste' };
 
 /** A date and time in full, for when a scan ran and when it was deleted. */
 function fullDate(iso: string | null | undefined): string {

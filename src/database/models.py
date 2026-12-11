@@ -5,7 +5,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import deferred, relationship
 
 from .session import Base
 
@@ -63,7 +63,8 @@ class ScriptBody(Base):
     __tablename__ = "script_bodies"
 
     sha256 = Column(String, primary_key=True)  # lowercase hex SHA-256 of the bytes as kept
-    body = Column(LargeBinary, nullable=False)  # bytea on Postgres
+    # bytea on Postgres; deferred, so a size or existence check doesn't fetch up to 2 MiB
+    body = deferred(Column(LargeBinary, nullable=False))
     size = Column(Integer, nullable=False)  # len(body)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow,
                         server_default=func.now())
