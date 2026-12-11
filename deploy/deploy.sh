@@ -50,7 +50,7 @@ echo "== syncing code to $REMOTE_DIR"
 rsync -az --delete --exclude-from "$ROOT/deploy/rsync-exclude" "$ROOT/" "$DEPLOY_HOST:$REMOTE_DIR/"
 
 echo "== starting stack"
-ssh -T "$DEPLOY_HOST" DOMAIN="$DOMAIN" REMOTE_DIR="$REMOTE_DIR" FRESH="${FRESH:-}" bash -s <<'EOF'
+ssh -T "$DEPLOY_HOST" DOMAIN="$DOMAIN" REMOTE_DIR="$REMOTE_DIR" FRESH="${FRESH:-}" JSDECODER_REF="${JSDECODER_REF:-}" bash -s <<'EOF'
 set -euo pipefail
 cd "$REMOTE_DIR"
 mkdir -p yara-rules
@@ -93,7 +93,7 @@ fi
 dc="docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml"
 # JSDECODER_REF=<full commit> builds another JSDecoder commit than the Dockerfile's pin.
 build_args=""
-if [ -n "$JSDECODER_REF" ]; then
+if [ -n "${JSDECODER_REF:-}" ]; then
   build_args="--build-arg JSDECODER_REF=$JSDECODER_REF"
 fi
 if [ -n "$FRESH" ]; then
