@@ -78,6 +78,28 @@ def test_sweeper_fails_stale_running_and_queued_jobs(db):
     assert _job(Session, "done-old").status == "completed"
 
 
+def test_sweeper_also_fails_a_stuck_script_analysis(db):
+    from mandacaru.src.analysis import runs
+    from mandacaru.src.api.main import sweep_stale_jobs
+    from mandacaru.src.database import models
+
+    _engine, Session = db
+    now = datetime.now(timezone.utc)
+    s = Session()
+    s.add(models.ScriptBody(sha256="a" * 64, body=b"x()", size=3))
+    s.commit()
+    s.add(models.ScriptAnalysis(sha256="a" * 64, build="b" * 40, state="running",
+                                updated_at=now - timedelta(minutes=10)))
+    s.commit()
+    s.close()
+
+    assert sweep_stale_jobs(now) == 0
+    s = Session()
+    row = s.query(models.ScriptAnalysis).one()
+    assert (row.state, row.error) == ("failed", runs.TIMED_OUT_RUNNING)
+    s.close()
+
+
 # ---------- worker ----------
 
 class _FakeEngine:

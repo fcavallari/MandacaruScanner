@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import joinedload
 
+from ..analysis import runs
 from ..database.session import SessionLocal, init_db
 from ..database import models
 from ..scanner.artifacts import task_folder_for
@@ -110,7 +111,9 @@ def sweep_stale_jobs(now: Optional[datetime] = None) -> int:
     * queued too long: the message was lost or no worker is consuming.
 
     Each rule is one conditional UPDATE, so a worker that flips a job to running/completed
-    between "find" and "write" can't be overwritten with a stale failure.
+    between "find" and "write" can't be overwritten with a stale failure. Script analysis and
+    emulation rows stuck pending or running are failed the same way (``runs.sweep_analysis_rows``);
+    the count returned is jobs only.
     """
     now = now or datetime.now(timezone.utc)
     rules = (
@@ -128,6 +131,7 @@ def sweep_stale_jobs(now: Optional[datetime] = None) -> int:
                 .update({"status": "failed", "error": reason, "updated_at": now}, synchronize_session=False)
             )
         db.commit()
+        runs.sweep_analysis_rows(db, now)
         return swept
     finally:
         db.close()

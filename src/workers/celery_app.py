@@ -22,8 +22,19 @@ celery_app.conf.update(
     task_soft_time_limit=240,
     # Site quick checks open many browser contexts at once, so they get their own queue and a
     # dedicated single-concurrency worker. Everything else stays on the default "celery" queue.
-    task_routes={"mandacaru.site_scan": {"queue": "site"}},
+    # Script analysis (JSDecoder) runs only in the analysis-worker, which has no internet. After a
+    # scan, one task per newly kept body goes to analysis_batch; an analyst's request (opening a
+    # script, emulating it, a paste) goes to analysis_now, which the same worker reads in turn with
+    # the batch queue, so it never waits behind a whole backlog.
+    task_routes={
+        "mandacaru.site_scan": {"queue": "site"},
+        "mandacaru.analyze_script": {"queue": "analysis_batch"},
+        "mandacaru.emulate_script": {"queue": "analysis_now"},
+    },
 )
+
+ANALYSIS_NOW = "analysis_now"
+ANALYSIS_BATCH = "analysis_batch"
 
 
 def run_async(coro):
@@ -291,3 +302,60 @@ def run_site_scan_worker(job_id: str, homepage_url: str, checkout: bool = False)
         return f"Failed: {str(e)}"
     finally:
         db.close()
+
+
+def dispatch_analysis(sha256: str, build: str, now: bool = False) -> None:
+    """Queue one static analysis: on analysis_now for an analyst, else after-scan batch work.
+    Call it only after this process's insert created the pending row (or a retry reset it)."""
+    analyze_script.apply_async((sha256, build), queue=ANALYSIS_NOW if now else ANALYSIS_BATCH)
+
+
+def dispatch_emulation(sha256: str, build: str, referrer: str) -> None:
+    emulate_script.apply_async((sha256, build, referrer), queue=ANALYSIS_NOW)
+
+
+def _run_analysis(sha256: str, build: str, referrer: Optional[str]) -> str:
+    """Claim the row, run JSDecoder on the body, store the outcome. ``referrer`` None is a static
+    analysis; otherwise an emulated visit from that referrer (runs.NO_REFERRER for none)."""
+    from mandacaru.src.analysis import jsdecoder, runs
+    from mandacaru.src.database.session import SessionLocal
+
+    if build != jsdecoder.current_build():
+        # A rolling deploy: this worker carries another JSDecoder. Leave the row; the sweeper
+        # fails it if no worker with that build takes it.
+        return f"Skipped: {sha256} was queued for another JSDecoder build"
+    db = SessionLocal()
+    try:
+        if referrer is None:
+            body = runs.claim_analysis(db, sha256, build)
+        else:
+            body = runs.claim_emulation(db, sha256, build, referrer)
+        if body is None:
+            return f"Skipped: {sha256} is not claimable (already running, done, or gone)"
+        try:
+            if referrer is None:
+                outcome = jsdecoder.analyse(body)
+            else:
+                emulated_referrer = None if referrer == runs.NO_REFERRER else referrer
+                outcome = jsdecoder.analyse(body, emulate=True, referrer=emulated_referrer)
+        except Exception as exc:  # a bug here must not leave the row running until the sweeper
+            outcome = jsdecoder.Outcome(jsdecoder.FAILED, None, f"analysis error: {exc}"[:500])
+        if referrer is None:
+            runs.finish_analysis(db, sha256, build, outcome)
+        else:
+            runs.finish_emulation(db, sha256, build, referrer, outcome)
+        return f"{outcome.state}: {sha256}"
+    finally:
+        db.close()
+
+
+@celery_app.task(name="mandacaru.analyze_script")
+def analyze_script(sha256: str, build: str):
+    """JSDecoder's static analysis of one kept body. Runs only in the analysis-worker."""
+    return _run_analysis(sha256, build, None)
+
+
+@celery_app.task(name="mandacaru.emulate_script")
+def emulate_script(sha256: str, build: str, referrer: str):
+    """An emulated visit of one kept body, at an analyst's request. Runs only in the analysis-worker."""
+    return _run_analysis(sha256, build, referrer)
