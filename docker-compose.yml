@@ -12,6 +12,8 @@ services:
       POSTGRES_DB: mandacaru_memory
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    # Also on the analysis network, so the analysis-worker (which has no other) reaches it.
+    networks: [default, analysis]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U mandacaru_admin"]
       interval: 5s
@@ -22,6 +24,7 @@ services:
     image: redis:7-alpine
     volumes:
       - redis_data:/data
+    networks: [default, analysis]
 
   api:
     build:
@@ -119,12 +122,47 @@ services:
     deploy:
       replicas: 1
 
+  # Runs JSDecoder over the scripts scans kept. It is attached only to the internal
+  # analysis network: it reaches db and redis and nothing else (no internet), and each
+  # JSDecoder process runs in an empty network namespace of its own on top of that.
+  # analysis_now (an analyst opened, emulated or pasted a script) and analysis_batch (one
+  # task per script a scan kept) are both consumed here; Celery takes from the two queues
+  # in turn, so an analyst's task waits at most for the batch tasks already running.
+  analysis-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BROWSER_CHANNEL: ${BROWSER_CHANNEL:-chrome}
+    command: celery -A mandacaru.src.workers.celery_app worker -Q analysis_now,analysis_batch --concurrency 2 --prefetch-multiplier 1 -O fair --loglevel=info
+    environment:
+      DATABASE_URL: postgresql+psycopg2://mandacaru_admin:caatinga-dev-password@db:5432/mandacaru_memory
+      REDIS_URL: redis://redis:6379/0
+    # The scan workers' profile: it allows the unshare that gives each JSDecoder process an
+    # empty network namespace.
+    security_opt:
+      - seccomp:./seccomp_profile.json
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    init: true
+    networks: [analysis]
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_started }
+
   frontend:
     build: ./frontend
     ports:
       - "5173:80"
     depends_on:
       - api
+
+networks:
+  default: {}
+  # No route out: whatever joins only this network can talk to the other members (db,
+  # redis, analysis-worker) and nothing else.
+  analysis:
+    internal: true
 
 volumes:
   postgres_data:

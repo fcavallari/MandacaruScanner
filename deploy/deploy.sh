@@ -91,10 +91,15 @@ if ! grep -q '^BASIC_AUTH_HASH=' .env; then
   echo "Dashboard login created: ssh in and read /root/mandacaru-dashboard-password"
 fi
 dc="docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml"
+# JSDECODER_REF=<full commit> builds another JSDecoder commit than the Dockerfile's pin.
+build_args=""
+if [ -n "$JSDECODER_REF" ]; then
+  build_args="--build-arg JSDECODER_REF=$JSDECODER_REF"
+fi
 if [ -n "$FRESH" ]; then
-  $dc build --pull --no-cache
+  $dc build --pull --no-cache $build_args
 else
-  $dc build
+  $dc build $build_args
 fi
 # Built above so the wait below times only startup. --wait fails the deploy when the
 # api never reports healthy (it has the only app healthcheck; db has its own) or a
