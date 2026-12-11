@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import List, Optional, Dict, Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 # Mechanisms that represent an actual redirect (as opposed to passive static findings
@@ -37,3 +37,6 @@ class ScanResult(BaseModel):
     final_url: Optional[str] = None
     is_redirect_chain_detected: bool = False
     metadata: Dict[str, Any] = {}
+    # The load's script_capture.LoadCaptures (script bodies): a private attribute, so it is never
+    # part of model_dump() / model_dump_json() or anything stored from them. None until the load ends.
+    _script_captures: Any = PrivateAttr(default=None)

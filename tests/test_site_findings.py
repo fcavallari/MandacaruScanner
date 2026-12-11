@@ -910,3 +910,61 @@ def test_a_cloaking_finding_keeps_the_sent_away_visitors_page_source():
                                            "steered": ["mobile-ios"], "common": "s.com"}
     [f] = [f for b in build_blocks([default, phone], "s.com", None) for f in b["findings"] if f["kind"] == "cloaking"]
     assert "pages/0/mobile-ios/source" in f["details"]["sources"]
+
+
+def _hashed(hop, sha):
+    import json
+
+    hop.evidence = json.dumps({**json.loads(hop.evidence), "sha256": sha})
+    return hop
+
+
+def test_a_script_finding_merged_across_pages_carries_every_body_it_rests_on():
+    from _support import _load, _yara_hop
+    from mandacaru.src.scanner.site_findings import build_blocks
+
+    loads = [_load(i, f"https://s.com/p{i}/", "default",
+                   [_hashed(_yara_hop("script", "https://s.com/x.js", "r2", 5, True, 0, "Z"), c * 64)])
+             for i, c in enumerate("ab")]
+    [b] = build_blocks(loads, "s.com", None)
+    assert b["findings"][0]["details"]["script_hashes"] == ["a" * 64, "b" * 64]
+
+
+def test_a_runtime_code_finding_carries_its_stage_hash():
+    from _support import _eval_stage, _load
+    from mandacaru.src.scanner.site_findings import build_blocks
+
+    stage = {**_eval_stage("SCRAMBLED"), "sha256": "c" * 64}
+    [b] = build_blocks([_load(0, "https://s.com/", "default", eval_stages=[stage])], "s.com", None)
+    assert b["findings"][0]["details"]["script_hashes"] == ["c" * 64]
+
+
+def test_an_injection_carries_the_kept_injector_and_loaded_bodies():
+    from mandacaru.src.scanner.site_findings import build_blocks
+    from _support import _load
+
+    inj = {"requested_url": "https://evil.net/p.js", "initiator_kind": "script",
+           "initiator_url": "https://s.com/loader.js", "block": None, "markers": ["string_array_rotation"],
+           "body_markers": [], "context": None, "initiator_sha256": "d" * 64, "body_sha256": "e" * 64}
+    [b] = build_blocks([_load(0, "https://s.com/", "default", [], injections=[inj])], "s.com", None)
+    assert b["findings"][0]["details"]["script_hashes"] == ["d" * 64, "e" * 64]
+
+
+def test_a_finding_on_a_body_that_was_not_kept_has_no_hashes():
+    from _support import _load, _yara_hop
+    from mandacaru.src.scanner.site_findings import build_blocks
+
+    [b] = build_blocks([_load(0, "https://s.com/", "default",
+                              [_yara_hop("script", "https://s.com/x.js", "r2", 5, True, 0, "Z")])], "s.com", None)
+    assert "script_hashes" not in b["findings"][0]["details"]
+
+
+def test_a_finding_keeps_at_most_ten_hashes():
+    from _support import _load, _yara_hop
+    from mandacaru.src.scanner.site_findings import MAX_SCRIPT_HASHES, build_blocks
+
+    loads = [_load(i, f"https://s.com/p{i}/", "default",
+                   [_hashed(_yara_hop("script", "https://s.com/x.js", "r2", 5, True, 0, "Z"), "%064d" % i)])
+             for i in range(MAX_SCRIPT_HASHES + 3)]
+    [b] = build_blocks(loads, "s.com", None)
+    assert len(b["findings"][0]["details"]["script_hashes"]) == MAX_SCRIPT_HASHES

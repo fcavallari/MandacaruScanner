@@ -16,6 +16,7 @@ to match, but a vendor's malware verdict on a script a page loads is evidence in
 All page-supplied input is bounded: capped record and block counts, a bounded open-tag
 regex, and a close-tag search that is a plain ``bytes.find`` moving forward only.
 """
+import hashlib
 import re
 from typing import Any, Container, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit, urldefrag
@@ -200,6 +201,10 @@ def _pick_block(blocks: List[Tuple[int, int]], lowered: bytes, offset: Optional[
     return None
 
 
+def _sha256(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _markers_of(raw: bytes) -> List[str]:
     return obfuscator_markers(raw[:MAX_CHARS * 4].decode("utf-8", "replace"))
 
@@ -259,6 +264,7 @@ def find_injections(records: List[Dict[str, Any]], page_url: str, served_html: O
             offset = _offset_of(body, body_starts[initiator_url], line, column)
             if offset is not None:
                 context = cut_snippet(body, offset, offset + 1)
+        initiator_body = script_bodies.get(initiator_url) if not inline and initiator_url is not None else None
         out.append({
             "requested_url": url,
             "initiator_kind": "inline" if inline else "script",
@@ -267,6 +273,8 @@ def find_injections(records: List[Dict[str, Any]], page_url: str, served_html: O
             "markers": markers,
             "body_markers": _markers_of(script_bodies[url]) if url in script_bodies else [],
             "context": context,
+            "body_sha256": _sha256(script_bodies[url]) if url in script_bodies else None,
+            "initiator_sha256": _sha256(initiator_body) if initiator_body is not None else None,
         })
     return out
 

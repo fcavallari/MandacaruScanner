@@ -65,6 +65,14 @@ services:
     environment:
       DATABASE_URL: *db-url
 
+  # Two JSDecoder runs at a time (each a Node process with a 512 MB heap cap, plus a
+  # formatting worker, plus an emulation worker when an analyst asks for one).
+  analysis-worker:
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: *db-url
+    mem_limit: 1536m
+
   frontend:
     restart: unless-stopped
     ports: !reset []

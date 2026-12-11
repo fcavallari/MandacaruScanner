@@ -57,6 +57,50 @@ async def test_site_load_writes_page_source_next_to_the_screenshot(site_server, 
 
 
 @requires_browser
+@requires_yara
+@pytest.mark.asyncio
+async def test_only_matches_on_kept_bodies_carry_a_hash(site_server, tmp_path, yara_rules_dir):
+    """The served HTML and the loaded script are kept, so their matches name the kept body; the
+    rendered DOM of a survey load is not kept, so its match names none."""
+    r = await _site_load(_site_engine(tmp_path), f"{site_server}/")
+    hits = [json.loads(h.evidence) for h in r.hops if h.mechanism == "yara_match"]
+    kept = {s.sha256 for s in r._script_captures.scripts}
+    assert {"served", "page", "script"} <= {h["source"] for h in hits}
+    for h in hits:
+        if h["source"] in ("served", "script"):
+            assert h["sha256"] in kept, h["source"]
+        else:
+            assert "sha256" not in h, h["source"]
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_site_load_keeps_served_inline_blocks_and_the_served_document(site_server, tmp_path):
+    """A survey cuts its inline scripts from the served HTML and keeps that HTML as the document:
+    the same bytes as the page source's served.html.txt. Bodies stay off the serialized result."""
+    from mandacaru.src.scanner.code_origin import inline_script_texts
+    from mandacaru.src.scanner.engine import LoadOptions
+
+    engine = _site_engine(tmp_path)
+    async with engine.browser_session() as (browser, _proxy):
+        r = await engine._scan_in_context(browser, f"{site_server}/", "default", engine.artifacts.create_task_folder("j"),
+                                          primary=True, options=LoadOptions(site=True, shot_dir="pages/0/default"))
+    captures = r._script_captures
+    folder = tmp_path / "j" / "pages" / "0" / "default" / "source"
+    served = (folder / "served.html.txt").read_bytes()
+    [document] = [s for s in captures.scripts if s.kind == "document"]
+    assert document.body == served and document.url == f"{site_server}/" and document.cut_from is None
+    index = json.loads((folder / "index.json").read_text())
+    assert document.sha256 == next(f["sha256"] for f in index["files"] if f["kind"] == "served")
+    inline = [s for s in captures.scripts if s.kind == "inline"]
+    assert [s.body.decode() for s in inline] == inline_script_texts(served) and len(inline) == 2
+    assert [s.position["index"] for s in inline] == [0, 1]
+    assert any(s.kind == "external" and s.url.endswith("/payload.js") for s in captures.scripts)
+    # snippets of the page are report data (injection blocks); the whole document never is
+    assert len(served) > 1000 and served.decode() not in json.dumps(r.model_dump(mode="json"), ensure_ascii=False)
+
+
+@requires_browser
 @pytest.mark.asyncio
 async def test_site_load_flags_challenge(site_server, tmp_path):
     from mandacaru.src.scanner.engine import LoadOptions
@@ -248,7 +292,10 @@ async def test_runtime_code_is_captured_matched_and_marked(site_server, tmp_path
     assert any("string_array_rotation" in s["markers"] for s in stages)
     # Chromium gives eval and new Function a stack: the caller is the page that built them
     assert all(s["caller"].startswith(site_server) and s["caller_line"] == 1 for s in stages)
-    assert all(set(s) == {"caller", "caller_line", "length", "markers", "context", "yara_matched", "oversized"} for s in stages)
+    # a snippet and the kept body's hash, never the body
+    assert all(set(s) == {"caller", "caller_line", "length", "markers", "context", "yara_matched", "oversized",
+                          "sha256"} for s in stages)
+    assert all(len(s["sha256"]) == 64 for s in stages)
     assert all(s["context"]["text"] and s["length"] > 0 for s in stages)
     hits = [json.loads(h.evidence) for h in r.hops if h.mechanism == "yara_match"]
     assert any(h["source"] == "eval" and h["rule"] == "js_runtime_test_001" for h in hits)

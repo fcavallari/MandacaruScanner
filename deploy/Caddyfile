@@ -18,8 +18,13 @@
 		reverse_proxy api:8000
 	}
 
-	# Dashboard (static build served by nginx in the frontend container).
+	# Dashboard (static build served by nginx in the frontend container). The dashboard shows
+	# kept script text and what JSDecoder recovered from it, all attacker-written, as plain text;
+	# the policy is a second line should any of it ever reach the DOM as markup: only the
+	# bundle's own scripts run. Fonts come from Google Fonts; images are screenshots under
+	# /api and the CSS's data: grain; the API is same-origin (/api).
 	handle {
+		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 		reverse_proxy frontend:80
 	}
 

@@ -35,6 +35,8 @@ export function shortHost(host: string, max = 30): string {
 
 /* ---------- hops (mirrors REDIRECT_MECHANISMS in src/scanner/models.py) ---------- */
 
+export const KIND_WORDS: Record<string, string> = { url: 'URL probe', site: 'Site survey', paste: 'Paste' };
+
 export const REDIRECT_MECHANISMS = new Set(['http_3xx', 'meta_refresh', 'js_location']);
 
 /** Real redirects only: obfuscation and static findings are evidence, not hops. */

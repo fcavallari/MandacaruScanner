@@ -15,14 +15,17 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import joinedload
 
+from ..analysis import runs
 from ..database.session import SessionLocal, init_db
 from ..database import models
-from ..scanner.artifacts import task_folder_for
+from ..scanner.artifacts import artifacts_base_dir, task_folder_for
+from . import retention, scripts
 from ..scanner.netguard import url_is_allowed
 from ..scanner.profiles import PROFILES
 from ..scanner.site_identity import host_of as _site_host  # how the survey reads the entered host
 from ..scanner.site_identity import normalize_site_input
 from ..workers.celery_app import run_scan_worker, run_site_scan_worker  # The Celery tasks
+from ..workers.celery_app import redispatch_stale_analyses
 
 # Handlers that touch the DB or the broker are plain `def`, so FastAPI runs them in its
 # threadpool instead of blocking the event loop (SQLAlchemy and Celery's publish are sync).
@@ -110,7 +113,10 @@ def sweep_stale_jobs(now: Optional[datetime] = None) -> int:
     * queued too long: the message was lost or no worker is consuming.
 
     Each rule is one conditional UPDATE, so a worker that flips a job to running/completed
-    between "find" and "write" can't be overwritten with a stale failure.
+    between "find" and "write" can't be overwritten with a stale failure. Script analysis and
+    emulation rows stuck pending or running are failed the same way (``runs.sweep_analysis_rows``),
+    and pending analyses whose message may have been lost are re-sent once
+    (``redispatch_stale_analyses``); the count returned is jobs only.
     """
     now = now or datetime.now(timezone.utc)
     rules = (
@@ -128,9 +134,35 @@ def sweep_stale_jobs(now: Optional[datetime] = None) -> int:
                 .update({"status": "failed", "error": reason, "updated_at": now}, synchronize_session=False)
             )
         db.commit()
+        runs.sweep_analysis_rows(db, now)
+        # Pending analyses a few minutes old get one more message each, in case theirs was lost.
+        redispatch_stale_analyses(db, now)
         return swept
     finally:
         db.close()
+
+
+RETENTION_INTERVAL = timedelta(hours=1)
+# When the retention purge last ran in this process; None until the first run, which also removes
+# artifact folders whose job row is gone.
+_last_retention: Optional[datetime] = None
+
+
+def run_retention(now: Optional[datetime] = None) -> bool:
+    """Run the 30-day purge (``retention.purge``) unless it ran less than an hour ago. True when it ran."""
+    global _last_retention
+    now = now or datetime.now(timezone.utc)
+    if _last_retention is not None and now - _last_retention < RETENTION_INTERVAL:
+        return False
+    first_run = _last_retention is None
+    db = SessionLocal()
+    try:
+        _ensure_db()
+        retention.purge(db, artifacts_base_dir(), now, first_run=first_run)
+    finally:
+        db.close()
+    _last_retention = now
+    return True
 
 
 async def _sweep_loop():
@@ -140,6 +172,10 @@ async def _sweep_loop():
             await run_in_threadpool(sweep_stale_jobs)
         except Exception as exc:  # never let the sweeper die
             print(f"[sweeper] error: {exc}")
+        try:
+            await run_in_threadpool(run_retention)
+        except Exception as exc:
+            print(f"[retention] error: {exc}")
 
 
 @asynccontextmanager
@@ -155,6 +191,7 @@ async def lifespan(_app):
 
 app = FastAPI(title="Mandacaru API", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
+app.include_router(scripts.router)
 
 
 def serialize_result(res: models.ScanResult) -> dict:
@@ -256,14 +293,25 @@ async def start_site_scan(req: SiteScanRequest):
     return await run_in_threadpool(_create_and_dispatch_site, homepage, req.checkout)
 
 
+@app.post("/paste", status_code=201)
+async def paste(req: scripts.PasteRequest):
+    """The paste box: script text (kept as a paste job's one body, analysed ahead of batch work) or
+    one script URL (fetched by a scan worker behind the egress proxy, never by the API)."""
+    kind, value = scripts.paste_kind(req)
+    if kind == "text":
+        return await run_in_threadpool(scripts.create_text_paste, value)
+    await _assert_public_host(value)
+    return await run_in_threadpool(scripts.create_url_paste, value)
+
+
 @app.get("/tasks/{task_id}/status")
 def get_job_status(task_id: str):
     db = SessionLocal()
     try:
         job = db.query(models.ScanJob).filter_by(id=task_id).first()
         if not job:
-            raise HTTPException(404, "Scan not found")
-        return {"task_id": job.id, "status": job.status, "error": job.error}
+            raise scripts.gone_or_not_found(db, task_id)  # 410 with the record when it expired
+        return {"task_id": job.id, "status": job.status, "error": job.error, "kind": job.kind or "url"}
     finally:
         db.close()
 
@@ -274,6 +322,8 @@ def get_scan_results(task_id: str):
     try:
         res = db.query(models.ScanResult).filter_by(job_id=task_id).first()
         if not res:
+            if db.get(models.ScanJob, task_id) is None:
+                raise scripts.gone_or_not_found(db, task_id)
             raise HTTPException(404, "No results for this scan yet")
         return {
             "job_id": task_id,
@@ -286,17 +336,17 @@ def get_scan_results(task_id: str):
 
 
 @app.get("/tasks")
-def list_recent_tasks(limit: int = Query(20, ge=1, le=100)):
-    """Most recent jobs (newest first), with results attached where available."""
+def list_recent_tasks(limit: int = Query(20, ge=1, le=100), before: Optional[datetime] = None):
+    """Most recent jobs (newest first), with results attached where available. ``before`` (a
+    ``created_at`` from the previous page) pages back through the retention window."""
     db = SessionLocal()
     try:
-        jobs = (
-            db.query(models.ScanJob)
-            .options(joinedload(models.ScanJob.results))  # one query, not one per job
-            .order_by(models.ScanJob.created_at.desc())
-            .limit(limit)
-            .all()
-        )
+        query = db.query(models.ScanJob).options(joinedload(models.ScanJob.results))  # one query
+        if before is not None:
+            if before.tzinfo is None:
+                before = before.replace(tzinfo=timezone.utc)
+            query = query.filter(models.ScanJob.created_at < before)
+        jobs = query.order_by(models.ScanJob.created_at.desc()).limit(limit).all()
         out = []
         for job in jobs:
             entry = {

@@ -503,11 +503,11 @@ def local_site():
                 self.send_response(400)
                 self.end_headers()
                 return
-            if self.path == "/evil.js":  # an injected script carrying the synthetic skimmer marker
+            if self.path in ("/evil.js", "/evil2.js"):  # injected scripts carrying the synthetic skimmer marker
                 self.send_response(200)
                 self.send_header("Content-Type", "text/javascript")
                 self.end_headers()
-                self.wfile.write(b"var MANDACARU_TEST_SKIMMER = 1;")
+                self.wfile.write(b"var MANDACARU_TEST_SKIMMER = 1;" + (b"var two = 2;" if self.path == "/evil2.js" else b""))
                 return
             if self.path == "/sw.js":
                 self.send_response(200)
@@ -563,6 +563,12 @@ def local_site():
                                  b"<script>atob('aGVsbG8=')</script></body></html>")
             elif self.path == "/injected":
                 self.wfile.write(b"<html><body>shop<script src='/evil.js'></script></body></html>")
+            elif self.path == "/injected-twice":  # two different bodies one rule matches
+                self.wfile.write(b"<html><body>shop<script src='/evil.js'></script>"
+                                 b"<script src='/evil2.js'></script></body></html>")
+            elif self.path == "/inline-and-src":  # one inline block, one network script, one runtime stage
+                self.wfile.write(b"<html><body>shop<script>var MANDACARU_TEST_INLINE = 1;"
+                                 b"new Function('return 2')();</script><script src='/evil.js'></script></body></html>")
             elif self.path == "/with-frame":
                 self.wfile.write(b"<html><body>news<iframe src='/ad-frame'></iframe></body></html>")
             elif self.path == "/ad-frame":
@@ -920,6 +926,88 @@ async def test_a_flagged_probe_keeps_its_page_source(local_site, tmp_path):
     assert "navigator.clipboard" in (folder / "rendered.html.txt").read_text()
     listed = {a["rel_path"] for a in result.metadata["artifact_manifest"]["artifacts"]}
     assert {"screenshots/source/rendered.html.txt", "screenshots/source/index.json"} <= listed
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_a_url_probe_keeps_its_inline_script_read_through_the_debugger(local_site, tmp_path):
+    """No served HTML in a probe: the page's own inline script is read with Debugger.getScriptSource.
+    The network script and the runtime stage are kept as their own kinds, the rendered DOM as the
+    document, and no body reaches the result's serialized form."""
+    import hashlib
+
+    base, _ = local_site
+    result = await _local_engine(tmp_path).scan(f"{base}/inline-and-src")
+    captures = result._script_captures
+    page = f"{base}/inline-and-src"
+    inline_text = b"var MANDACARU_TEST_INLINE = 1;new Function('return 2')();"
+    [inline] = [s for s in captures.scripts if s.kind == "inline"]
+    assert inline.body == inline_text and inline.page_url == page
+    assert inline.sha256 == hashlib.sha256(inline_text).hexdigest()
+    assert inline.position == {"line": 0, "column": len("<html><body>shop<script>"), "index": 0}
+    [external] = [s for s in captures.scripts if s.kind == "external"]
+    assert external.url == f"{base}/evil.js" and external.body == b"var MANDACARU_TEST_SKIMMER = 1;"
+    assert external.frame_url == page
+    [runtime] = [s for s in captures.scripts if s.kind == "runtime"]
+    assert b"return 2" in runtime.body and runtime.caller == page
+    [document] = [s for s in captures.scripts if s.kind == "document"]
+    assert b"MANDACARU_TEST_INLINE" in document.body and document.url == page
+    index = json.loads((tmp_path / "local-job" / "screenshots" / "source" / "index.json").read_text())
+    assert document.sha256 == next(f["sha256"] for f in index["files"] if f["kind"] == "rendered")
+    assert captures.not_kept == [] and captures.not_kept_more == 0
+    assert "MANDACARU_TEST_INLINE" not in json.dumps(result.model_dump(mode="json"))
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_a_compared_probe_sinks_every_profiles_scripts(local_site, tmp_path):
+    from mandacaru.src.scanner.profiles import PROFILES
+
+    base, _ = local_site
+    seen = []
+    engine = _local_engine(tmp_path)
+    engine.script_sink = lambda profile, page, final, captures: seen.append((profile, page, captures))
+    result = await engine.scan(f"{base}/injected", compare=True)
+    assert sorted(p for p, _page, _c in seen) == sorted(PROFILES)
+    assert all(page == f"{base}/injected" for _p, page, _c in seen)
+    assert all(any(s.url == f"{base}/evil.js" for s in c.scripts) for _p, _page, c in seen)
+    assert result._script_captures is None  # handed over, not kept alive on the result
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_a_sink_never_changes_the_scan_and_its_failure_is_only_logged(local_site, tmp_path, caplog):
+    base, _ = local_site
+    plain = await _local_engine(tmp_path / "plain").scan(f"{base}/scam")
+
+    def broken(*_args):
+        raise RuntimeError("database down")
+
+    engine = _local_engine(tmp_path / "sunk")
+    engine.script_sink = broken
+    sunk = await engine.scan(f"{base}/scam")
+    assert (sunk.malicious_score, sunk.metadata["scoring_findings"], sunk.metadata["decisive_findings"]) == \
+        (plain.malicious_score, plain.metadata["scoring_findings"], plain.metadata["decisive_findings"])
+    assert "Script sink failed" in caplog.text
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_a_load_that_fails_part_way_still_sinks_what_it_kept(local_site, tmp_path, monkeypatch):
+    from mandacaru.src.scanner import engine as engine_mod
+
+    def broken_page_source(*_args, **_kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(engine_mod, "write_page_source", broken_page_source)
+    base, _ = local_site
+    seen = []
+    engine = _local_engine(tmp_path)
+    engine.script_sink = lambda profile, page, final, captures: seen.append((final, captures))
+    with pytest.raises(RuntimeError, match="disk full"):
+        await engine.scan(f"{base}/injected")
+    [(final, captures)] = seen
+    assert final is None and [s.url for s in captures.scripts if s.kind == "external"] == [f"{base}/evil.js"]
 
 
 @requires_browser
@@ -1351,6 +1439,27 @@ async def test_yara_per_buffer_keeps_each_buffer_with_context(yara_rules_dir):
 
 @requires_yara
 @pytest.mark.asyncio
+async def test_per_buffer_matches_collapse_to_the_folded_findings_and_carry_body_hashes(yara_rules_dir):
+    import hashlib
+
+    from mandacaru.src.scanner import yara_scan
+
+    rules = yara_scan.load_rules()
+    marker = b"MANDACARU_TEST_SKIMMER"
+    bufs = [("page", "https://s/", b"<p>clean</p>"),
+            ("eval", "https://s/", b"run(" + marker + b")"),
+            ("script", "https://s/a.js", b"x\n" + marker),
+            ("script", "https://s/b.js", marker),
+            ("script", "https://s/big.js", b"x" * (yara_scan.MAX_BUFFER_BYTES + 10) + marker)]
+    folded, folded_stats = await yara_scan.scan_buffers(rules, bufs)
+    per, per_stats = await yara_scan.scan_buffers(rules, bufs, per_buffer=True)
+    assert yara_scan.collapse_per_rule(per) == folded
+    assert per_stats == folded_stats
+    assert {f["sha256"] for f in per} == {hashlib.sha256(data).hexdigest() for _s, _u, data in bufs[1:4]}
+
+
+@requires_yara
+@pytest.mark.asyncio
 async def test_yara_filename_external_gets_an_extension(tmp_path, monkeypatch):
     from mandacaru.src.scanner import yara_scan
 
@@ -1375,6 +1484,21 @@ async def test_yara_matches_a_loaded_script(local_site, tmp_path, yara_rules_dir
     assert result.malicious_score == 1.0
     assert result.metadata["decisive_findings"][0].startswith("Decisive: known malicious code, YARA js_skimmer_test_001")
     assert result.metadata["yara"]["rules"] == 3 and result.metadata["yara"]["buffers"] >= 2
+
+
+@requires_browser
+@requires_yara
+@pytest.mark.asyncio
+async def test_a_rule_on_two_probe_scripts_is_one_finding_and_marks_both_bodies(local_site, tmp_path, yara_rules_dir):
+    base, _ = local_site
+    result = await _local_engine(tmp_path).scan(f"{base}/injected-twice")
+    hits = [json.loads(h.evidence) for h in result.hops if h.mechanism == "yara_match"]
+    assert [(h["rule"], h["source"], h["hits"]) for h in hits] == [("js_skimmer_test_001", "script", 2)]
+    assert hits[0]["url"].endswith("/evil.js") and "sha256" not in hits[0] and "context" not in hits[0]
+    externals = [s for s in result._script_captures.scripts if s.kind == "external"]
+    assert sorted(s.url.rsplit("/", 1)[1] for s in externals) == ["evil.js", "evil2.js"]
+    assert all(s.scanner_marks == ["yara:js_skimmer_test_001"] for s in externals)
+    assert all(s.scanner_marks == [] for s in result._script_captures.scripts if s.kind == "document")
 
 
 @requires_browser

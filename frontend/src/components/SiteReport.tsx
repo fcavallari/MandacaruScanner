@@ -17,9 +17,13 @@ import { artifactUrl } from '../lib/api';
 import { profileLabel } from '../lib/format';
 import CheckoutSection from './CheckoutSection';
 import PageSourceLinks, { sourceFiles } from './PageSourceLinks';
+import { ScriptLinks } from './ScriptsTab';
+import type { KeptScripts } from './ScriptsTab';
 
 /** The task's artifact manifest, for the page source links in finding details. */
 const Artifacts = React.createContext<ArtifactEntry[]>([]);
+/** The scripts this survey kept, so a finding can link to the ones it rests on. */
+const Kept = React.createContext<KeptScripts | null>(null);
 
 /**
  * The site survey report, layout A (spec §6): grouped by where the code lives.
@@ -298,6 +302,8 @@ function FindingView({ taskId, finding, block }: { taskId: string; finding: Site
   const offsite = finding.details?.offsite === true;
   const origin = offsite ? 'On the website these visitors were sent to, not on your site' : finding.origin ? ORIGINS[finding.origin] : null;
   const pagesLabel = offsite ? 'Visitors were sent there from' : block.location_kind === 'script' ? 'Loaded on' : 'Found on';
+  const kept = React.useContext(Kept);
+  const hashes = Array.isArray(finding.details?.script_hashes) ? finding.details.script_hashes.filter((h) => typeof h === 'string') : [];
   return (
     <li className="py-3 first:pt-0 last:pb-0 border-b border-rule last:border-b-0 flex flex-col gap-2">
       <div className="flex items-baseline gap-2.5">
@@ -324,6 +330,7 @@ function FindingView({ taskId, finding, block }: { taskId: string; finding: Site
           <UrlList urls={pages} more={finding.pages_more} noun="page" />
         </div>
       ) : null}
+      {hashes.length > 0 ? <ScriptLinks kept={kept} hashes={hashes} /> : null}
       <FindingDetails taskId={taskId} finding={finding} block={block} />
     </li>
   );
@@ -654,8 +661,19 @@ function ChallengeAlert({ data }: { data: SiteChallenge }) {
   );
 }
 
-/** `jobDate` gives the creation time of a job the page already holds (the checkout section's earlier run). */
-export default function SiteReport({ taskId, result, jobDate }: { taskId: string; result: ScanResultData; jobDate?: (id: string) => string | null | undefined }) {
+/** `jobDate` gives the creation time of a job the page already holds (the checkout section's earlier run);
+ *  `kept` the survey's kept scripts, which findings and checkout scripts link to. */
+export default function SiteReport({
+  taskId,
+  result,
+  jobDate,
+  kept = null,
+}: {
+  taskId: string;
+  result: ScanResultData;
+  jobDate?: (id: string) => string | null | undefined;
+  kept?: KeptScripts | null;
+}) {
   const report = result.site;
   if (!report) {
     return <p className="text-[14px] text-muted m-0">This site survey has no report.</p>;
@@ -669,6 +687,7 @@ export default function SiteReport({ taskId, result, jobDate }: { taskId: string
 
   return (
     <Artifacts.Provider value={result.artifacts?.artifacts ?? []}>
+    <Kept.Provider value={kept}>
     <div className="flex flex-col gap-6">
       {/* 1. the verdict */}
       <div>
@@ -730,7 +749,7 @@ export default function SiteReport({ taskId, result, jobDate }: { taskId: string
 
       {/* 4. the checkout test run, when it was asked for (reports from before it existed have no key) */}
       {report.checkout != null ? (
-        <CheckoutSection checkout={report.checkout} comparedDate={report.checkout.compared_with ? jobDate?.(report.checkout.compared_with) : null} />
+        <CheckoutSection checkout={report.checkout} comparedDate={report.checkout.compared_with ? jobDate?.(report.checkout.compared_with) : null} kept={kept} />
       ) : null}
 
       {/* 5. external scripts */}
@@ -739,6 +758,7 @@ export default function SiteReport({ taskId, result, jobDate }: { taskId: string
       {/* 6. what was checked */}
       {v.verdict === 'clean' ? null : checked}
     </div>
+    </Kept.Provider>
     </Artifacts.Provider>
   );
 }

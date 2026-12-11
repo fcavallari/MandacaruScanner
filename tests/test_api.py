@@ -78,6 +78,49 @@ def test_sweeper_fails_stale_running_and_queued_jobs(db):
     assert _job(Session, "done-old").status == "completed"
 
 
+def test_sweeper_also_fails_a_stuck_script_analysis(db):
+    from mandacaru.src.analysis import runs
+    from mandacaru.src.api.main import sweep_stale_jobs
+    from mandacaru.src.database import models
+
+    _engine, Session = db
+    now = datetime.now(timezone.utc)
+    s = Session()
+    s.add(models.ScriptBody(sha256="a" * 64, body=b"x()", size=3))
+    s.commit()
+    s.add(models.ScriptAnalysis(sha256="a" * 64, build="b" * 40, state="running",
+                                updated_at=now - timedelta(minutes=10)))
+    s.commit()
+    s.close()
+
+    assert sweep_stale_jobs(now) == 0
+    s = Session()
+    row = s.query(models.ScriptAnalysis).one()
+    assert (row.state, row.error) == ("failed", runs.TIMED_OUT_RUNNING)
+    s.close()
+
+
+def test_retention_runs_at_most_once_an_hour_and_folders_go_on_the_first(db, tmp_path, monkeypatch):
+    from mandacaru.src.api import main
+    from mandacaru.src.database import models
+
+    monkeypatch.setattr(main, "_last_retention", None)
+    _engine, Session = db
+    now = datetime.now(timezone.utc)
+    _add_job(Session, "old", "completed", now - timedelta(days=40))
+    stray = tmp_path / "artifacts" / "stray"
+    stray.mkdir(parents=True)
+
+    assert main.run_retention(now) is True
+    s = Session()
+    assert s.query(models.ScanJob).count() == 0
+    assert s.get(models.ExpiredScan, "old") is not None
+    s.close()
+    assert not stray.exists()
+    assert main.run_retention(now + timedelta(minutes=30)) is False
+    assert main.run_retention(now + timedelta(minutes=61)) is True
+
+
 # ---------- worker ----------
 
 class _FakeEngine:
@@ -121,7 +164,8 @@ def test_worker_redelivery_refreshes_updated_at(db, fake_engine):
     run_scan_worker("redeliv", "https://redeliv.example/", "default", "/old/artifacts/redeliv")
 
     assert seen["updated_at"] > datetime.now(timezone.utc) - timedelta(minutes=1)
-    assert fake_engine.calls == [{"task_id": "redeliv"}]  # no base_dir patching
+    [call] = fake_engine.calls
+    assert call["task_id"] == "redeliv" and set(call) == {"task_id", "script_sink"}  # no base_dir patching
     assert fake_engine.compared == [False]  # old messages carry no compare flag
     job = _job(Session, "redeliv")
     assert (job.status, job.error) == ("failed", "boom")
@@ -205,7 +249,7 @@ def test_site_worker_writes_report_and_is_idempotent(db, fake_site_scanner):
     s.close()
 
     assert run_site_scan_worker("s1", "https://s.com/") == "Success: s1"
-    assert _FakeEngine.calls == [{"task_id": "s1"}]
+    assert [c["task_id"] for c in _FakeEngine.calls] == ["s1"] and callable(_FakeEngine.calls[0]["script_sink"])
     s = Session()
     row = s.query(models.ScanResult).filter_by(job_id="s1").one()
     s.close()
@@ -292,6 +336,66 @@ def test_site_task_is_routed_to_site_queue():
     assert celery_app.conf.task_routes["mandacaru.site_scan"] == {"queue": "site"}
 
 
+def _paste_job(Session, job_id):
+    from mandacaru.src.database import models
+
+    s = Session()
+    s.add(models.ScanJob(id=job_id, target_url="https://cdn.example/app.js", kind="paste", status="queued"))
+    s.commit()
+    s.close()
+
+
+def test_paste_fetch_keeps_the_script_and_queues_its_analysis_ahead_of_the_batch(db, monkeypatch):
+    from mandacaru.src.analysis import jsdecoder
+    from mandacaru.src.database import models
+    from mandacaru.src.scanner import paste_fetch
+    from mandacaru.src.workers import celery_app
+
+    _engine, Session = db
+    _paste_job(Session, "paste-1")
+
+    async def fake_fetch(engine, url, **_kw):
+        return paste_fetch.FetchOutcome(body=b"var a = 1;", final_url="https://cdn.example/app.min.js", status=200)
+
+    monkeypatch.setattr(paste_fetch, "fetch", fake_fetch)
+    monkeypatch.setattr(jsdecoder, "current_build", lambda: "f" * 40)
+    dispatched = []
+    monkeypatch.setattr(celery_app, "dispatch_analysis", lambda sha, build, now=False: dispatched.append((sha, now)))
+
+    assert celery_app.run_paste_fetch("paste-1", "https://cdn.example/app.js").startswith("Success")
+    assert celery_app.run_paste_fetch("paste-1", "https://cdn.example/app.js").startswith("Already")
+
+    s = Session()
+    occurrence = s.query(models.ScanScript).one()
+    assert (occurrence.kind, occurrence.url) == ("paste", "https://cdn.example/app.min.js")
+    assert s.get(models.ScriptBody, occurrence.sha256).body == b"var a = 1;"
+    assert s.get(models.ScriptAnalysis, (occurrence.sha256, "f" * 40)).state == "pending"
+    s.close()
+    assert dispatched == [(occurrence.sha256, True)]
+    assert _job(Session, "paste-1").status == "completed"
+
+
+def test_paste_fetch_failure_names_its_reason_and_keeps_nothing(db, monkeypatch):
+    from mandacaru.src.database import models
+    from mandacaru.src.scanner import paste_fetch
+    from mandacaru.src.workers import celery_app
+
+    _engine, Session = db
+    _paste_job(Session, "paste-2")
+
+    async def fake_fetch(engine, url, **_kw):
+        return paste_fetch.FetchOutcome(error=paste_fetch.HTTP_STATUS, status=404, final_url=url)
+
+    monkeypatch.setattr(paste_fetch, "fetch", fake_fetch)
+    celery_app.run_paste_fetch("paste-2", "https://cdn.example/missing.js")
+
+    job = _job(Session, "paste-2")
+    assert (job.status, job.error) == ("failed", "http_status:404")
+    s = Session()
+    assert s.query(models.ScanScript).count() == 0
+    s.close()
+
+
 def test_scan_job_kind_defaults_to_url(db):
     from mandacaru.src.database import models
 
@@ -301,6 +405,300 @@ def test_scan_job_kind_defaults_to_url(db):
     s.commit()
     assert s.query(models.ScanJob).filter_by(id="k1").one().kind == "url"
     s.close()
+
+
+# ---------- the script store sink ----------
+
+SINK_BUILD = "b" * 40
+
+
+@pytest.fixture
+def sink_env(db, fake_site_scanner, monkeypatch):
+    """The fake survey's engine kwargs carry the job's sink; analysis dispatches are recorded."""
+    from mandacaru.src.analysis import jsdecoder
+    from mandacaru.src.workers import celery_app
+
+    dispatched = []
+    monkeypatch.setattr(jsdecoder, "current_build", lambda: SINK_BUILD)
+    monkeypatch.setattr(celery_app, "dispatch_analysis",
+                        lambda sha, build, now=False: dispatched.append((sha, build, now)))
+    return db, fake_site_scanner, dispatched
+
+
+def _captures(*bodies, not_kept=()):
+    from mandacaru.src.scanner.script_capture import LoadCaptures, NotKept, captured
+
+    scripts = [captured("external", body, "https://s.com/", url=f"https://s.com/{i}.js",
+                        scanner_marks=["yara:r1"] if body == b"marked" else [])
+               for i, body in enumerate(bodies)]
+    return LoadCaptures(scripts=scripts, not_kept=[NotKept(kind="external", reason=r, url="https://s.com/big.js")
+                                                     for r in not_kept])
+
+
+def _sink():
+    return _FakeEngine.calls[-1]["script_sink"]
+
+
+def _occurrences(Session, job_id):
+    from mandacaru.src.database import models
+
+    s = Session()
+    rows = [(r.profile, r.sha256, r.not_kept_reason, r.scanner_marks, r.site_domain)
+            for r in s.query(models.ScanScript).filter_by(job_id=job_id).order_by(models.ScanScript.id)]
+    s.close()
+    return rows
+
+
+def test_a_survey_that_fails_after_two_loads_keeps_both_loads_scripts(sink_env):
+    import hashlib
+
+    from mandacaru.src.workers.celery_app import run_site_scan_worker
+
+    (_engine, Session), scanner, dispatched = sink_env
+    _add_job(Session, "s1", "queued", kind="site")
+
+    def crash(url):
+        _sink()("default", url, url, _captures(b"a()", b"marked", not_kept=("too_large",)))
+        _sink()("googlebot", url, url, _captures(b"a()"))
+        raise RuntimeError("boom")
+
+    scanner.behaviour = crash
+    assert run_site_scan_worker("s1", "https://www.s.com/").startswith("Failed")
+    assert _job(Session, "s1").status == "failed"
+    a, marked = hashlib.sha256(b"a()").hexdigest(), hashlib.sha256(b"marked").hexdigest()
+    assert _occurrences(Session, "s1") == [
+        ("default", a, None, None, "s.com"), ("default", marked, None, ["yara:r1"], "s.com"),
+        ("default", None, "too_large", None, "s.com"), ("googlebot", a, None, None, "s.com")]
+    assert sorted(dispatched) == sorted([(a, SINK_BUILD, False), (marked, SINK_BUILD, False)])
+
+
+def test_page_text_with_nul_or_a_lone_surrogate_is_stored_clean():
+    """Postgres rejects NUL in text and UTF-8 can't encode a lone surrogate; a stage's caller and a
+    script's URL are whatever the page wrote, so either would otherwise fail the load's transaction."""
+    from mandacaru.src.database.script_store import MAX_URL_CHARS, _cut
+
+    assert _cut("https://s.com/a\x00b.js") == "https://s.com/ab.js"
+    cleaned = _cut("evil\ud800.js")
+    assert cleaned.encode("utf-8") and "\ud800" not in cleaned and cleaned.startswith("evil")
+    assert len(_cut("x" * (MAX_URL_CHARS + 10))) == MAX_URL_CHARS
+    assert _cut(None) is None
+
+
+def test_the_same_body_in_two_loads_is_stored_once_and_analysed_once(sink_env):
+    from mandacaru.src.database import models
+    from mandacaru.src.workers.celery_app import run_site_scan_worker
+
+    (_engine, Session), scanner, dispatched = sink_env
+    _add_job(Session, "s1", "queued", kind="site")
+    s = Session()
+    s.add(models.ScriptBody(sha256="0" * 64, body=b"old", size=3))
+    s.add(models.ScriptAnalysis(sha256="0" * 64, build=SINK_BUILD, state="read"))
+    s.commit()
+    s.close()
+
+    def two_loads(url):
+        _sink()("default", url, url, _captures(b"x()", b"y()"))
+        _sink()("mobile-ios", url, url, _captures(b"y()", b"x()"))  # same bodies, opposite order
+        return fake_outcome(url)
+
+    scanner.behaviour = two_loads
+    run_site_scan_worker("s1", "https://s.com/")
+    s = Session()
+    assert s.query(models.ScriptBody).count() == 3
+    s.close()
+    assert len(_occurrences(Session, "s1")) == 4
+    assert len(dispatched) == 2  # one per new body; none for the one already read
+
+
+def test_a_redelivered_survey_keeps_only_the_second_runs_scripts(sink_env):
+    from mandacaru.src.workers.celery_app import run_site_scan_worker
+
+    (_engine, Session), scanner, _dispatched = sink_env
+    _add_job(Session, "s1", "queued", kind="site")
+    runs = iter([b"first()", b"second()"])
+
+    def once(url):
+        _sink()("default", url, url, _captures(next(runs)))
+        raise RuntimeError("worker lost")
+
+    scanner.behaviour = once
+    run_site_scan_worker("s1", "https://s.com/")
+    run_site_scan_worker("s1", "https://s.com/")  # the message comes back
+    import hashlib
+    assert [row[1] for row in _occurrences(Session, "s1")] == [hashlib.sha256(b"second()").hexdigest()]
+
+
+def test_one_failed_dispatch_does_not_strand_the_loads_other_analyses(sink_env, monkeypatch):
+    import hashlib
+
+    from mandacaru.src.database import models
+    from mandacaru.src.workers import celery_app
+    from mandacaru.src.workers.celery_app import run_site_scan_worker
+
+    (_engine, Session), scanner, _dispatched = sink_env
+    _add_job(Session, "s1", "queued", kind="site")
+    first = min(hashlib.sha256(b).hexdigest() for b in (b"p()", b"q()", b"r()"))  # dispatched first
+    sent = []
+
+    def flaky(sha, build, now=False):
+        if sha == first:
+            raise ConnectionError("redis unavailable")
+        sent.append(sha)
+
+    monkeypatch.setattr(celery_app, "dispatch_analysis", flaky)
+
+    def one_load(url):
+        _sink()("default", url, url, _captures(b"p()", b"q()", b"r()"))  # must not raise
+        return fake_outcome(url)
+
+    scanner.behaviour = one_load
+    assert run_site_scan_worker("s1", "https://s.com/") == "Success: s1"
+    assert len(sent) == 2 and first not in sent
+    s = Session()
+    assert {r.state for r in s.query(models.ScriptAnalysis)} == {"pending"}  # the sweeper re-sends `first`
+    assert s.query(models.ScriptAnalysis).count() == 3
+    s.close()
+
+
+def test_a_load_that_ended_on_another_site_stores_no_site_domain(sink_env):
+    """Its scripts are the other site's: they mustn't count toward the common-scripts fold."""
+    import hashlib
+
+    from mandacaru.src.api import scripts
+    from mandacaru.src.workers.celery_app import run_site_scan_worker
+
+    (_engine, Session), scanner, _dispatched = sink_env
+    _add_job(Session, "s1", "queued", kind="site")
+    away = hashlib.sha256(b"away()").hexdigest()
+
+    def loads(url):
+        _sink()("default", url, "https://shop.s.com/cart", _captures(b"home()"))  # a subdomain: same site
+        _sink()("googlebot", url, "https://elsewhere.example/landing", _captures(b"away()"))
+        _sink()("mobile-ios", url, None, _captures(b"cut()"))  # stopped part-way: no final URL
+        return fake_outcome(url)
+
+    scanner.behaviour = loads
+    run_site_scan_worker("s1", "https://www.s.com/")
+    assert [(row[0], row[4]) for row in _occurrences(Session, "s1")] == [
+        ("default", "s.com"), ("googlebot", None), ("mobile-ios", "s.com")]
+    s = Session()
+    try:
+        assert scripts._site_counts(s, [away]) == {}
+    finally:
+        s.close()
+
+
+def test_load_site_domain_reads_the_final_url_by_registrable_domain():
+    from mandacaru.src.workers.celery_app import load_site_domain
+
+    assert load_site_domain("https://www.s.com/", None) == "s.com"
+    assert load_site_domain("https://www.s.com/", "https://s.com/") == "s.com"
+    assert load_site_domain("https://www.s.com/", "https://other.example/") is None
+    assert load_site_domain("https://www.s.com/", "about:blank") == "s.com"  # no host: not off site
+    assert load_site_domain("http://127.0.0.1:8000/", "http://127.0.0.1:8000/x") == "127.0.0.1"
+    assert load_site_domain("http://127.0.0.1:8000/", "http://localhost:8000/") is None
+
+
+def test_a_paste_whose_analysis_cannot_be_queued_stays_completed(db, monkeypatch):
+    from mandacaru.src.database import models
+    from mandacaru.src.scanner import paste_fetch
+    from mandacaru.src.workers import celery_app
+
+    _engine, Session = db
+    _paste_job(Session, "paste-3")
+
+    async def fake_fetch(engine, url, **_kw):
+        return paste_fetch.FetchOutcome(body=b"var c = 3;", final_url=url, status=200)
+
+    def broker_down(*_a, **_k):
+        raise ConnectionError("redis unavailable")
+
+    monkeypatch.setattr(paste_fetch, "fetch", fake_fetch)
+    monkeypatch.setattr(celery_app, "queue_analysis", broker_down)
+    assert celery_app.run_paste_fetch("paste-3", "https://cdn.example/c.js") == "Success: paste-3"
+    job = _job(Session, "paste-3")
+    assert (job.status, job.error) == ("completed", None)
+    s = Session()
+    assert s.query(models.ScanScript).filter_by(job_id="paste-3").count() == 1
+    s.close()
+
+
+def test_a_paste_whose_dispatch_fails_keeps_its_pending_row(db, monkeypatch):
+    from mandacaru.src.analysis import jsdecoder
+    from mandacaru.src.database import models
+    from mandacaru.src.scanner import paste_fetch
+    from mandacaru.src.workers import celery_app
+
+    _engine, Session = db
+    _paste_job(Session, "paste-4")
+
+    async def fake_fetch(engine, url, **_kw):
+        return paste_fetch.FetchOutcome(body=b"var d = 4;", final_url=url, status=200)
+
+    def broker_down(*_a, **_k):
+        raise ConnectionError("redis unavailable")
+
+    monkeypatch.setattr(paste_fetch, "fetch", fake_fetch)
+    monkeypatch.setattr(jsdecoder, "current_build", lambda: SINK_BUILD)
+    monkeypatch.setattr(celery_app, "dispatch_analysis", broker_down)
+    assert celery_app.run_paste_fetch("paste-4", "https://cdn.example/d.js") == "Success: paste-4"
+    assert _job(Session, "paste-4").status == "completed"
+    s = Session()
+    assert [r.state for r in s.query(models.ScriptAnalysis)] == ["pending"]
+    s.close()
+
+
+def test_the_sweeper_redispatches_a_stale_pending_analysis_once(db, monkeypatch):
+    from mandacaru.src.analysis import jsdecoder
+    from mandacaru.src.api import main
+    from mandacaru.src.database import models
+    from mandacaru.src.workers import celery_app
+
+    _engine, Session = db
+    now = datetime.now(timezone.utc)
+    s = Session()
+    for c in "ab":
+        s.add(models.ScriptBody(sha256=c * 64, body=c.encode(), size=1))
+    s.flush()
+    s.add(models.ScriptAnalysis(sha256="a" * 64, build=SINK_BUILD, state="pending",
+                                updated_at=now - timedelta(minutes=7)))
+    s.add(models.ScriptAnalysis(sha256="b" * 64, build=SINK_BUILD, state="pending",
+                                updated_at=now - timedelta(minutes=1)))
+    s.commit()
+    s.close()
+    monkeypatch.setattr(jsdecoder, "current_build", lambda: SINK_BUILD)
+    sent = []
+    monkeypatch.setattr(celery_app, "dispatch_analysis", lambda sha, build, now=False: sent.append((sha, build, now)))
+
+    main.sweep_stale_jobs(now)
+    main.sweep_stale_jobs(now + timedelta(minutes=1))
+    assert sent == [("a" * 64, SINK_BUILD, False)]
+
+
+def test_a_probe_job_gets_a_sink_bound_to_it(db, fake_engine, monkeypatch):
+    from mandacaru.src.analysis import jsdecoder
+    from mandacaru.src.scanner.models import ScanResult as EngineResult
+    from mandacaru.src.workers import celery_app
+
+    _engine, Session = db
+    monkeypatch.setattr(jsdecoder, "current_build", lambda: None)  # no JSDecoder here: nothing queued
+    monkeypatch.setattr(celery_app, "dispatch_analysis", lambda *a, **k: pytest.fail("dispatched"))
+    _add_job(Session, "p1", "queued")
+
+    def scan(url, profile):
+        _FakeEngine.calls[-1]["script_sink"](profile, url, url, _captures(b"z()"))
+        return EngineResult(task_id="p1", target_url=url)
+
+    fake_engine.behaviour = scan
+    assert celery_app.run_scan_worker("p1", "https://p1.example/", "default") == "Success: p1"
+    assert [(row[0], row[4]) for row in _occurrences(Session, "p1")] == [("default", "p1.example")]
+
+
+def fake_outcome(url):
+    from mandacaru.src.scanner.site_engine import SiteOutcome
+
+    return SiteOutcome(report={"verdict": {"verdict": "clean"}, "blocked_hosts": []}, homepage_url=url,
+                       final_url=url, worst_score=0.0, redirect_chain=False, artifact_manifest={}, raw_error=None)
 
 
 # ---------- checkout flag, site_host and the comparison with the previous checkout run ----------
