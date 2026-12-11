@@ -1,11 +1,13 @@
 import asyncio
 import base64
+import concurrent.futures
 import hashlib
 import json
 import logging
 import html as htmllib
 import os
 import re
+import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -54,6 +56,15 @@ logger = logging.getLogger(__name__)
 
 # (profile, page URL, final URL, captures): where a load's kept scripts go as it ends.
 ScriptSink = Callable[[str, str, Optional[str], LoadCaptures], None]
+# How long a finished load waits for the script sink (the worker's Postgres write) before it goes on
+# without it: a stalled database must not hold an already-scored load until the job's time limit
+# fails it. The write itself can't be cancelled; its thread finishes or fails on its own (the sink's
+# own session has lock and statement timeouts).
+SINK_TIMEOUT_S = 20.0
+# The same wait after a failed or cancelled load. Shorter, because that wait blocks the event loop
+# (the cancelled task gets no further await) and a survey's budget cut runs up to 6 of them one
+# after another: 150 s budget + 10 s grace + 6 x 5 s stays under the site task's 240 s soft limit.
+SINK_FAILURE_WAIT_S = 5.0
 
 # --block-new-web-contents: window.open / popups would load in a new target that the
 # page's CDP session does not intercept, so forbid them outright. Chrome still reports each
@@ -462,7 +473,9 @@ class MandacaruEngine:
                                options: Optional[LoadOptions] = None) -> ScanResult:
         """One load (``_load_in_context``), whose kept scripts then go to ``script_sink``: from the
         result when the load finished, else from what it held when it failed or was cancelled. The
-        sink can't change the load's result; what it raises is logged, never passed on."""
+        sink can't change the load's result: what it raises is logged, never passed on (except
+        ``SoftTimeLimitExceeded``), and the load waits for it only ``SINK_TIMEOUT_S`` (after a
+        failure, ``SINK_FAILURE_WAIT_S``)."""
         if self.script_sink is None:
             return await self._load_in_context(browser, target_url, profile_name, task_folder, primary, options)
         profile = CHECKOUT_PROFILE if options is not None and options.checkout is not None else profile_name
@@ -471,15 +484,65 @@ class MandacaruEngine:
             result = await self._load_in_context(browser, target_url, profile_name, task_folder, primary, options,
                                                  captures_ref=held)
         except BaseException:
-            if held:  # synchronously: a cancelled task gets no further await
-                self._sink_load(profile, target_url, None, held[0])
+            if held:  # without an await: a cancelled task gets no further one
+                self._sink_after_failure(profile, target_url, held[0])
             raise
         captures = result._script_captures
         if captures is not None or held:
-            await asyncio.to_thread(self._sink_load, profile, target_url, result.final_url,
-                                    (lambda: captures) if captures is not None else held[0])
+            stored = self._start_sink(profile, target_url, result.final_url,
+                                      (lambda: captures) if captures is not None else held[0])
+            try:
+                await asyncio.wait_for(asyncio.wrap_future(stored), SINK_TIMEOUT_S)
+            # asyncio's own class on 3.9 (not the builtin), and one of BROWSER_ERRORS: caught here, or a
+            # slow sink would read as a browser failure of a finished load
+            except asyncio.TimeoutError:
+                logger.warning("Script sink still running after %ss for %s (%s); the load goes on without it",
+                               SINK_TIMEOUT_S, target_url, profile)
             result._script_captures = None  # stored: a survey's other loads needn't keep the bodies alive
         return result
+
+    def _start_sink(self, profile: str, page_url: str, final_url: Optional[str],
+                    make_captures: Callable[[], LoadCaptures]) -> "concurrent.futures.Future[None]":
+        """``_sink_load`` in a daemon thread of its own, whose future the caller waits on for a bounded
+        time. Not ``asyncio.to_thread``: an abandoned call would keep a slot of the loop's small default
+        executor, and stalled sinks (a compare probe has 6) would then queue the load's own
+        ``to_thread`` work behind them; a daemon thread also never holds up the process's exit."""
+        done: "concurrent.futures.Future[None]" = concurrent.futures.Future()
+
+        def run() -> None:
+            # Running from here on, so a waiter that gives up can't cancel the future under us (its
+            # set_result would raise); the write goes ahead either way.
+            running = done.set_running_or_notify_cancel()
+            try:
+                self._sink_load(profile, page_url, final_url, make_captures)
+            except BaseException as e:  # only SoftTimeLimitExceeded gets out of _sink_load
+                if running:
+                    done.set_exception(e)
+                return
+            if running:
+                done.set_result(None)
+
+        threading.Thread(target=run, name="script-sink", daemon=True).start()
+        return done
+
+    def _sink_after_failure(self, profile: str, page_url: str, make_captures: Callable[[], LoadCaptures]) -> None:
+        """The sink for a load that failed or was cancelled part-way, waited on (blocking, no await)
+        for at most ``SINK_FAILURE_WAIT_S``. The captures are built here, on the loop's thread: they
+        read the load's live collector and eval state, which the loop tears down once this returns,
+        so a thread still running after the wait must hold only the finished captures."""
+        try:
+            captures = make_captures()
+        except SoftTimeLimitExceeded:
+            raise  # the job's own deadline, not the sink's failure
+        except Exception:
+            logger.exception("Script sink failed for %s (%s)", page_url, profile)
+            return
+        try:
+            # SoftTimeLimitExceeded, raised by the signal on this (the main) thread, interrupts the wait.
+            self._start_sink(profile, page_url, None, lambda: captures).result(timeout=SINK_FAILURE_WAIT_S)
+        except concurrent.futures.TimeoutError:
+            logger.warning("Script sink still running after %ss for %s (%s); the load goes on without it",
+                           SINK_FAILURE_WAIT_S, page_url, profile)
 
     def _sink_load(self, profile: str, page_url: str, final_url: Optional[str],
                    make_captures: Callable[[], LoadCaptures]) -> None:

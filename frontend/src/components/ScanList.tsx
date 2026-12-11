@@ -185,7 +185,7 @@ function Row({ task, selected, onSelect, now }: { task: TaskState; selected: boo
 
 function ShowOlder({ older, more, onShowOlder }: { older: OlderState; more: boolean; onShowOlder: () => void }) {
   if (!more) {
-    return <p className="m-0 px-5 py-3 border-t border-rule text-[12px] text-faint">Scans are kept for 30 days</p>;
+    return <p className="m-0 px-5 py-3 border-t border-rule text-[12px] text-faint">Probes are kept for 30 days</p>;
   }
   return (
     <div className="px-5 py-2.5 border-t border-rule flex items-center gap-3">

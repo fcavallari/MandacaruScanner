@@ -421,7 +421,7 @@ function Context({ detail, paste }: { detail: ScriptDetail; paste: boolean }) {
 const REFERRER_WORDS: Record<EmulateReferrer, string> = {
   none: 'No referrer',
   search: 'From a Google search',
-  page: 'From the scanned page',
+  page: 'From the probed page',
 };
 
 function referrerWords(referrer: string): React.ReactNode {
@@ -592,10 +592,13 @@ export default function ScriptAnalysis({
   const lastFinal = useRef<ScriptAnalysisData | null>(null);
   const onExpiredRef = useRef(onExpired);
   onExpiredRef.current = onExpired;
+  // a detail for this script is on screen, so a failed request is retried on the poll's clock
+  const loaded = useRef(false);
 
   useEffect(() => {
     lastFinal.current = null;
     awaited.current = null;
+    loaded.current = false;
     setDetail(null);
     setProblem(null);
   }, [sha, jobId]);
@@ -608,6 +611,7 @@ export default function ScriptAnalysis({
         const d = await scriptDetail(sha, jobId);
         if (!alive) return;
         if (isFinal(d.analysis)) lastFinal.current = d.analysis;
+        loaded.current = true;
         setDetail(d);
         setProblem(null);
         const analysisWaiting = (d.analysis == null && d.build != null) || !isFinal(d.analysis) || !!d.analysis?.stale;
@@ -618,8 +622,15 @@ export default function ScriptAnalysis({
       } catch (err) {
         if (!alive) return;
         const record = expiredFrom(err);
-        if (record) onExpiredRef.current(record);
-        else setProblem(statusOf(err) === 404 ? 'missing' : 'error');
+        if (record) {
+          onExpiredRef.current(record);
+          return;
+        }
+        const status = statusOf(err);
+        setProblem(status === 404 ? 'missing' : 'error');
+        // one dropped request mustn't end the polling of a page already on screen (a real expiry
+        // returned above; a 404 replaces the page)
+        if (loaded.current && status !== 404) timer = setTimeout(run, POLL_MS);
       }
     };
     run();
@@ -633,7 +644,7 @@ export default function ScriptAnalysis({
     return (
       <div className="flex flex-col gap-4">
         {back ? <BackLink back={back} /> : null}
-        <p className="text-[14px] text-muted m-0">This scan didn't keep that script, so it has no analysis page.</p>
+        <p className="text-[14px] text-muted m-0">This probe didn't keep that script, so it has no analysis page.</p>
       </div>
     );
   }
@@ -733,6 +744,7 @@ export default function ScriptAnalysis({
 
       <div className="flex flex-col gap-3">
         <Context detail={detail} paste={paste} />
+        {problem === 'error' ? <ErrorNote message="Couldn't refresh; retrying." /> : null}
         {waiting ? <Waiting>{shown?.stale ? 'Analysed by an older JSDecoder build; refreshing…' : 'Reading it again…'}</Waiting> : null}
         <StateMessage
           state={state}

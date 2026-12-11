@@ -186,6 +186,104 @@ def test_opening_a_stale_analysis_returns_it_marked_and_queues_one_refresh(api):
     assert dispatched["analysis"] == [(_sha("a"), BUILD, True)]
 
 
+def test_a_failed_dispatch_when_opening_or_pasting_leaves_the_row_pending_not_a_500(api, monkeypatch):
+    """The broker being down mustn't turn a request into a 500: the row stays pending and the
+    sweeper re-sends it (test_api.py)."""
+    from mandacaru.src.api import scripts
+    from mandacaru.src.database import models
+
+    client, Session, _d, _e = api
+
+    def broker_down(*_a, **_k):
+        raise ConnectionError("redis unavailable")
+
+    monkeypatch.setattr(scripts, "dispatch_analysis", broker_down)
+    with Session() as s:
+        _job(s, "scan")
+        _body(s, _sha("a"))
+        _occ(s, "scan", _sha("a"))
+        s.commit()
+
+    opened = client.get(f"/scripts/{_sha('a')}", params={"job": "scan"})
+    assert opened.status_code == 200
+    assert opened.json()["refreshing"] is True and opened.json()["analysis"]["state"] == "pending"
+    pasted = client.post("/paste", json={"text": "var b = 2;"})
+    assert pasted.status_code == 201
+    with Session() as s:
+        assert s.get(models.ScriptAnalysis, (pasted.json()["sha256"], BUILD)).state == "pending"
+
+
+def test_the_list_reads_only_the_findings_and_indicators_of_each_report(api):
+    """The Scripts tab is polled while anything is pending; a full report carries the decoded code,
+    so the list selects two keys of it and never the whole column. The script page still does."""
+    from sqlalchemy import event
+    from sqlalchemy.dialects import postgresql
+
+    from mandacaru.src.database import models
+
+    client, Session, _d, engine = api
+    with Session() as s:
+        _job(s, "scan")
+        for c in "abc":
+            _body(s, _sha(c), c.encode())
+            _occ(s, "scan", _sha(c), url=f"https://shop.example/{c}.js")
+        _analysis(s, _sha("a"), report={"findings": [{"id": "obfuscation-string-array", "severity": "high"}],
+                                        "indicators": {"domains": ["collector.invalid"]},
+                                        "deobfuscated": "x" * 50_000})
+        _analysis(s, _sha("b"), state="pending", report=None)
+        _analysis(s, _sha("c"), report={"findings": [{"id": "websocket", "severity": "low"}]})
+        s.commit()
+
+    statements = []
+
+    def record(_conn, _cursor, statement, *_args):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        tab = client.get("/tasks/scan/scripts").json()
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    whole_report = "script_analyses.report AS script_analyses_report"
+    assert any("script_analyses" in sql for sql in statements)
+    assert not any(whole_report in sql for sql in statements)
+
+    rows = {r["sha256"][0]: r["analysis"] for r in tab["scripts"]}
+    assert rows["a"]["findings"] == [{"id": "obfuscation-string-array", "severity": "high"}]
+    assert rows["a"]["hosts"] == ["collector.invalid"] and rows["a"]["obfuscation"] is True
+    assert (rows["b"]["state"], rows["b"]["findings"], rows["b"]["hosts"]) == ("pending", [], [])
+    assert rows["c"]["findings"] == [{"id": "websocket", "severity": "low"}] and rows["c"]["hosts"] == []
+    assert tab["counts"]["analysed"] == 2 and tab["counts"]["pending"] == 1
+
+    # On PostgreSQL the same subscript reads one key server-side: JSONB subscripting (14+, the
+    # deployed 15) or the -> operator on an older server, never the whole column.
+    subscript = str(models.ScriptAnalysis.report["findings"].compile(dialect=postgresql.dialect()))
+    assert "report[" in subscript or "->" in subscript
+
+    statements.clear()
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        page = client.get(f"/scripts/{_sha('a')}", params={"job": "scan"}).json()
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert any(whole_report in sql for sql in statements)
+    assert len(page["analysis"]["report"]["deobfuscated"]) == 50_000
+
+
+def test_the_not_kept_overflow_is_counted(api):
+    from mandacaru.src.database import models
+
+    client, Session, _d, _e = api
+    with Session() as s:
+        _job(s, "scan")
+        _job(s, "none")
+        s.get(models.ScanJob, "scan").scripts_not_kept_more = 37
+        s.commit()
+
+    assert client.get("/tasks/scan/scripts").json()["counts"]["not_kept_more"] == 37
+    assert client.get("/tasks/none/scripts").json()["counts"]["not_kept_more"] == 0
+
+
 def test_the_page_carries_no_risk_or_score(api):
     client, Session, _d, _e = api
     with Session() as s:

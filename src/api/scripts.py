@@ -5,6 +5,7 @@ Everything JSDecoder says is shown to the analyst and nothing here feeds a scan'
 or verdict. Analyses are stored without JSDecoder's risk and score (src/analysis/jsdecoder.py).
 Handlers are plain ``def``: FastAPI runs them in its threadpool, off the event loop.
 """
+import logging
 import re
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ from ..database.session import SessionLocal
 from ..workers.celery_app import dispatch_analysis, dispatch_emulation, run_paste_fetch
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 # A body that ran unchanged on this many sites (registrable domains) folds into the common group.
 COMMON_SITES = 5
@@ -133,6 +135,17 @@ def _summary(analysis: Optional[models.ScriptAnalysis], build: Optional[str]) ->
     }
 
 
+def _best_per_hash(rows, build: Optional[str]) -> dict:
+    """Per hash, the current build's analysis if any, else the newest from another build (``rows``
+    newest first)."""
+    best = {}
+    for row in rows:
+        current = best.get(row.sha256)
+        if current is None or (row.build == build and current.build != build):
+            best[row.sha256] = row
+    return best
+
+
 def _analyses_for(db, hashes: List[str], build: Optional[str]) -> Dict[str, models.ScriptAnalysis]:
     """Per hash, the current build's analysis if any, else the newest from another build."""
     if not hashes:
@@ -141,12 +154,36 @@ def _analyses_for(db, hashes: List[str], build: Optional[str]) -> Dict[str, mode
             .filter(models.ScriptAnalysis.sha256.in_(hashes))
             .order_by(models.ScriptAnalysis.updated_at.desc())
             .all())
-    best = {}  # type: Dict[str, models.ScriptAnalysis]
-    for row in rows:
-        current = best.get(row.sha256)
-        if current is None or (row.build == build and current.build != build):
-            best[row.sha256] = row
-    return best
+    return _best_per_hash(rows, build)
+
+
+class _Listed:
+    """What the Scripts tab reads of one analysis: the row's state and only the two report keys
+    its summary uses, ``findings`` and ``indicators`` (in ``report``, so ``_summary`` reads it as a
+    whole row)."""
+
+    __slots__ = ("sha256", "build", "state", "error", "report")
+
+    def __init__(self, row):
+        self.sha256, self.build, self.state, self.error = row.sha256, row.build, row.state, row.error
+        self.report = {"findings": row.findings, "indicators": row.indicators}
+
+
+def _analysis_summaries_for(db, hashes: List[str], build: Optional[str]) -> Dict[str, _Listed]:
+    """As ``_analyses_for``, for the list: the Scripts tab is polled every few seconds while
+    anything is pending, and a full report carries the deobfuscated code. Only the report's
+    ``findings`` and ``indicators`` are read (``->`` on PostgreSQL JSONB, ``json_extract`` on the
+    tests' SQLite)."""
+    if not hashes:
+        return {}
+    analysis = models.ScriptAnalysis
+    rows = (db.query(analysis.sha256, analysis.build, analysis.state, analysis.error,
+                     analysis.report["findings"].label("findings"),
+                     analysis.report["indicators"].label("indicators"))
+            .filter(analysis.sha256.in_(hashes))
+            .order_by(analysis.updated_at.desc())
+            .all())
+    return _best_per_hash([_Listed(row) for row in rows], build)
 
 
 def _site_counts(db, hashes: List[str]) -> Dict[str, int]:
@@ -263,7 +300,7 @@ def list_scan_scripts(
         hashes = list(OrderedDict.fromkeys(o.sha256 for o in kept))
         sizes = dict(db.query(models.ScriptBody.sha256, models.ScriptBody.size)
                      .filter(models.ScriptBody.sha256.in_(hashes)).all()) if hashes else {}
-        analyses = _analyses_for(db, hashes, build)
+        analyses = _analysis_summaries_for(db, hashes, build)
         site_counts = _site_counts(db, hashes)
 
         by_hash = OrderedDict()  # type: Dict[str, List[models.ScanScript]]
@@ -331,8 +368,10 @@ def list_scan_scripts(
                 "missing_loads": _missing_loads(job),
                 "before_scripts_were_kept": not occurrences and _before_scripts_were_kept(db, job),
             },
+            # not_kept_more: entries seen but not kept that aren't in the not_kept list either
+            # (past the 200 each load lists), summed over the scan's loads.
             "counts": {"scripts": len(by_hash), "analysed": analysed, "pending": pending,
-                       "not_kept": len(not_kept)},
+                       "not_kept": len(not_kept), "not_kept_more": job.scripts_not_kept_more or 0},
             "filtering": filtering,
             "scripts": listed,
             "common": common,
@@ -345,10 +384,15 @@ def list_scan_scripts(
 # ---------- one script ----------
 
 def _queue_now(db, sha256: str, build: Optional[str]) -> bool:
-    """Queue an analysis for the current build ahead of batch work; True when one was dispatched."""
+    """Queue an analysis for the current build ahead of batch work; True when this call created
+    the pending row. A dispatch that raises (the broker is down) is logged, not turned into a 500:
+    the row stays pending and the sweeper re-sends it (``redispatch_stale_analyses``)."""
     if build is None or not runs.request_analysis(db, sha256, build):
         return False
-    dispatch_analysis(sha256, build, now=True)
+    try:
+        dispatch_analysis(sha256, build, now=True)
+    except Exception:
+        logger.warning("Analysis dispatch failed for %s; the sweeper re-sends it", sha256, exc_info=True)
     return True
 
 

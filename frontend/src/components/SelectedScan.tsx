@@ -68,7 +68,7 @@ function ExpiredView({ record, onRescan }: { record: ExpiredScan; onRescan: (r: 
   const target = record.kind === 'site' ? record.site_host || record.target_url : record.target_url;
   const rows: Array<[string, React.ReactNode]> = [
     ['Kind', KIND_WORDS[record.kind] ?? record.kind],
-    ['Scanned', pastedText ? 'Pasted text' : <span className="font-mono text-[13px] break-all">{target ? defang(target) : '—'}</span>],
+    ['Target', pastedText ? 'Pasted text' : <span className="font-mono text-[13px] break-all">{target ? defang(target) : '—'}</span>],
     ...(record.kind === 'url' && record.profile ? ([['Visitor', profileLabel(record.profile)]] as Array<[string, React.ReactNode]>) : []),
     ...(record.kind === 'url' && record.compare ? ([['Options', 'Compared every visitor type']] as Array<[string, React.ReactNode]>) : []),
     ...(record.kind === 'site' && record.checkout ? ([['Options', 'Also ran a checkout test']] as Array<[string, React.ReactNode]>) : []),
@@ -83,7 +83,7 @@ function ExpiredView({ record, onRescan }: { record: ExpiredScan; onRescan: (r: 
       </div>
       <div className="flex flex-col gap-4">
         <p className="text-[14px] text-muted m-0">
-          Scans and the scripts they kept are deleted 30 days after they ran. Nothing this one found is left.
+          Probes and the scripts they kept are deleted 30 days after they ran. Nothing this one found is left.
           {pastedText ? ' Its pasted text was deleted with it.' : null}
         </p>
         <dl className="m-0 space-y-1 text-[14px]">
@@ -514,7 +514,7 @@ function Switcher({ jobId, view, count }: { jobId: string; view: ScanView; count
     { label: 'Scripts', href: routeHash({ name: 'scan', id: jobId, tab: 'scripts' }), on: view.tab === 'scripts', count },
   ];
   return (
-    <nav aria-label="Scan views" className="flex items-center gap-6 -mt-2 border-b border-rule">
+    <nav aria-label="Probe views" className="flex items-center gap-6 -mt-2 border-b border-rule">
       {items.map((it) => (
         <a
           key={it.label}
@@ -610,10 +610,10 @@ export default function SelectedScan({
     header = <ErrorNote message="Couldn't load the probe. No signal." onRetry={() => onRetryJob(lead.id)} />;
     body = null;
   } else if (lead.kind === 'missing') {
-    header = <Heading>Scan not found</Heading>;
+    header = <Heading>Probe not found</Heading>;
     body = (
       <p className="text-[14px] text-muted m-0">
-        No scan has the id <span className="font-mono text-[13px] text-ink break-all">{lead.id}</span>.
+        No probe has the id <span className="font-mono text-[13px] text-ink break-all">{lead.id}</span>.
       </p>
     );
   } else if (lead.kind === 'expired') {

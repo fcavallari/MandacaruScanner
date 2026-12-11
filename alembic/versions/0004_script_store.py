@@ -44,6 +44,8 @@ def upgrade() -> None:
         "FOREIGN KEY (job_id) REFERENCES scan_jobs (id) ON DELETE CASCADE"
     )
     op.execute("CREATE INDEX IF NOT EXISTS ix_scan_jobs_created_at ON scan_jobs (created_at)")
+    # Not-kept script entries past the 200 a load lists, summed over the job's loads by the sink.
+    op.execute("ALTER TABLE scan_jobs ADD COLUMN IF NOT EXISTS scripts_not_kept_more INTEGER")
 
     op.execute(
         """
@@ -93,6 +95,7 @@ def upgrade() -> None:
     op.execute("CREATE INDEX IF NOT EXISTS ix_scan_scripts_site_domain ON scan_scripts (site_domain)")
 
     # Analyses and emulations hold decoded code, so they go with their body (ON DELETE CASCADE).
+    # redispatched_at: when the API sweeper re-sent a pending analysis whose message may be lost.
     op.execute(
         """
         CREATE TABLE IF NOT EXISTS script_analyses (
@@ -103,6 +106,7 @@ def upgrade() -> None:
             error TEXT,
             created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
             updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+            redispatched_at TIMESTAMP WITH TIME ZONE,
             PRIMARY KEY (sha256, build)
         )
         """
@@ -153,6 +157,7 @@ def downgrade() -> None:
     op.execute("DROP INDEX IF EXISTS ix_scan_scripts_job_id")
     op.execute("DROP TABLE IF EXISTS scan_scripts")
     op.execute("DROP TABLE IF EXISTS script_bodies")
+    op.execute("ALTER TABLE scan_jobs DROP COLUMN IF EXISTS scripts_not_kept_more")
     op.execute("DROP INDEX IF EXISTS ix_scan_jobs_created_at")
     op.execute(_DROP_RESULTS_JOB_FKS)
     op.execute(

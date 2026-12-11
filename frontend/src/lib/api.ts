@@ -400,7 +400,9 @@ export interface ScanScripts {
   job: ScriptsJob;
   build: string | null; // the JSDecoder build this server runs; null when it isn't installed
   notes: { partial: boolean; missing_loads: number; before_scripts_were_kept: boolean };
-  counts: { scripts: number; analysed: number; pending: number; not_kept: number };
+  // not_kept_more: not-kept entries past the 200 listed per load, counted but not in `not_kept`
+  // (optional: responses from before it was added don't carry it)
+  counts: { scripts: number; analysed: number; pending: number; not_kept: number; not_kept_more?: number };
   filtering: boolean;
   scripts: ScriptRow[];
   common: ScriptRow[]; // ran unchanged on many sites; empty while a filter is on

@@ -122,6 +122,59 @@ def test_analyses_of_one_body_under_different_builds_coexist(Session):
         assert builds == ["new-build", "old-build"]
 
 
+def test_each_loads_not_kept_overflow_adds_up_on_the_job_and_a_redelivery_resets_it(Session):
+    from mandacaru.src.database import models
+    from mandacaru.src.database.script_store import store_load
+    from mandacaru.src.scanner.script_capture import LoadCaptures, NotKept
+    from mandacaru.src.workers.celery_app import _forget_scripts
+
+    def load(more):
+        return LoadCaptures(scripts=[], not_kept=[NotKept(kind="external", reason="page_cap",
+                                                          url="https://shop.example/n.js")],
+                            not_kept_more=more)
+
+    started = datetime(2026, 12, 11, 12, 0)
+    with Session() as s:
+        s.add(models.ScanJob(id="job-1", target_url="https://shop.example/", status="running", updated_at=started))
+        s.commit()
+        store_load(s, "job-1", "default", "https://shop.example/", None, load(0), "shop.example", None)
+        assert s.get(models.ScanJob, "job-1").scripts_not_kept_more is None  # nothing overflowed
+        store_load(s, "job-1", "default", "https://shop.example/", None, load(50), "shop.example", None)
+        store_load(s, "job-1", "googlebot", "https://shop.example/", None, load(7), "shop.example", None)
+        s.expire_all()
+        assert s.get(models.ScanJob, "job-1").scripts_not_kept_more == 57
+        assert s.get(models.ScanJob, "job-1").updated_at == started  # the stuck-job clock didn't move
+        assert _count(s, models.ScanScript) == 3
+
+        _forget_scripts(s, "job-1")
+        s.commit()
+        s.expire_all()
+        assert s.get(models.ScanJob, "job-1").scripts_not_kept_more is None
+        assert _count(s, models.ScanScript) == 0
+
+
+def test_the_sinks_transaction_is_time_bounded_on_postgres_only():
+    from types import SimpleNamespace
+
+    from mandacaru.src.database.script_store import _bound_transaction
+
+    class FakeSession:
+        def __init__(self, dialect):
+            self.dialect, self.sql = dialect, []
+
+        def get_bind(self):
+            return SimpleNamespace(dialect=SimpleNamespace(name=self.dialect))
+
+        def execute(self, statement):
+            self.sql.append(str(statement))
+
+    postgres, sqlite = FakeSession("postgresql"), FakeSession("sqlite")
+    _bound_transaction(postgres)
+    _bound_transaction(sqlite)
+    assert postgres.sql == ["SET LOCAL lock_timeout = '5s'", "SET LOCAL statement_timeout = '20s'"]
+    assert sqlite.sql == []
+
+
 def test_an_expired_paste_has_no_target_url(Session):
     from mandacaru.src.database import models
 

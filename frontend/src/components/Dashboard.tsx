@@ -256,11 +256,11 @@ export default function Dashboard() {
         const res = await startPaste({ url: record.target_url });
         adopt({ task_id: res.task_id, status: res.status, kind: 'paste', target_url: record.target_url });
       } else {
-        return "Can't inspect that. Nothing is left of this scan to run again.";
+        return "Can't inspect that. Nothing is left of this probe to run again.";
       }
       return null;
     } catch (err) {
-      return rejection(err, 'The scan was refused.');
+      return rejection(err, 'The probe was refused.');
     }
   };
 

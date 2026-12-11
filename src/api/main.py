@@ -25,6 +25,7 @@ from ..scanner.profiles import PROFILES
 from ..scanner.site_identity import host_of as _site_host  # how the survey reads the entered host
 from ..scanner.site_identity import normalize_site_input
 from ..workers.celery_app import run_scan_worker, run_site_scan_worker  # The Celery tasks
+from ..workers.celery_app import redispatch_stale_analyses
 
 # Handlers that touch the DB or the broker are plain `def`, so FastAPI runs them in its
 # threadpool instead of blocking the event loop (SQLAlchemy and Celery's publish are sync).
@@ -113,8 +114,9 @@ def sweep_stale_jobs(now: Optional[datetime] = None) -> int:
 
     Each rule is one conditional UPDATE, so a worker that flips a job to running/completed
     between "find" and "write" can't be overwritten with a stale failure. Script analysis and
-    emulation rows stuck pending or running are failed the same way (``runs.sweep_analysis_rows``);
-    the count returned is jobs only.
+    emulation rows stuck pending or running are failed the same way (``runs.sweep_analysis_rows``),
+    and pending analyses whose message may have been lost are re-sent once
+    (``redispatch_stale_analyses``); the count returned is jobs only.
     """
     now = now or datetime.now(timezone.utc)
     rules = (
@@ -133,6 +135,8 @@ def sweep_stale_jobs(now: Optional[datetime] = None) -> int:
             )
         db.commit()
         runs.sweep_analysis_rows(db, now)
+        # Pending analyses a few minutes old get one more message each, in case theirs was lost.
+        redispatch_stale_analyses(db, now)
         return swept
     finally:
         db.close()

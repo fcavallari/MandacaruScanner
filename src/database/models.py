@@ -30,6 +30,10 @@ class ScanJob(Base):
     site_host = Column(String, nullable=True, index=True)
     status = Column(String, index=True)  # queued, running, completed, failed
     error = Column(Text, nullable=True)  # populated when status == "failed"
+    # Not-kept script entries past the 200 a load lists (LoadCaptures.not_kept_more), summed over
+    # the job's loads by the script sink (Alembic 0004), so the Scripts tab can say some are missing.
+    # NULL when none overflowed, and reset when a re-delivered run forgets the earlier run's scripts.
+    scripts_not_kept_more = Column(Integer, nullable=True)
     # Indexed for the 30-day retention purge, which deletes by age.
     created_at = Column(DateTime(timezone=True), default=utcnow, index=True)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
@@ -123,6 +127,10 @@ class ScriptAnalysis(Base):
                         server_default=func.now())
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow,
                         server_default=func.now())
+    # When the API sweeper re-dispatched this pending row because its first message may have been
+    # lost (runs.mark_stale_for_redispatch); at most once per pending spell, so a stopped analysis
+    # worker doesn't fill Redis. A retry clears it. Never moves updated_at, the 15-minute clock.
+    redispatched_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class ScriptEmulation(Base):

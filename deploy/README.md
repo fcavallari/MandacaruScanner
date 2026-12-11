@@ -53,6 +53,15 @@ One droplet runs the whole stack from `docker-compose.yml` plus `deploy/docker-c
 
 ## Updating
 
+**The first deploy with the script store deletes old scans.** It adds the 30-day retention (`src/api/retention.py`): within an hour of the API starting, every scan older than 30 days is deleted with its results and artifact folder, and nothing brings them back. Before that deploy, take a database dump and copy the artifacts volume off the droplet, for example:
+
+```bash
+ssh root@167.71.170.239 'cd /opt/mandacaru/pnakotic && docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml exec -T db pg_dump -U mandacaru_admin mandacaru_memory' > mandacaru-before-retention.sql
+ssh root@167.71.170.239 'docker run --rm -v mandacaru_artifacts_data:/a alpine tar cz -C /a .' > mandacaru-artifacts-before-retention.tgz
+```
+
+The user and database names are the `.env` defaults; check them against the droplet's `.env` first.
+
 Run `deploy/deploy.sh` again. It deploys this checkout as it is, including uncommitted changes. When `deploy/Caddyfile` changed since Caddy last started, it restarts Caddy so the new file takes effect (a second or two without HTTPS; the certificate is kept).
 
 Once a week, even when the code hasn't changed, deploy with `FRESH=1`. The image installs Google Chrome stable, and only a rebuild without Docker's cache picks up Chrome's security fixes; a plain deploy reuses the cached Chrome layer:

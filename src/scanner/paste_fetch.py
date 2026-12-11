@@ -3,8 +3,10 @@
 It runs in a scan worker, in a browser session of the engine (so through the same egress proxy
 and host policy as a scan), from a fresh context's request client. Redirects are followed one hop
 at a time, at most ``MAX_REDIRECTS``, and every hop's URL must pass the host policy before it is
-requested. The body is capped at ``MAX_BYTES`` (JSDecoder's own limit) and checked against an
-announced Content-Length before it is read. A failure has one of the reasons in ``REASONS``.
+requested. A body over ``MAX_BYTES`` (JSDecoder's own limit) is refused: by its announced
+Content-Length before it is copied into this process, else by its length after. Playwright's
+driver has already read the whole body by then (see ``_get``). A failure has one of the reasons
+in ``REASONS``.
 """
 import asyncio
 import re
@@ -47,7 +49,7 @@ def looks_like_html(content_type: str, body: bytes) -> bool:
 
 async def _get(context, url: str, timeout_ms: int):
     """One request, no redirects followed; returns (status, headers, location, body or None).
-    The body is None when the announced length is over the cap."""
+    The body is None when the announced length is over the cap (not copied into Python)."""
     response = await context.request.get(url, max_redirects=0, timeout=timeout_ms, fail_on_status_code=False)
     try:
         headers = {k.lower(): v for k, v in (response.headers or {}).items()}
@@ -57,6 +59,12 @@ async def _get(context, url: str, timeout_ms: int):
             length = int(headers.get("content-length") or 0)
         except ValueError:
             length = 0
+        # No cap on what the driver reads: request.get() returns only after Playwright's Node
+        # driver has buffered the whole body, decompressed (gzip/br/deflate), announced length or
+        # not, and APIRequestContext has no size limit or streaming read. The Content-Length check
+        # (the wire length) only spares the copy into Python. What bounds the read is the fetch
+        # timeout (timeout_ms, which covers the body) and the worker's memory; the compose files
+        # set no memory limit on the scan worker.
         body = None if length > MAX_BYTES else await response.body()
         return response.status, headers, None, body
     finally:

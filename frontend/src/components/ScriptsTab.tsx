@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { AnalysisSummary, ExpiredScan, NotKeptScript, ScanScripts, ScriptKind, ScriptOccurrence, ScriptRow, ScriptSort } from '../lib/api';
-import { expiredFrom, scanScripts } from '../lib/api';
+import { expiredFrom, scanScripts, statusOf } from '../lib/api';
 import { defangHost } from '../lib/defang';
 import { profileShort } from '../lib/format';
 import { scriptHash } from '../lib/route';
@@ -265,7 +265,7 @@ function RowView({ row, jobId, build, common }: { row: ScriptRow; jobId: string;
 }
 
 const NOT_KEPT_REASONS: Record<string, string> = {
-  page_cap: 'not kept: the page ran more scripts than a scan keeps',
+  page_cap: 'not kept: the page ran more scripts than a probe keeps',
   byte_budget: "not kept: the load's script byte budget was used up",
   too_large: 'not kept: larger than the scanner keeps',
   body_unavailable: "not kept: the browser couldn't give us its code",
@@ -403,7 +403,9 @@ export default function ScriptsTab({
   );
   const key = JSON.stringify(params);
   const [data, setData] = useState<{ key: string; value: ScanScripts } | null>(null);
-  const [error, setError] = useState(false);
+  // the last failed request, by the filters' key: a poll of a list already on screen (retried on its
+  // own), or a first load of those filters (retried by hand)
+  const [failed, setFailed] = useState<{ key: string; poll: boolean } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const options = useRef({ findings: new Set<string>(), hosts: new Set<string>() });
   collectOptions(seed, options.current);
@@ -413,21 +415,31 @@ export default function ScriptsTab({
   useEffect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let polling = false; // this list for these filters is on screen and still being analysed
     const run = async () => {
       try {
         const value = await scanScripts(jobId, params);
         if (!alive) return;
         setData({ key, value });
-        setError(false);
+        setFailed(null);
         // with no JSDecoder on the server nothing will ever finish, so there is nothing to wait for
-        if (value.counts.pending > 0 && value.build != null) timer = setTimeout(run, POLL_MS);
+        polling = value.counts.pending > 0 && value.build != null;
+        if (polling) timer = setTimeout(run, POLL_MS);
       } catch (err) {
         if (!alive) return;
         const record = expiredFrom(err);
-        if (record) onExpired(record);
-        else setError(true);
+        if (record) {
+          onExpired(record);
+          return;
+        }
+        const status = statusOf(err);
+        const poll = polling && status !== 404 && status !== 410;
+        setFailed({ key, poll });
+        // a failed poll keeps polling, so "Analysed x of y" doesn't freeze on one dropped request
+        if (poll) timer = setTimeout(run, POLL_MS);
       }
     };
+    setFailed(null); // a new request (or a Retry) is on its way
     run();
     return () => {
       alive = false;
@@ -453,8 +465,10 @@ export default function ScriptsTab({
     }
   }, [data]);
 
-  if (error && !data) {
-    return <ErrorNote message="Couldn't load this scan's scripts. No signal." onRetry={() => setAttempt((a) => a + 1)} />;
+  const retry = () => setAttempt((a) => a + 1);
+  const failedNow = failed && failed.key === key ? failed : null;
+  if (failedNow && !data) {
+    return <ErrorNote message="Couldn't load this probe's scripts. No signal." onRetry={retry} />;
   }
   if (!data) {
     return (
@@ -471,12 +485,13 @@ export default function ScriptsTab({
   }
 
   const d = data.value;
-  const stale = data.key !== key; // the new filters' list is on its way
+  // the new filters' list is on its way, or it failed and the earlier list is still what's shown
+  const stale = data.key !== key && !failedNow;
   if (d.notes.before_scripts_were_kept) {
     return (
       <EmptyWell
-        title="Scanned before scripts were kept."
-        sub="This scan ran before the scanner kept the code a page runs, so there is nothing to list."
+        title="Probed before scripts were kept."
+        sub="This probe ran before the scanner kept the code a page runs, so there is nothing to list."
         className="min-h-[140px]"
       />
     );
@@ -487,6 +502,7 @@ export default function ScriptsTab({
   const findingOptions = [...options.current.findings].sort().map((f) => ({ value: f, label: f }));
   const hostOptions = [...options.current.hosts].sort().map((h) => ({ value: h, label: defangHost(h) }));
   const { counts } = d;
+  const notKeptMore = counts.not_kept_more ?? 0; // past the 200 listed per load; older responses lack it
   const rows = d.scripts;
 
   return (
@@ -512,12 +528,13 @@ export default function ScriptsTab({
           ) : null}
           {d.build == null ? <span className="text-warning"> · JSDecoder isn't installed on this server</span> : null}
         </p>
-        {d.notes.partial ? <p className="m-0 text-warning">The scan failed, so this list is partial: it holds the scripts its loads collected before it stopped.</p> : null}
+        {d.notes.partial ? <p className="m-0 text-warning">The probe failed, so this list is partial: it holds the scripts its loads collected before it stopped.</p> : null}
         {d.notes.missing_loads > 0 ? (
           <p className="m-0 text-warning">
             <span className="font-mono num">{d.notes.missing_loads}</span> {d.notes.missing_loads === 1 ? 'load' : 'loads'} ran out of time before {d.notes.missing_loads === 1 ? 'it' : 'they'} finished; {d.notes.missing_loads === 1 ? 'its' : 'their'} scripts are missing.
           </p>
         ) : null}
+        {failedNow?.poll ? <ErrorNote message="Couldn't refresh; retrying." /> : null}
       </div>
 
       {/* filters (they combine), the sort and the small-inline switch */}
@@ -551,6 +568,17 @@ export default function ScriptsTab({
         </div>
       </div>
 
+      {failedNow && !failedNow.poll ? (
+        <ErrorNote
+          message={
+            data.key !== key
+              ? "Couldn't load the list for these filters. No signal. What's below is the earlier list."
+              : "Couldn't refresh this list. No signal."
+          }
+          onRetry={retry}
+        />
+      ) : null}
+
       {/* the list */}
       {rows.length === 0 && d.common.length === 0 ? (
         d.filtering ? (
@@ -565,7 +593,7 @@ export default function ScriptsTab({
             </button>
           </div>
         ) : counts.scripts === 0 && counts.not_kept === 0 ? (
-          <EmptyWell title="No scripts were kept for this scan." className="min-h-[100px]" />
+          <EmptyWell title="No scripts were kept for this probe." className="min-h-[100px]" />
         ) : counts.scripts > 0 && state.hideSmall ? (
           <EmptyWell title="Every kept script here is an inline script under 200 bytes, and those are hidden." className="min-h-[100px]" />
         ) : null
@@ -606,6 +634,12 @@ export default function ScriptsTab({
         <div>
           <p className="text-[13px] text-muted m-0 mb-1.5">
             <span className="text-ink">Seen but not kept</span> · <span className="font-mono num">{d.not_kept.length}</span>
+            {notKeptMore > 0 ? (
+              <span>
+                {' '}
+                and <span className="font-mono num">{notKeptMore}</span> more not listed
+              </span>
+            ) : null}
             <span> · no analysis page</span>
           </p>
           <ul className="m-0 p-0 list-none border border-line rounded-card overflow-hidden">

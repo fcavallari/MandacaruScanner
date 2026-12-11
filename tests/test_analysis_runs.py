@@ -105,6 +105,106 @@ def test_sweeper_fails_old_running_and_pending_rows_and_leaves_fresh_ones(Sessio
     assert (emulation.state, emulation.error) == ("failed", runs.TIMED_OUT_RUNNING)
 
 
+def test_a_stale_pending_analysis_is_redispatched_exactly_once(Session, monkeypatch):
+    """A pending row whose message may be lost is re-sent once, to the batch queue: not a fresh
+    one, not another build's, not a running one, never twice, and without moving the 15-minute
+    clock, so the sweep still fails it in time."""
+    from mandacaru.src.analysis import jsdecoder, runs
+    from mandacaru.src.database import models
+    from mandacaru.src.workers import celery_app
+
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+    six_ago = now - timedelta(minutes=6)
+    with Session() as s:
+        for c in "bcd":
+            s.add(models.ScriptBody(sha256=c * 64, body=c.encode(), size=1))
+        s.commit()
+        s.add(models.ScriptAnalysis(sha256=SHA, build=BUILD, state="pending", updated_at=six_ago))
+        s.add(models.ScriptAnalysis(sha256="b" * 64, build=BUILD, state="pending",
+                                    updated_at=now - timedelta(minutes=2)))
+        s.add(models.ScriptAnalysis(sha256="c" * 64, build="f" * 40, state="pending", updated_at=six_ago))
+        s.add(models.ScriptAnalysis(sha256="d" * 64, build=BUILD, state="running",
+                                    updated_at=now - timedelta(minutes=4)))
+        s.commit()
+
+    monkeypatch.setattr(jsdecoder, "current_build", lambda: BUILD)
+    sent = []
+    monkeypatch.setattr(celery_app.analyze_script, "apply_async",
+                        lambda args, queue=None: sent.append((args, queue)))
+    with Session() as s:
+        assert celery_app.redispatch_stale_analyses(s, now) == 1
+        assert celery_app.redispatch_stale_analyses(s, now + timedelta(minutes=1)) == 0
+    assert sent == [((SHA, BUILD), celery_app.ANALYSIS_BATCH)]
+    row = _analysis(Session)
+    assert row.state == "pending" and row.redispatched_at is not None
+    assert row.updated_at.replace(tzinfo=timezone.utc) == six_ago  # the pending clock didn't move
+
+    with Session() as s:
+        runs.sweep_analysis_rows(s, now + timedelta(minutes=10))  # 16 minutes after it was queued
+    assert (_analysis(Session).state, _analysis(Session).error) == ("failed", runs.TIMED_OUT_IN_QUEUE)
+
+
+def test_a_redispatch_the_broker_refused_is_tried_again_on_the_next_sweep(Session, monkeypatch):
+    from mandacaru.src.analysis import jsdecoder
+    from mandacaru.src.database import models
+    from mandacaru.src.workers import celery_app
+
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+    queued = now - timedelta(minutes=6)
+    with Session() as s:
+        s.add(models.ScriptBody(sha256="b" * 64, body=b"y()", size=3))
+        s.commit()
+        s.add(models.ScriptAnalysis(sha256=SHA, build=BUILD, state="pending", updated_at=queued))
+        s.add(models.ScriptAnalysis(sha256="b" * 64, build=BUILD, state="pending", updated_at=queued))
+        s.commit()
+    monkeypatch.setattr(jsdecoder, "current_build", lambda: BUILD)
+    broker = {"up": False}
+    sent = []
+
+    def dispatch(sha, build, now=False):
+        if not broker["up"]:
+            raise ConnectionError("redis unavailable")
+        sent.append(sha)
+
+    monkeypatch.setattr(celery_app, "dispatch_analysis", dispatch)
+    with Session() as s:
+        assert celery_app.redispatch_stale_analyses(s, now) == 0
+        assert [r.redispatched_at for r in s.query(models.ScriptAnalysis)] == [None, None]
+        broker["up"] = True
+        assert celery_app.redispatch_stale_analyses(s, now + timedelta(minutes=1)) == 2
+        assert celery_app.redispatch_stale_analyses(s, now + timedelta(minutes=2)) == 0
+        rows = s.query(models.ScriptAnalysis).all()
+        assert all(r.redispatched_at is not None for r in rows)
+        assert all(r.updated_at.replace(tzinfo=timezone.utc) == queued for r in rows)
+    assert sorted(sent) == [SHA, "b" * 64]
+
+
+def test_no_jsdecoder_here_redispatches_nothing(Session):
+    from mandacaru.src.analysis import runs
+    from mandacaru.src.database import models
+
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+    with Session() as s:
+        s.add(models.ScriptAnalysis(sha256=SHA, build=BUILD, state="pending", updated_at=now - timedelta(minutes=9)))
+        s.commit()
+        assert runs.mark_stale_for_redispatch(s, None, now) == []
+    assert _analysis(Session).redispatched_at is None
+
+
+def test_a_retried_row_may_be_redispatched_once_more(Session):
+    from mandacaru.src.analysis import runs
+    from mandacaru.src.database import models
+
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+    with Session() as s:
+        s.add(models.ScriptAnalysis(sha256=SHA, build=BUILD, state="failed", error="JSDecoder crashed",
+                                    updated_at=now - timedelta(minutes=30), redispatched_at=now - timedelta(minutes=25)))
+        s.commit()
+        assert runs.retry_analysis(s, SHA, BUILD) is True
+    row = _analysis(Session)
+    assert (row.state, row.error, row.redispatched_at) == ("pending", None, None)
+
+
 def test_a_row_failed_as_timed_out_in_queue_is_still_claimed(Session):
     from mandacaru.src.analysis import runs
     from mandacaru.src.database import models

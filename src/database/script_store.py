@@ -8,6 +8,7 @@ import hashlib
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import func, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -88,8 +89,24 @@ def _cut(text: Optional[str]) -> Optional[str]:
 MAX_URL_CHARS = 2000  # page-supplied URLs (a data: URL is already cut to 300 by the capture)
 
 
+# Bounds on the sink's own transaction (PostgreSQL only): a lock held elsewhere or a stalled
+# statement makes the write fail and be logged rather than hold up a scan that already finished.
+SINK_LOCK_TIMEOUT = "5s"
+SINK_STATEMENT_TIMEOUT = "20s"
+
+
+def _bound_transaction(session: Session) -> None:
+    """SET LOCAL lasts until this transaction ends, so each attempt (after a retry's rollback)
+    sets it again, and the pooled connection goes back without it. SQLite has no such settings."""
+    if session.get_bind().dialect.name != "postgresql":
+        return
+    session.execute(text(f"SET LOCAL lock_timeout = '{SINK_LOCK_TIMEOUT}'"))
+    session.execute(text(f"SET LOCAL statement_timeout = '{SINK_STATEMENT_TIMEOUT}'"))
+
+
 def _write_load(session: Session, job_id: str, profile: str, page_url: str, final_url: Optional[str],
                 captures: Any, site_domain: Optional[str], build: Optional[str]) -> List[str]:
+    _bound_transaction(session)
     now = datetime.now(timezone.utc)
     bodies = {script.sha256: script.body for script in captures.scripts}
     upsert_bodies(session, bodies, now)
@@ -105,6 +122,17 @@ def _write_load(session: Session, job_id: str, profile: str, page_url: str, fina
                 sha256=sha, build=build, state="pending", created_at=now, updated_at=now)
             if session.execute(statement.on_conflict_do_nothing()).rowcount == 1:
                 created.append(sha)
+    more = getattr(captures, "not_kept_more", 0) or 0
+    if more > 0:
+        # Last, after every other row lock this load takes, so two loads of one job queue on the
+        # job row without deadlocking; an increment in SQL, so concurrent loads don't lose counts.
+        # updated_at is set to itself: it is the stuck-job sweeper's clock, which the column's
+        # onupdate would otherwise restart with every load.
+        job = models.ScanJob
+        session.execute(update(job).where(job.id == job_id)
+                        .values(scripts_not_kept_more=func.coalesce(job.scripts_not_kept_more, 0) + more,
+                                updated_at=job.updated_at)
+                        .execution_options(synchronize_session=False))
     session.commit()
     return created
 
@@ -113,8 +141,10 @@ def store_load(session: Session, job_id: str, profile: str, page_url: str, final
                captures: Any, site_domain: Optional[str], build: Optional[str]) -> List[str]:
     """One load's kept bodies, their occurrences and what was seen but not kept, in one transaction,
     plus a pending analysis row for ``build`` (the current JSDecoder build; None: not installed
-    here) for each body that has none. Returns the hashes whose rows this call created, for the
-    caller to dispatch once the commit is done. A deadlock or serialization failure is retried once."""
+    here) for each body that has none, and the load's not-kept overflow (entries past the 200
+    listed) added to ``scan_jobs.scripts_not_kept_more``. Returns the hashes whose rows this call
+    created, for the caller to dispatch once the commit is done. A deadlock or serialization
+    failure is retried once. On PostgreSQL the transaction has a lock and a statement timeout."""
     for attempt in (1, 2):
         try:
             return _write_load(session, job_id, profile, page_url, final_url, captures, site_domain, build)
