@@ -1,5 +1,6 @@
 import React from 'react';
 import type { TaskState } from '../lib/api';
+import { defangHost } from '../lib/defang';
 import { hostnameOf, profileLabel, profileShort, redirectCount, relativeTime, scoreTone, shortHost, verdictOf } from '../lib/format';
 import { siteVerdictTone } from './SiteReport';
 import { Bar, EmptyWell, ErrorNote } from './states';
@@ -11,11 +12,36 @@ import { Bar, EmptyWell, ErrorNote } from './states';
  *   line 2  status · persona · → landing host ........ redirects · age
  * Rules between rows, no zebra; numbers right-aligned in the mono. The selected row is
  * marked by a 1px accent line exactly as tall as the row (the style's move).
+ * The list shows its first rows, and "Show older" reveals more, fetching older pages back
+ * to the 30 days scans are kept.
  */
 
-const MAX_ROWS = 10;
+/** idle: an older page may exist; done: the 30-day edge was reached. */
+export type OlderState = 'idle' | 'loading' | 'done' | 'error';
+
+/** A paste: what was pasted, never a verdict. */
+function PasteStatus({ task }: { task: TaskState }) {
+  if (task.status === 'queued' || task.status === 'running') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-muted">
+        <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-accent pulse-dot" />
+        Fetching
+      </span>
+    );
+  }
+  if (task.status === 'failed') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-muted">
+        <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-faint" />
+        Failed
+      </span>
+    );
+  }
+  return <span className="text-muted">Pasted script</span>;
+}
 
 function Status({ task }: { task: TaskState }) {
+  if (task.kind === 'paste') return <PasteStatus task={task} />;
   switch (task.status) {
     case 'queued':
       return <span className="text-faint">Queued</span>;
@@ -78,27 +104,34 @@ function Landing({ landing, finalUrl }: { landing: string; finalUrl: string }) {
   );
 }
 
-/** Which kind of job a row is: a whole-site survey or a single-URL probe. */
+/** Which kind of job a row is: a whole-site survey, a single-URL probe or a pasted script. */
 function KindTag({ kind }: { kind: TaskState['kind'] }) {
   return (
     <span
       className="font-mono text-[12px] leading-none tracking-[0.06em] px-1.5 py-[3px] rounded-chip flex-none translate-y-[-1px]"
       style={{ background: 'var(--pill-neutral-bg)', color: 'var(--pill-neutral-ink)' }}
     >
-      {kind === 'site' ? 'SITE' : 'URL'}
+      {kind === 'site' ? 'SITE' : kind === 'paste' ? 'PASTE' : 'URL'}
     </span>
   );
 }
 
+/** What a row is called: the site, the probed host, or for a paste the script's host (defanged) or "Pasted text". */
+function rowName(task: TaskState): string {
+  if (task.kind === 'paste') return task.target_url ? defangHost(hostnameOf(task.target_url)) : 'Pasted text';
+  return (task.kind === 'site' && task.result?.site?.site) || hostnameOf(task.target_url) || task.target_url;
+}
+
 function Row({ task, selected, onSelect, now }: { task: TaskState; selected: boolean; onSelect: (id: string) => void; now: number }) {
   const site = task.kind === 'site';
-  const host = (site && task.result?.site?.site) || hostnameOf(task.target_url) || task.target_url;
+  // a site survey has a verdict, a paste neither; only a URL probe has a score, persona, landing or hop count
+  const probe = task.kind !== 'site' && task.kind !== 'paste';
+  const host = rowName(task);
   const done = task.status === 'completed' && task.result;
-  // a site survey has a verdict, not a score, persona, landing or hop count
-  const score = done && !site ? task.result!.malicious_score ?? 0 : null;
+  const score = done && probe ? task.result!.malicious_score ?? 0 : null;
   const tone = score != null ? scoreTone(score) : 'ink';
-  const landing = done && !site ? hostnameOf(task.result!.final_url) : '';
-  const redirects = done && !site ? redirectCount(task.result!.hops) : null;
+  const landing = done && probe ? hostnameOf(task.result!.final_url) : '';
+  const redirects = done && probe ? redirectCount(task.result!.hops) : null;
 
   return (
     <li className="border-b border-rule last:border-b-0">
@@ -106,7 +139,7 @@ function Row({ task, selected, onSelect, now }: { task: TaskState; selected: boo
         type="button"
         aria-current={selected ? 'true' : undefined}
         onClick={() => onSelect(task.task_id)}
-        title={task.target_url}
+        title={task.kind === 'paste' ? undefined : task.target_url}
         className={`w-full text-left px-5 py-3 cursor-pointer transition-colors border-0 block
           ${selected ? 'bg-active shadow-[inset_1px_0_0_var(--accent)]' : 'bg-transparent hover:bg-raised/60'}`}
       >
@@ -122,7 +155,7 @@ function Row({ task, selected, onSelect, now }: { task: TaskState; selected: boo
         <span className="flex items-baseline justify-between gap-3 mt-1 text-[13px]">
           <span className="flex items-baseline gap-1.5 min-w-0 whitespace-nowrap">
             <Status task={task} />
-            {site ? null : (
+            {site || task.kind === 'paste' ? null : (
               <>
                 <span className="text-faint" aria-hidden="true">·</span>
                 <span className="text-faint" title={profileLabel(task.profile)}>{profileShort(task.profile)}</span>
@@ -150,8 +183,31 @@ function Row({ task, selected, onSelect, now }: { task: TaskState; selected: boo
   );
 }
 
+function ShowOlder({ older, more, onShowOlder }: { older: OlderState; more: boolean; onShowOlder: () => void }) {
+  if (!more) {
+    return <p className="m-0 px-5 py-3 border-t border-rule text-[12px] text-faint">Scans are kept for 30 days</p>;
+  }
+  return (
+    <div className="px-5 py-2.5 border-t border-rule flex items-center gap-3">
+      <button
+        type="button"
+        onClick={onShowOlder}
+        disabled={older === 'loading'}
+        aria-busy={older === 'loading'}
+        className="text-[13px] font-medium text-accent-ink bg-transparent border-0 p-0 cursor-pointer disabled:cursor-wait disabled:text-muted"
+      >
+        {older === 'loading' ? 'Loading older…' : 'Show older'}
+      </button>
+      {older === 'error' ? <span className="text-[12px] text-muted">Couldn't load older probes. No signal.</span> : null}
+    </div>
+  );
+}
+
 export default function ScanList({
   tasks,
+  shown,
+  older,
+  onShowOlder,
   selectedId,
   onSelect,
   phase,
@@ -159,13 +215,17 @@ export default function ScanList({
   now = Date.now(),
 }: {
   tasks: TaskState[]; // newest first
+  shown: number; // rows revealed
+  older: OlderState;
+  onShowOlder: () => void;
   selectedId: string | null;
   onSelect: (id: string) => void;
   phase: 'loading' | 'ready' | 'error';
   onRetry?: () => void;
   now?: number;
 }) {
-  const visible = tasks.slice(0, MAX_ROWS);
+  const visible = tasks.slice(0, shown);
+  const more = shown < tasks.length || older !== 'done';
 
   return (
     <section aria-label="Recent probes" className="bg-surface border border-line rounded-card overflow-hidden h-full flex flex-col">
@@ -175,7 +235,7 @@ export default function ScanList({
         </h2>
         {phase === 'ready' && tasks.length > 0 ? (
           <span className="flex items-center gap-3 text-[12px] text-faint">
-            {tasks.length > MAX_ROWS ? <span>showing {MAX_ROWS} of {tasks.length}</span> : null}
+            {tasks.length > visible.length ? <span>showing {visible.length} of {tasks.length}</span> : null}
             {/* keyboard hint; phones have no keyboard */}
             <span className="hidden md:flex items-center gap-1" title="Move through the list with j and k">
               <Key>j</Key>
@@ -205,11 +265,14 @@ export default function ScanList({
       ) : tasks.length === 0 ? (
         <EmptyWell title="Nothing collected yet." sub="Looks empty. It rarely is. Submit a site above to look closer." className="m-5 min-h-[120px] flex-1" />
       ) : (
-        <ul className="m-0 p-0 list-none">
-          {visible.map((t) => (
-            <Row key={t.task_id} task={t} selected={t.task_id === selectedId} onSelect={onSelect} now={now} />
-          ))}
-        </ul>
+        <>
+          <ul className="m-0 p-0 list-none">
+            {visible.map((t) => (
+              <Row key={t.task_id} task={t} selected={t.task_id === selectedId} onSelect={onSelect} now={now} />
+            ))}
+          </ul>
+          <ShowOlder older={older} more={more} onShowOlder={onShowOlder} />
+        </>
       )}
     </section>
   );

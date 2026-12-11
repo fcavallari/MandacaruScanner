@@ -1,4 +1,6 @@
 import React, { useState } from 'react';
+import PasteBox from './PasteBox';
+import type { PasteInput } from './PasteBox';
 
 const PROFILES = [
   { value: 'default', label: 'Default desktop' },
@@ -9,29 +11,37 @@ const PROFILES = [
   { value: 'googlebot', label: 'Googlebot (cloaking check)' },
 ];
 
-type Mode = 'site' | 'url';
+export type FormMode = 'site' | 'url' | 'paste';
 
-const MODES: Array<{ value: Mode; label: string }> = [
+const MODES: Array<{ value: FormMode; label: string }> = [
   { value: 'site', label: 'Site survey' },
   { value: 'url', label: 'URL probe' },
+  { value: 'paste', label: 'Paste script' },
 ];
 
 const control = 'h-[44px] sm:h-[40px] bg-ground border rounded-full outline-none focus:border-accent transition-colors';
 
 /**
- * The job the screen exists for. Two kinds: Site survey (the default) quick-checks a whole
- * site from its homepage; URL probe is the single-URL trace. The chosen kind carries the
- * 1px accent line exactly as wide as its label (the style's move). Each form clears its
- * field only once the job was accepted, so a rejected input can be fixed.
+ * The job the screen exists for. Three kinds: Site survey (the default) quick-checks a whole
+ * site from its homepage; URL probe is the single-URL trace; Paste script reads one script
+ * with JSDecoder. The chosen kind carries the 1px accent line exactly as wide as its label
+ * (the style's move). Each form clears its field only once the job was accepted, so a
+ * rejected input can be fixed. The dashboard holds the kind, so the #/paste route can choose it.
  */
 export default function ScanForm({
   onSubmit,
   onSubmitSite,
+  onSubmitPaste,
+  mode,
+  onMode,
 }: {
   onSubmit: (url: string, profile: string) => Promise<string | null>;
   onSubmitSite: (site: string, checkout: boolean) => Promise<string | null>;
+  onSubmitPaste: (input: PasteInput) => Promise<string | null>;
+  mode: FormMode;
+  onMode: (mode: FormMode) => void;
 }) {
-  const [mode, setMode] = useState<Mode>('site');
+  const setMode = onMode;
 
   return (
     <div className="bg-surface border border-line rounded-card p-3">
@@ -53,7 +63,13 @@ export default function ScanForm({
           );
         })}
       </div>
-      {mode === 'site' ? <SiteForm onSubmit={onSubmitSite} /> : <ProbeForm onSubmit={onSubmit} />}
+      {mode === 'site' ? (
+        <SiteForm onSubmit={onSubmitSite} />
+      ) : mode === 'paste' ? (
+        <PasteBox onSubmit={onSubmitPaste} button={(busy) => <InspectButton busy={busy} className="basis-full sm:basis-auto" />} error={FormError} />
+      ) : (
+        <ProbeForm onSubmit={onSubmit} />
+      )}
     </div>
   );
 }

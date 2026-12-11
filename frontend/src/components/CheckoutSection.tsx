@@ -2,6 +2,8 @@ import React from 'react';
 import type { CheckoutChange, CheckoutScript, CheckoutStep, SiteCheckout } from '../lib/api';
 import { API_BASE } from '../lib/api';
 import { profileLabel } from '../lib/format';
+import { scriptHash, SHA256 } from '../lib/route';
+import type { KeptScripts } from './ScriptsTab';
 
 /**
  * The checkout test run's section of the site report. The backend words its own lines (`reason`,
@@ -134,10 +136,12 @@ const MARKERS: Partial<Record<CheckoutChange, { word: string; tone: string }>> =
   gone: { word: 'Gone', tone: 'text-muted border-line' },
 };
 
-function ScriptRow({ s }: { s: CheckoutScript }) {
+function ScriptRow({ s, kept }: { s: CheckoutScript; kept: KeptScripts | null }) {
   const marker = MARKERS[s.change];
   const kind = s.vendor || (s.label && s.label !== 'own' ? s.label : null);
   const ver = s.change === 'changed' && (s.ver_from != null || s.ver_to != null);
+  // the entry's hash is of the body as loaded; it links only when the survey kept that same body
+  const sha = typeof s.sha256 === 'string' && SHA256.test(s.sha256) && kept?.rows.has(s.sha256) ? s.sha256 : null;
   return (
     <li className={`px-4 py-2 border-b border-rule last:border-b-0 ${s.finding ? 'shadow-[inset_1px_0_0_var(--accent)]' : ''}`}>
       <div className="flex items-baseline gap-2.5">
@@ -145,6 +149,14 @@ function ScriptRow({ s }: { s: CheckoutScript }) {
           <span className={`flex-none text-[12px] leading-none px-2 py-1 rounded-full border ${marker.tone}`}>{marker.word}</span>
         ) : null}
         <p className="font-mono text-[12px] text-muted m-0 break-all min-w-0">{s.url}</p>
+        {sha && kept ? (
+          <a
+            href={scriptHash(kept.jobId, sha, 'report')}
+            className="ml-auto flex-none text-[12px] text-accent-ink hover:text-ink border-b border-accent/40 hover:border-accent transition-colors"
+          >
+            Analysis
+          </a>
+        ) : null}
       </div>
       <p className="text-[12px] text-faint m-0 mt-0.5 break-words">
         {[
@@ -172,14 +184,14 @@ function ScriptRow({ s }: { s: CheckoutScript }) {
   );
 }
 
-function ScriptGroup({ title, scripts }: { title: string; scripts: CheckoutScript[] }) {
+function ScriptGroup({ title, scripts, kept }: { title: string; scripts: CheckoutScript[]; kept: KeptScripts | null }) {
   if (scripts.length === 0) return null;
   return (
     <div>
       <SubTitle meta={plural(scripts.length, 'script')}>{title}</SubTitle>
       <ul className="m-0 p-0 list-none border border-line rounded-card overflow-hidden">
         {scripts.map((s, i) => (
-          <ScriptRow key={`${i}:${s.url}`} s={s} />
+          <ScriptRow key={`${i}:${s.url}`} s={s} kept={kept} />
         ))}
       </ul>
     </div>
@@ -206,7 +218,7 @@ function ComparedWith({ id, date }: { id: string; date: string | null | undefine
   );
 }
 
-function Scripts({ checkout, comparedDate }: { checkout: SiteCheckout; comparedDate?: string | null }) {
+function Scripts({ checkout, comparedDate, kept }: { checkout: SiteCheckout; comparedDate?: string | null; kept: KeptScripts | null }) {
   const scripts = checkout.scripts ?? [];
   const other = scripts.filter((s) => s.group !== 'own');
   const own = scripts.filter((s) => s.group === 'own');
@@ -225,8 +237,8 @@ function Scripts({ checkout, comparedDate }: { checkout: SiteCheckout; comparedD
           {plural(checkout.changes.new, 'new script')} · {plural(checkout.changes.changed, 'changed script')} · {checkout.changes.gone} gone
         </p>
       ) : null}
-      <ScriptGroup title="Other websites" scripts={other} />
-      <ScriptGroup title="Your site" scripts={own} />
+      <ScriptGroup title="Other websites" scripts={other} kept={kept} />
+      <ScriptGroup title="Your site" scripts={own} kept={kept} />
       {checkout.scripts_more > 0 ? <p className="text-[12px] text-faint m-0">and {plural(checkout.scripts_more, 'more script')} not listed</p> : null}
     </div>
   );
@@ -234,7 +246,15 @@ function Scripts({ checkout, comparedDate }: { checkout: SiteCheckout; comparedD
 
 /* ---------- the section ---------- */
 
-export default function CheckoutSection({ checkout, comparedDate }: { checkout: SiteCheckout; comparedDate?: string | null }) {
+export default function CheckoutSection({
+  checkout,
+  comparedDate,
+  kept = null,
+}: {
+  checkout: SiteCheckout;
+  comparedDate?: string | null;
+  kept?: KeptScripts | null; // the survey's kept scripts: an entry whose body was kept links to its analysis
+}) {
   const { state } = checkout;
   const reason = checkout.reason;
   const record = checkout.record;
@@ -263,7 +283,7 @@ export default function CheckoutSection({ checkout, comparedDate }: { checkout: 
             ))}
           </ul>
         ) : null}
-        {ranOrStopped ? <Scripts checkout={checkout} comparedDate={comparedDate} /> : null}
+        {ranOrStopped ? <Scripts checkout={checkout} comparedDate={comparedDate} kept={kept} /> : null}
       </div>
     </div>
   );

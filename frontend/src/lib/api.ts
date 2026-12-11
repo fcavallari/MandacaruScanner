@@ -70,6 +70,7 @@ export interface SiteFindingDetails {
   scoring: string[];
   initiator: string | null;
   offsite?: boolean; // code on the page a visitor was sent to on another site; `pages` are the owner's pages that sent them
+  script_hashes?: string[]; // SHA-256 of the kept scripts the finding rests on (at most 10); absent in older reports
   frames?: string[]; // card_inputs: the URLs of the code that inserted the card fields ("" = code with no file), at most 10
   first_unknown?: string; // card_inputs: the first of those frames that is outside code ("" when none is named)
   // the checkout test run's findings (src/scanner/site_findings.py _checkout_signals), kind-specific extras
@@ -288,27 +289,284 @@ export interface ScanResultData {
   cleanup_url?: string; // site surveys only
 }
 
+/** url: a URL probe; site: a site survey; paste: script text or a script URL from the paste box (no result row). */
+export type JobKind = 'url' | 'site' | 'paste';
+
 export interface TaskState {
   task_id: string;
   status: TaskStatus;
-  kind: 'url' | 'site';
-  target_url: string;
+  kind: JobKind;
+  target_url: string; // a paste: "" for pasted text, the script URL for a pasted URL
   profile?: string | null;
   error?: string | null;
   created_at?: string | null; // ISO timestamp from the API
   result?: ScanResultData | null;
 }
 
+/** What is left of a scan or paste the 30-day purge deleted: what was scanned and when, nothing it found
+ *  (src/api/scripts.py expired_record). `/tasks/{id}/status`, `/results` and `/scripts` answer 410 with it. */
+export interface ExpiredScan {
+  expired: true;
+  task_id: string;
+  kind: JobKind;
+  target_url: string | null; // null for a pasted text, whose text was deleted with it
+  profile: string | null;
+  site_host: string | null;
+  compare: boolean; // a URL probe that compared visitor profiles
+  checkout: boolean; // a site survey that ran the checkout test
+  created_at: string | null;
+  expired_at: string | null;
+}
+
+/* ---------- kept scripts and their JSDecoder analyses (mirror src/api/scripts.py) ---------- */
+
+/** pending/running: not finished; the rest are final. `failed` is a run that broke, never "could not read". */
+export type AnalysisState =
+  | 'pending'
+  | 'running'
+  | 'read'
+  | 'nothing_recognised'
+  | 'partly_read'
+  | 'could_not_read'
+  | 'too_large'
+  | 'failed';
+
+/** external, inline, runtime, document; paste for a paste job's one script. */
+export type ScriptKind = 'external' | 'inline' | 'runtime' | 'document' | 'paste';
+
+/** One place a scan saw a kept script. Every string here is page-supplied. */
+export interface ScriptOccurrence {
+  kind: ScriptKind;
+  url: string | null; // the script's URL (external), else its document's
+  page_url: string | null;
+  profile: string | null;
+  phase: string | null; // load | click
+  final_url: string | null;
+  start_line: number | null; // inline blocks: 0-based
+  start_column: number | null;
+  caller: string | null; // runtime code: the frame that built it, as the page reported it
+  cut_from: number | null; // the original length when the kept body was cut
+}
+
+/** JSDecoder's severities; plain text in the dashboard, never the scanner's verdict pills. */
+export type JsSeverity = 'info' | 'low' | 'medium' | 'high' | 'critical';
+
+export interface AnalysisSummary {
+  state: AnalysisState;
+  build: string;
+  stale: boolean; // made by another JSDecoder build than the one this server runs
+  findings: Array<{ id: string; severity: JsSeverity | string | null }>;
+  hosts: string[]; // recovered hosts (attacker text: defang before showing)
+  obfuscation: boolean;
+  error: string | null;
+}
+
+export interface ScriptRow {
+  sha256: string;
+  size: number;
+  kinds: ScriptKind[];
+  occurrences: ScriptOccurrence[];
+  differing: boolean; // its URL served other code to other loads of this scan
+  cut_from: number | null;
+  scanner_marks: string[]; // yara:<rule>, runtime_code, injection, flagged_script, obfuscator:<marker>
+  scanner_finding: boolean;
+  obfuscation: boolean;
+  site_count: number; // distinct registered domains among unexpired scans that ran it
+  analysis: AnalysisSummary | null;
+}
+
+export type NotKeptReason = 'page_cap' | 'byte_budget' | 'too_large' | 'body_unavailable' | 'stage_budget' | 'replaced';
+
+export interface NotKeptScript {
+  kind: ScriptKind;
+  url: string | null;
+  caller: string | null;
+  page_url: string | null;
+  profile: string | null;
+  reason: NotKeptReason | string | null;
+  size: number | null;
+}
+
+export interface ScriptsJob {
+  task_id: string;
+  kind: JobKind;
+  status: TaskStatus;
+  error: string | null;
+  target_url: string;
+  created_at: string | null;
+}
+
+export interface ScanScripts {
+  job: ScriptsJob;
+  build: string | null; // the JSDecoder build this server runs; null when it isn't installed
+  notes: { partial: boolean; missing_loads: number; before_scripts_were_kept: boolean };
+  counts: { scripts: number; analysed: number; pending: number; not_kept: number };
+  filtering: boolean;
+  scripts: ScriptRow[];
+  common: ScriptRow[]; // ran unchanged on many sites; empty while a filter is on
+  not_kept: NotKeptScript[];
+}
+
+export type ScriptSort = 'page' | 'findings' | 'size' | 'scanner';
+
+export interface ScriptFilters {
+  finding?: string | null; // one JSDecoder finding id
+  obfuscation?: boolean | null;
+  host?: string | null;
+  scanner?: boolean | null;
+  hide_small_inline?: boolean;
+  sort?: ScriptSort;
+}
+
+/** One occurrence of a JSDecoder finding. Attacker text: render as text only. */
+export interface JsOccurrence {
+  line?: number;
+  column?: number;
+  snippet?: string;
+  detail?: string;
+  layer?: number;
+}
+
+export interface JsFinding {
+  id: string;
+  severity?: string;
+  title?: string;
+  description?: string;
+  location?: { line?: number; column?: number };
+  evidence?: { snippet?: string; occurrences?: JsOccurrence[] };
+}
+
+export interface JsLayer {
+  depth?: number;
+  via?: string;
+  line?: number;
+  code?: string;
+}
+
+export interface JsEmulationEvent {
+  kind?: string;
+  url?: string;
+  method?: string;
+  body?: string;
+  code?: string;
+  html?: string;
+  sensitive?: string[];
+}
+
+/** JSDecoder's JSON report, stored without its risk and score. Only the fields the page reads are typed. */
+export interface JsReport {
+  findings?: JsFinding[];
+  indicators?: { urls?: string[]; websocketUrls?: string[]; domains?: string[]; ipAddresses?: string[] };
+  deobfuscated?: { code?: string; changed?: boolean; layers?: JsLayer[] };
+  verdict?: { confidence?: string; reasons?: string[] };
+  emulation?: { ran?: boolean; stopped?: string; truncated?: boolean; events?: JsEmulationEvent[]; diagnostics?: string[] };
+  mandacaru?: { not_utf8?: boolean };
+}
+
+export interface ScriptAnalysisData {
+  state: AnalysisState;
+  build: string;
+  stale: boolean;
+  report: JsReport | null;
+  error: string | null;
+  updated_at: string | null;
+}
+
+export interface ScriptEmulation {
+  referrer: string; // "none", the search referrer URL, or the scanned page's URL
+  state: AnalysisState;
+  report: JsReport | null;
+  error: string | null;
+  updated_at: string | null;
+}
+
+export interface ScriptDetail {
+  sha256: string;
+  size: number;
+  job: { task_id: string; kind: JobKind; status: TaskStatus; target_url: string; site: string | null; created_at: string | null };
+  occurrences: ScriptOccurrence[];
+  cut_from: number | null;
+  scanner_marks: string[];
+  scanner_finding: boolean;
+  build: string | null;
+  refreshing: boolean; // opening it queued an analysis by this server's build
+  analysis: ScriptAnalysisData | null;
+  emulations: ScriptEmulation[];
+  source: string | null; // the script's text, only when JSDecoder couldn't read it or it was too large
+}
+
+export type EmulateReferrer = 'none' | 'search' | 'page';
+
+/* ---------- errors ---------- */
+
+/** The expired-scan record of a 410, else null. */
+export function expiredFrom(err: unknown): ExpiredScan | null {
+  const res = err && typeof err === 'object' && 'response' in err ? (err as { response?: { status?: number; data?: { detail?: unknown } } }).response : undefined;
+  if (res?.status !== 410) return null;
+  const d = res.data?.detail;
+  return d && typeof d === 'object' && (d as { expired?: unknown }).expired === true ? (d as ExpiredScan) : null;
+}
+
+export function statusOf(err: unknown): number | null {
+  const res = err && typeof err === 'object' && 'response' in err ? (err as { response?: { status?: number } }).response : undefined;
+  return typeof res?.status === 'number' ? res.status : null;
+}
+
+export function detailOf(err: unknown): unknown {
+  return err && typeof err === 'object' && 'response' in err
+    ? (err as { response?: { data?: { detail?: unknown } } }).response?.data?.detail
+    : null;
+}
+
 /* ---------- endpoints ---------- */
 
-export async function listTasks(limit = 20): Promise<TaskState[]> {
-  const res = await http.get('/tasks', { params: { limit } });
+/** `before`: a `created_at` from the previous page, to page back through the 30 days kept. */
+export async function listTasks(limit = 20, before?: string | null): Promise<TaskState[]> {
+  // through params, so the "+00:00" of the timestamp is encoded and not read as a space
+  const res = await http.get('/tasks', { params: before ? { limit, before } : { limit } });
   return (res.data.tasks ?? []) as TaskState[];
 }
 
-export async function startScan(url: string, profile: string): Promise<string> {
-  const res = await http.post('/scan', { url, profile });
+export async function startScan(url: string, profile: string, compareProfiles?: boolean): Promise<string> {
+  const res = await http.post('/scan', compareProfiles === undefined ? { url, profile } : { url, profile, compare_profiles: compareProfiles });
   return res.data.task_id as string;
+}
+
+/** The paste box: script text, or one script URL the worker fetches. */
+export async function startPaste(input: { text: string } | { url: string }): Promise<{ task_id: string; status: TaskStatus; sha256?: string }> {
+  const res = await http.post('/paste', input);
+  return res.data as { task_id: string; status: TaskStatus; sha256?: string };
+}
+
+export async function scanScripts(taskId: string, filters: ScriptFilters = {}): Promise<ScanScripts> {
+  const params: Record<string, string> = {};
+  if (filters.finding) params.finding = filters.finding;
+  if (filters.obfuscation != null) params.obfuscation = String(filters.obfuscation);
+  if (filters.host) params.host = filters.host;
+  if (filters.scanner != null) params.scanner = String(filters.scanner);
+  if (filters.hide_small_inline) params.hide_small_inline = 'true';
+  if (filters.sort && filters.sort !== 'page') params.sort = filters.sort;
+  const res = await http.get(`/tasks/${taskId}/scripts`, { params });
+  return res.data as ScanScripts;
+}
+
+export async function scriptDetail(sha: string, jobId: string): Promise<ScriptDetail> {
+  const res = await http.get(`/scripts/${sha}`, { params: { job: jobId } });
+  return res.data as ScriptDetail;
+}
+
+export async function emulateScript(sha: string, referrer: EmulateReferrer, jobId?: string): Promise<{ status: 'queued' | 'already'; referrer: string }> {
+  const res = await http.post(`/scripts/${sha}/emulate`, referrer === 'page' && jobId ? { referrer, job: jobId } : { referrer });
+  return res.data as { status: 'queued' | 'already'; referrer: string };
+}
+
+export async function retryAnalysis(sha: string): Promise<void> {
+  await http.post(`/scripts/${sha}/analyse`);
+}
+
+/** Served as a plain-text attachment; linked with `download`, never opened in the page. */
+export function rawScriptUrl(sha: string): string {
+  return `${API_BASE}/scripts/${sha}/raw`;
 }
 
 /** `site`: a bare host or a URL; the API normalises it to the homepage. */
@@ -318,14 +576,34 @@ export async function startSiteScan(site: string, checkout = false): Promise<str
   return res.data.task_id as string;
 }
 
-export async function taskStatus(taskId: string): Promise<{ status: TaskStatus; error?: string | null }> {
+/** Throws on 410 (an expired scan: read it with `expiredFrom`) and 404. */
+export async function taskStatus(taskId: string): Promise<{ status: TaskStatus; error?: string | null; kind?: JobKind }> {
   const res = await http.get(`/tasks/${taskId}/status`);
-  return { status: res.data.status, error: res.data.error ?? null };
+  return { status: res.data.status, error: res.data.error ?? null, kind: res.data.kind };
 }
 
 export async function taskResults(taskId: string): Promise<ScanResultData> {
   const res = await http.get(`/tasks/${taskId}/results`);
   return res.data.result as ScanResultData;
+}
+
+/**
+ * One job opened by its link when it isn't among the loaded pages (a bookmark, a shared link, an
+ * older scan). `/tasks/{id}/status` carries no target or date, so the job block of its scripts list
+ * supplies them, and a completed scan's results come from `/results`. Throws like `taskStatus`.
+ */
+export async function fetchJob(taskId: string): Promise<TaskState> {
+  const { job } = await scanScripts(taskId);
+  const task: TaskState = {
+    task_id: job.task_id,
+    status: job.status,
+    kind: job.kind,
+    target_url: job.target_url,
+    error: job.error,
+    created_at: job.created_at,
+  };
+  if (job.status === 'completed' && job.kind !== 'paste') task.result = await taskResults(taskId);
+  return task;
 }
 
 export function artifactUrl(taskId: string, relPath: string): string {
