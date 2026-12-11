@@ -335,6 +335,66 @@ def test_site_task_is_routed_to_site_queue():
     assert celery_app.conf.task_routes["mandacaru.site_scan"] == {"queue": "site"}
 
 
+def _paste_job(Session, job_id):
+    from mandacaru.src.database import models
+
+    s = Session()
+    s.add(models.ScanJob(id=job_id, target_url="https://cdn.example/app.js", kind="paste", status="queued"))
+    s.commit()
+    s.close()
+
+
+def test_paste_fetch_keeps_the_script_and_queues_its_analysis_ahead_of_the_batch(db, monkeypatch):
+    from mandacaru.src.analysis import jsdecoder
+    from mandacaru.src.database import models
+    from mandacaru.src.scanner import paste_fetch
+    from mandacaru.src.workers import celery_app
+
+    _engine, Session = db
+    _paste_job(Session, "paste-1")
+
+    async def fake_fetch(engine, url, **_kw):
+        return paste_fetch.FetchOutcome(body=b"var a = 1;", final_url="https://cdn.example/app.min.js", status=200)
+
+    monkeypatch.setattr(paste_fetch, "fetch", fake_fetch)
+    monkeypatch.setattr(jsdecoder, "current_build", lambda: "f" * 40)
+    dispatched = []
+    monkeypatch.setattr(celery_app, "dispatch_analysis", lambda sha, build, now=False: dispatched.append((sha, now)))
+
+    assert celery_app.run_paste_fetch("paste-1", "https://cdn.example/app.js").startswith("Success")
+    assert celery_app.run_paste_fetch("paste-1", "https://cdn.example/app.js").startswith("Already")
+
+    s = Session()
+    occurrence = s.query(models.ScanScript).one()
+    assert (occurrence.kind, occurrence.url) == ("paste", "https://cdn.example/app.min.js")
+    assert s.get(models.ScriptBody, occurrence.sha256).body == b"var a = 1;"
+    assert s.get(models.ScriptAnalysis, (occurrence.sha256, "f" * 40)).state == "pending"
+    s.close()
+    assert dispatched == [(occurrence.sha256, True)]
+    assert _job(Session, "paste-1").status == "completed"
+
+
+def test_paste_fetch_failure_names_its_reason_and_keeps_nothing(db, monkeypatch):
+    from mandacaru.src.database import models
+    from mandacaru.src.scanner import paste_fetch
+    from mandacaru.src.workers import celery_app
+
+    _engine, Session = db
+    _paste_job(Session, "paste-2")
+
+    async def fake_fetch(engine, url, **_kw):
+        return paste_fetch.FetchOutcome(error=paste_fetch.HTTP_STATUS, status=404, final_url=url)
+
+    monkeypatch.setattr(paste_fetch, "fetch", fake_fetch)
+    celery_app.run_paste_fetch("paste-2", "https://cdn.example/missing.js")
+
+    job = _job(Session, "paste-2")
+    assert (job.status, job.error) == ("failed", "http_status:404")
+    s = Session()
+    assert s.query(models.ScanScript).count() == 0
+    s.close()
+
+
 def test_scan_job_kind_defaults_to_url(db):
     from mandacaru.src.database import models
 

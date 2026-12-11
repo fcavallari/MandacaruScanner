@@ -304,6 +304,74 @@ def run_site_scan_worker(job_id: str, homepage_url: str, checkout: bool = False)
         db.close()
 
 
+def queue_analysis(db, sha256: str, now: bool = False) -> bool:
+    """Insert the pending analysis row for the current JSDecoder build and dispatch it when this
+    call created the row. False when JSDecoder isn't installed here or the row already existed."""
+    from mandacaru.src.analysis import jsdecoder, runs
+
+    build = jsdecoder.current_build()
+    if build is None or not runs.request_analysis(db, sha256, build):
+        return False
+    dispatch_analysis(sha256, build, now=now)
+    return True
+
+
+@celery_app.task(name="mandacaru.paste_fetch")
+def run_paste_fetch(job_id: str, url: str):
+    """Fetch a pasted script URL (src/scanner/paste_fetch.py) in a scan worker, behind the egress
+    proxy, keep the script as the paste job's body and queue its analysis ahead of batch work.
+    A failure marks the job failed with the reason (``blocked_host``, ``timeout``,
+    ``http_status:<code>``, ``not_a_script``, ``too_large``)."""
+    from mandacaru.src.database import models
+    from mandacaru.src.database.models import utcnow
+    from mandacaru.src.database.script_store import store_paste
+    from mandacaru.src.database.session import SessionLocal
+    from mandacaru.src.scanner import paste_fetch
+    from mandacaru.src.scanner.engine import MandacaruEngine
+
+    db = SessionLocal()
+    job = None
+    try:
+        job = db.query(models.ScanJob).filter_by(id=job_id).first()
+        if not job:
+            return f"Job {job_id} not found in DB"
+        if job.status == "completed":
+            return f"Already completed: {job_id}"
+        job.status = "running"
+        job.updated_at = utcnow()
+        db.commit()
+        db.query(models.ScanScript).filter_by(job_id=job_id).delete()  # a re-delivered message
+        db.commit()
+
+        outcome = run_async(paste_fetch.fetch(MandacaruEngine(task_id=job_id), url))
+        if outcome.error is not None:
+            reason = outcome.error
+            if outcome.error == paste_fetch.HTTP_STATUS and outcome.status is not None:
+                reason = f"{reason}:{outcome.status}"
+            job.status = "failed"
+            job.error = reason
+            db.commit()
+            return f"Failed: {reason}"
+        sha = store_paste(db, job_id, outcome.body, url=(outcome.final_url or url)[:2048])
+        job.status = "completed"
+        job.error = None
+        db.commit()
+        queue_analysis(db, sha, now=True)
+        return f"Success: {job_id}"
+    except Exception as e:
+        print(f"Paste fetch failure [JOB:{job_id}]: {e}\n{traceback.format_exc()}")
+        try:
+            if job is not None:
+                job.status = "failed"
+                job.error = str(e)[:500]
+                db.commit()
+        except Exception:
+            db.rollback()
+        return f"Failed: {str(e)}"
+    finally:
+        db.close()
+
+
 def dispatch_analysis(sha256: str, build: str, now: bool = False) -> None:
     """Queue one static analysis: on analysis_now for an analyst, else after-scan batch work.
     Call it only after this process's insert created the pending row (or a retry reset it)."""
