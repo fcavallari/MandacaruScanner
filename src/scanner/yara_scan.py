@@ -21,6 +21,7 @@ scan has a time budget, so one hostile page can't pin the worker.
 """
 import asyncio
 import glob
+import hashlib
 import os
 import threading
 import time
@@ -380,8 +381,27 @@ async def scan_buffers(rules: YaraRules, buffers: List[Tuple[str, str, bytes]],
             if per_buffer:
                 instance = _first_instance(m)
                 finding["buffer_index"] = index
+                finding["rule_key"] = key[0]  # namespace:rule, what the folded findings are keyed by
+                # The buffer's bytes as scanned are the kept body (script_capture hashes the same bytes).
+                finding["sha256"] = hashlib.sha256(data).hexdigest()
                 finding["offset"] = instance.offset if instance else None
                 finding["context"] = (cut_snippet(data, instance.offset, instance.offset + instance.matched_length)
                                       if instance else None)
     stats = {"rules": rules.count, "buffers": scanned, "bytes": total, "budget_exhausted": exhausted}
     return list(findings.values()), stats
+
+
+PER_BUFFER_KEYS = ("buffer_index", "rule_key", "offset", "context", "sha256")
+
+
+def collapse_per_rule(per_buffer_findings: List[dict]) -> List[dict]:
+    """The findings ``scan_buffers`` gives without ``per_buffer`` from the ones it gives with it:
+    one per rule, the first in buffer order, ``hits`` the number of buffers the rule matched."""
+    folded: Dict[Any, dict] = {}
+    for finding in per_buffer_findings:
+        key = finding["rule_key"]
+        if key in folded:
+            folded[key]["hits"] += 1
+            continue
+        folded[key] = {k: v for k, v in finding.items() if k not in PER_BUFFER_KEYS}
+    return list(folded.values())

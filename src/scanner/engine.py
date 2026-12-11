@@ -1,13 +1,15 @@
 import asyncio
 import base64
+import hashlib
 import json
+import logging
 import html as htmllib
 import os
 import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urldefrag, urljoin, urlparse, urlsplit
 
 from playwright.async_api import async_playwright, Browser, CDPSession, Response
@@ -17,6 +19,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from .models import RedirectHop, ScanResult, REDIRECT_MECHANISMS
 from ..intelligence.scorer import MandacaruScorer
 from .profiles import CHECKOUT_DESKTOP, PROFILES
+from .site_findings import CHECKOUT_PROFILE
 from .static_analyzer import StaticAnalyst, SIGNATURE_MECHANISMS, MAX_CONTENT_CHARS
 from .artifacts import ArtifactManager
 from .behavior import BehaviorRecorder
@@ -28,7 +31,8 @@ from .checkout_scripts import script_list
 from .eval_capture import EvalCapture
 from .script_capture import LoadCaptures, build_load_captures
 from .snippets import cut_snippet
-from .yara_scan import YARA_MECHANISM, ScriptCollector, load_rules, scan_buffers, MAX_BUFFER_BYTES, MAX_FRAMES
+from .yara_scan import (YARA_MECHANISM, ScriptCollector, collapse_per_rule, load_rules, scan_buffers,
+                        MAX_BUFFER_BYTES, MAX_FRAMES)
 from .page_source import is_threat, prune_page_sources, write_page_source
 from .egress_proxy import EgressProxy
 from .netguard import HostCheck, host_is_public, url_is_allowed
@@ -39,6 +43,17 @@ from .woo import looks_like_woocommerce, woocommerce_version
 
 if TYPE_CHECKING:
     from .checkout_check import CheckoutDriver
+
+try:  # Celery's soft time limit; the scanner also runs (in tests) without Celery installed
+    from billiard.exceptions import SoftTimeLimitExceeded
+except ImportError:  # pragma: no cover
+    class SoftTimeLimitExceeded(Exception):  # type: ignore[no-redef]
+        """Never raised: stands in when Celery isn't installed."""
+
+logger = logging.getLogger(__name__)
+
+# (profile, page URL, final URL, captures): where a load's kept scripts go as it ends.
+ScriptSink = Callable[[str, str, Optional[str], LoadCaptures], None]
 
 # --block-new-web-contents: window.open / popups would load in a new target that the
 # page's CDP session does not intercept, so forbid them outright. Chrome still reports each
@@ -243,7 +258,40 @@ def _eval_stage_entry(stage) -> dict:
         "context": cut_snippet(stage.source, 0, 0),
         "oversized": stage.oversized,
         "yara_matched": False,  # site mode fills it in from the per-buffer YARA matches
+        "sha256": None if stage.oversized else hashlib.sha256(stage.source).hexdigest(),  # the kept body
     }
+
+
+def _add_mark(marks: Dict[str, List[str]], sha256: Optional[str], *added: str) -> None:
+    """What the scanner found on a kept body, by its hash, each mark once (script_capture's
+    ``scanner_marks``)."""
+    if not sha256:
+        return
+    have = marks.setdefault(sha256, [])
+    for mark in added:
+        if mark not in have:
+            have.append(mark)
+
+
+def _scanner_marks(yara_matches: List[dict], stage_entries: List[dict], injections: List[dict]) -> Dict[str, List[str]]:
+    """The marks of each kept body: ``yara:<rule>`` for a rule that matched it, ``runtime_code``
+    for runtime-built code with obfuscator markers, ``injection`` for an obfuscated injector or the
+    obfuscated script it loaded, and ``obfuscator:<marker>`` for the markers behind those."""
+    marks: Dict[str, List[str]] = {}
+    for match in yara_matches:
+        _add_mark(marks, match.get("sha256"), "yara:{}".format(match.get("rule")))
+    for entry in stage_entries:
+        if entry.get("markers"):
+            _add_mark(marks, entry.get("sha256"), "runtime_code",
+                      *("obfuscator:{}".format(m) for m in entry["markers"]))
+    for inj in injections:
+        if inj.get("body_markers"):
+            _add_mark(marks, inj.get("body_sha256"), "injection",
+                      *("obfuscator:{}".format(m) for m in inj["body_markers"]))
+        if inj.get("initiator_kind") == "script" and inj.get("markers"):
+            _add_mark(marks, inj.get("initiator_sha256"), "injection",
+                      *("obfuscator:{}".format(m) for m in inj["markers"]))
+    return marks
 
 
 async def _document_charset(cdp: Any, frame_id: str) -> Optional[str]:
@@ -291,8 +339,11 @@ def _document_capture(url: str, data: bytes, original: Optional[int] = None) -> 
 
 class MandacaruEngine:
     def __init__(self, max_hops=10, timeout_ms=30000, task_id="default",
-                 host_allowed: Optional[HostCheck] = None):
+                 host_allowed: Optional[HostCheck] = None, script_sink: Optional[ScriptSink] = None):
         self.max_hops = max_hops
+        # Called once per load, as it ends (also after a failure or a cancel part-way), with the
+        # load's profile, page URL, final URL and LoadCaptures: the worker's script store.
+        self.script_sink = script_sink
         self.timeout_ms = timeout_ms
         self.scorer = MandacaruScorer()
         self.analyst = StaticAnalyst()
@@ -402,6 +453,40 @@ class MandacaruEngine:
     async def _scan_in_context(self, browser, target_url: str, profile_name: str,
                                task_folder: str, primary: bool,
                                options: Optional[LoadOptions] = None) -> ScanResult:
+        """One load (``_load_in_context``), whose kept scripts then go to ``script_sink``: from the
+        result when the load finished, else from what it held when it failed or was cancelled. The
+        sink can't change the load's result; what it raises is logged, never passed on."""
+        if self.script_sink is None:
+            return await self._load_in_context(browser, target_url, profile_name, task_folder, primary, options)
+        profile = CHECKOUT_PROFILE if options is not None and options.checkout is not None else profile_name
+        held: List[Callable[[], LoadCaptures]] = []
+        try:
+            result = await self._load_in_context(browser, target_url, profile_name, task_folder, primary, options,
+                                                 captures_ref=held)
+        except BaseException:
+            if held:  # synchronously: a cancelled task gets no further await
+                self._sink_load(profile, target_url, None, held[0])
+            raise
+        captures = result._script_captures
+        if captures is not None or held:
+            await asyncio.to_thread(self._sink_load, profile, target_url, result.final_url,
+                                    (lambda: captures) if captures is not None else held[0])
+            result._script_captures = None  # stored: a survey's other loads needn't keep the bodies alive
+        return result
+
+    def _sink_load(self, profile: str, page_url: str, final_url: Optional[str],
+                   make_captures: Callable[[], LoadCaptures]) -> None:
+        try:
+            self.script_sink(profile, page_url, final_url, make_captures())
+        except SoftTimeLimitExceeded:
+            raise  # the job's own deadline, not the sink's failure
+        except Exception:
+            logger.exception("Script sink failed for %s (%s)", page_url, profile)
+
+    async def _load_in_context(self, browser, target_url: str, profile_name: str,
+                               task_folder: str, primary: bool,
+                               options: Optional[LoadOptions] = None,
+                               captures_ref: Optional[List[Callable[[], LoadCaptures]]] = None) -> ScanResult:
         """Load target_url once in a fresh context for one profile. Unscored; scan() scores.
 
         The requested profile's screenshot goes to screenshots/ (the dashboard's landing
@@ -490,6 +575,9 @@ class MandacaruEngine:
         # addEventListener, and ours must be the outer wrapper (card_read.py).
         reads: Optional[CardReadWatcher] = CardReadWatcher() if driver is not None else None
 
+        scanner_marks: Dict[str, List[str]] = {}  # kept body hash -> what the scanner found on it
+        yara_matches: List[dict] = []
+
         def load_captures() -> LoadCaptures:
             """The full body of every script this load kept, and what it saw but did not keep
             (script_capture.py), from whatever the load holds when called: it works from a
@@ -502,8 +590,14 @@ class MandacaruEngine:
                     document = _document_capture(page_url, served, served_length)
             elif content:
                 document = _document_capture(content_url or page_url, content.encode("utf-8", "replace"))
-            return build_load_captures(page_url, collector=scripts, evals=evals,
-                                       served_html=served if site else None, document=document)
+            captures = build_load_captures(page_url, collector=scripts, evals=evals,
+                                           served_html=served if site else None, document=document)
+            for script in captures.scripts:
+                script.scanner_marks = list(scanner_marks.get(script.sha256, ()))
+            return captures
+
+        if captures_ref is not None:
+            captures_ref.append(load_captures)  # _scan_in_context reads it after a failure
 
         try:
             await behavior.attach(ctx)  # before new_page: hooks must precede every page script
@@ -945,15 +1039,18 @@ class MandacaruEngine:
                     eval_index[i] = len(buffers)
                     buffers.append(("eval", stage.caller_url or served_url, stage.source))
             buffers += [("script", url, body) for url, body in scripts.scripts]
-            matches, stats = await scan_buffers(rules, buffers, per_buffer=site)
+            # Matched per buffer in both modes, so every kept body learns its rules (scanner_marks);
+            # the URL probe still reports one finding per rule, the first in buffer order.
+            yara_matches, stats = await scan_buffers(rules, buffers, per_buffer=True)
             stats["scripts_dropped"] = scripts.dropped
             result.metadata["yara"] = stats
-            for match in matches:
+            for match in (yara_matches if site else collapse_per_rule(yara_matches)):
                 intercepted.append(RedirectHop(url=match["url"], mechanism=YARA_MECHANISM, evidence=json.dumps(match)))
             if site:
-                hit = {m.get("buffer_index") for m in matches}
+                hit = {m.get("buffer_index") for m in yara_matches}
                 for i, entry in enumerate(eval_stages):
                     entry["yara_matched"] = eval_index.get(i) in hit
+        scanner_marks.update(_scanner_marks(yara_matches, eval_stages, result.metadata["injections"]))
 
         # The page source beside the screenshot; scan() and the site survey prune it unless the
         # load turns out to be a threat (page_source.py).

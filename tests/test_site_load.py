@@ -275,7 +275,10 @@ async def test_runtime_code_is_captured_matched_and_marked(site_server, tmp_path
     assert any("string_array_rotation" in s["markers"] for s in stages)
     # Chromium gives eval and new Function a stack: the caller is the page that built them
     assert all(s["caller"].startswith(site_server) and s["caller_line"] == 1 for s in stages)
-    assert all(set(s) == {"caller", "caller_line", "length", "markers", "context", "yara_matched", "oversized"} for s in stages)
+    # a snippet and the kept body's hash, never the body
+    assert all(set(s) == {"caller", "caller_line", "length", "markers", "context", "yara_matched", "oversized",
+                          "sha256"} for s in stages)
+    assert all(len(s["sha256"]) == 64 for s in stages)
     assert all(s["context"]["text"] and s["length"] > 0 for s in stages)
     hits = [json.loads(h.evidence) for h in r.hops if h.mechanism == "yara_match"]
     assert any(h["source"] == "eval" and h["rule"] == "js_runtime_test_001" for h in hits)

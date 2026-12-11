@@ -30,6 +30,7 @@ MAX_URLS = 20          # URLs in loaded_by / loaded; the rest in loaded_by_more 
 MAX_DETAIL_ITEMS = 20  # screenshots and scoring strings kept in a finding's details
 MAX_DETAIL_TEXT = 300  # characters kept from a scoring string
 MAX_CARD_FRAMES = 10   # frame URLs kept in a card_inputs finding's details (card_watch keeps 10 too)
+MAX_SCRIPT_HASHES = 10  # kept bodies a finding rests on (details.script_hashes), across merged loads
 
 SUSPICIOUS_SCORE = 0.4
 
@@ -133,6 +134,7 @@ class _Finding:
         self.screenshots: List[str] = []
         self.sources: List[str] = []  # page source folders of the loads it came from (kept for researchers)
         self.scoring: List[str] = []
+        self.script_hashes: List[str] = []  # SHA-256 of the kept bodies it rests on (the script store's keys)
 
     def out(self, profiles_by_page: Dict[str, set]) -> dict:
         visitors = sorted(self.visitors, key=lambda p: (_PROFILE_ORDER.get(p, len(_PROFILE_ORDER)), p))
@@ -165,6 +167,7 @@ class _Finding:
                 "initiator": self.initiator,
                 "offsite": self.offsite,
                 **({"frames": self.frames, "first_unknown": self.first_unknown} if self.frames is not None else {}),
+                **({"script_hashes": list(self.script_hashes)} if self.script_hashes else {}),
                 **self.extra,
             },
         }
@@ -243,12 +246,17 @@ class _Collector:
         self.found: Dict[tuple, _Finding] = {}
         self.compromised_loads: set = set()  # id() of loads with a compromised finding of their own
 
-    def add(self, load: Load, key: tuple, *, visitors: Optional[List[str]] = None, **fields) -> _Finding:
+    def add(self, load: Load, key: tuple, *, visitors: Optional[List[str]] = None,
+            hashes: Tuple[Any, ...] = (), **fields) -> _Finding:
         finding = self.found.get(key)
         if finding is None:
             finding = self.found[key] = _Finding(key, **fields)
         elif fields["severity"] == "compromised":
             finding.severity = "compromised"
+        for sha in hashes:
+            if (isinstance(sha, str) and sha not in finding.script_hashes
+                    and len(finding.script_hashes) < MAX_SCRIPT_HASHES):
+                finding.script_hashes.append(sha)
         if fields["severity"] == "compromised":
             self.compromised_loads.add(id(load))
         for profile in (visitors if visitors is not None else [visitor(load)]):
@@ -277,6 +285,7 @@ def _yara_and_injections(c: _Collector, load: Load, site_host: str) -> None:
             severity="compromised" if MandacaruScorer._yara_tier(hit) == "decisive" else "suspicious",
             kind="yara", message=hit.get("description") or MESSAGES["yara"], snippet=snippet,
             mechanism=YARA_MECHANISM, rule=rule, signature_id=hit.get("signature_id"),
+            hashes=(hit.get("sha256"),),
         )
         if offsite:
             # The visitor was sent to another site: this code is that page's, not the owner's.
@@ -377,7 +386,7 @@ def _yara_and_injections(c: _Collector, load: Load, site_host: str) -> None:
         finding = c.add(load, key, severity="suspicious", kind="injection", message=message,
                         snippet=snippet, origin="served" if kind == "inline" else "script",
                         location=load.page_url, location_kind="page", mechanism="script_injection",
-                        initiator=initiator)
+                        initiator=initiator, hashes=(inj.get("initiator_sha256"), inj.get("body_sha256")))
         _append(finding.loaded, requested)
 
 
@@ -396,7 +405,8 @@ def _runtime_code(c: _Collector, load: Load, site_host: str) -> None:
         caller = _url(stage.get("caller"))
         c.add(load, ("runtime", caller, snippet.get("text", "") if snippet else ""), severity="suspicious",
               kind="runtime_code", message=MESSAGES["runtime_obfuscated"], snippet=snippet, origin="runtime",
-              location=load.page_url, location_kind="page", mechanism="runtime_code", initiator=caller or None)
+              location=load.page_url, location_kind="page", mechanism="runtime_code", initiator=caller or None,
+              hashes=(stage.get("sha256"),))
 
 
 def card_insertions(result: ScanResult) -> List[dict]:

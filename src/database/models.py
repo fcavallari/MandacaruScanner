@@ -101,7 +101,8 @@ class ScanScript(Base):
     cut_from = Column(BigInteger, nullable=True)  # original length when the kept body was cut
     not_kept_reason = Column(String, nullable=True)  # NULL when kept
     size = Column(BigInteger, nullable=True)  # original size, when known
-    scanner_marks = Column(JSONB, nullable=True)  # list of rule names that matched this occurrence
+    # What the scanner found on the body: "yara:<rule>", "runtime_code", "injection", "obfuscator:<marker>"
+    scanner_marks = Column(JSONB, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow,
                         server_default=func.now())
 

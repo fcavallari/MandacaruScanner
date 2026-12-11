@@ -47,6 +47,39 @@ def run_async(coro):
         loop.close()
 
 
+def make_script_sink(job_id: str, target_url: str):
+    """The engine's per-load sink for one job: each load's kept bodies, occurrences and not-kept
+    entries reach Postgres as the load ends (src/database/script_store.py), and the bodies that got
+    a new pending analysis row are dispatched to the batch queue after the commit, so loads written
+    before a crash are still analysed. Runs in a worker thread; the engine logs what it raises."""
+    from mandacaru.src.analysis import jsdecoder
+    from mandacaru.src.database.script_store import store_load
+    from mandacaru.src.database.session import SessionLocal
+    from mandacaru.src.scanner.site_identity import host_of, registrable_domain
+
+    host = host_of(target_url)
+    site_domain = registrable_domain(host) or host or None  # an IP or localhost counts as itself
+    build = jsdecoder.current_build()
+
+    def sink(profile: str, page_url: str, final_url: Optional[str], captures) -> None:
+        db = SessionLocal()
+        try:
+            created = store_load(db, job_id, profile, page_url, final_url, captures, site_domain, build)
+        finally:
+            db.close()
+        for sha256 in created:
+            dispatch_analysis(sha256, build)
+
+    return sink
+
+
+def _forget_scripts(db, job_id: str) -> None:
+    """A re-delivered job keeps only the run that is about to start (no commit)."""
+    from mandacaru.src.database import models
+
+    db.query(models.ScanScript).filter_by(job_id=job_id).delete(synchronize_session=False)
+
+
 @celery_app.task(name="mandacaru.scan")
 def run_scan_worker(job_id: str, url: str, profile: str, task_folder: Optional[str] = None,
                     compare: bool = False):
@@ -80,9 +113,11 @@ def run_scan_worker(job_id: str, url: str, profile: str, task_folder: Optional[s
         # Set explicitly because onupdate only fires when some column changed.
         job.status = "running"
         job.updated_at = utcnow()
+        _forget_scripts(db, job_id)
         db.commit()
 
-        engine = MandacaruEngine(task_id=job_id)  # artifacts land in ARTIFACTS_DIR/<job_id>
+        # artifacts land in ARTIFACTS_DIR/<job_id>; every load's scripts go to the script store
+        engine = MandacaruEngine(task_id=job_id, script_sink=make_script_sink(job_id, url))
 
         # EXECUTION: Bridge Sync Celery -> Async Playwright
         result = run_async(engine.scan(url, profile, compare=bool(compare)))
@@ -255,9 +290,11 @@ def run_site_scan_worker(job_id: str, homepage_url: str, checkout: bool = False)
         # Always write, even if the row already says "running" (see run_scan_worker).
         job.status = "running"
         job.updated_at = utcnow()
+        _forget_scripts(db, job_id)
         db.commit()
 
-        engine = MandacaruEngine(task_id=job_id)  # artifacts land in ARTIFACTS_DIR/<job_id>
+        # artifacts land in ARTIFACTS_DIR/<job_id>; every load's scripts go to the script store
+        engine = MandacaruEngine(task_id=job_id, script_sink=make_script_sink(job_id, homepage_url))
         outcome = run_async(SiteScanner(engine).scan(homepage_url, checkout=checkout,
                                                      checkout_card=pick_test_card(job_id)))
         site = outcome.report.get("site")

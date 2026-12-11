@@ -6,8 +6,9 @@ ascending hash order (so two loads sharing bodies can't deadlock each other) and
 """
 import hashlib
 from datetime import datetime, timezone
-from typing import Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from . import models
@@ -51,6 +52,73 @@ def store_paste(session: Session, job_id: str, body: bytes, url: Optional[str] =
     session.add(models.ScanScript(job_id=job_id, sha256=sha, kind=PASTE, url=url, size=len(body)))
     session.commit()
     return sha
+
+
+RETRYABLE_PGCODES = ("40P01", "40001")  # deadlock detected, serialization failure
+
+
+def _occurrence(job_id: str, script: Any, profile: str, page_url: str, final_url: Optional[str],
+                site_domain: Optional[str], now: datetime) -> models.ScanScript:
+    position = script.position or {}
+    return models.ScanScript(
+        job_id=job_id, sha256=script.sha256, kind=script.kind, url=_cut(script.url),
+        start_line=position.get("line"), start_column=position.get("column"), caller=_cut(script.caller),
+        page_url=_cut(page_url), profile=profile, final_url=_cut(final_url),
+        site_domain=site_domain, cut_from=script.cut_from, size=script.cut_from or len(script.body),
+        scanner_marks=list(script.scanner_marks) or None, created_at=now)
+
+
+def _not_kept(job_id: str, entry: Any, profile: str, page_url: str, final_url: Optional[str],
+              site_domain: Optional[str], now: datetime) -> models.ScanScript:
+    return models.ScanScript(
+        job_id=job_id, sha256=None, kind=entry.kind, url=_cut(entry.url), caller=_cut(entry.caller),
+        page_url=_cut(page_url), profile=profile, final_url=_cut(final_url),
+        site_domain=site_domain, not_kept_reason=entry.reason, size=entry.size, created_at=now)
+
+
+def _cut(url: Optional[str]) -> Optional[str]:
+    return url[:MAX_URL_CHARS] if isinstance(url, str) else None
+
+
+MAX_URL_CHARS = 2000  # page-supplied URLs (a data: URL is already cut to 300 by the capture)
+
+
+def _write_load(session: Session, job_id: str, profile: str, page_url: str, final_url: Optional[str],
+                captures: Any, site_domain: Optional[str], build: Optional[str]) -> List[str]:
+    now = datetime.now(timezone.utc)
+    bodies = {script.sha256: script.body for script in captures.scripts}
+    upsert_bodies(session, bodies, now)
+    for script in captures.scripts:
+        session.add(_occurrence(job_id, script, profile, page_url, final_url, site_domain, now))
+    for entry in captures.not_kept:
+        session.add(_not_kept(job_id, entry, profile, page_url, final_url, site_domain, now))
+    created: List[str] = []
+    if build is not None:
+        insert = _insert(session)
+        for sha in sorted(bodies):
+            statement = insert(models.ScriptAnalysis).values(
+                sha256=sha, build=build, state="pending", created_at=now, updated_at=now)
+            if session.execute(statement.on_conflict_do_nothing()).rowcount == 1:
+                created.append(sha)
+    session.commit()
+    return created
+
+
+def store_load(session: Session, job_id: str, profile: str, page_url: str, final_url: Optional[str],
+               captures: Any, site_domain: Optional[str], build: Optional[str]) -> List[str]:
+    """One load's kept bodies, their occurrences and what was seen but not kept, in one transaction,
+    plus a pending analysis row for ``build`` (the current JSDecoder build; None: not installed
+    here) for each body that has none. Returns the hashes whose rows this call created, for the
+    caller to dispatch once the commit is done. A deadlock or serialization failure is retried once."""
+    for attempt in (1, 2):
+        try:
+            return _write_load(session, job_id, profile, page_url, final_url, captures, site_domain, build)
+        except DBAPIError as error:
+            session.rollback()
+            code = getattr(getattr(error, "orig", None), "pgcode", None)
+            if attempt == 2 or code not in RETRYABLE_PGCODES:
+                raise
+    return []  # pragma: no cover - the loop returns or raises
 
 
 def analysed_or_queued(session: Session, hashes: Iterable[str], build: str) -> set:
