@@ -262,6 +262,13 @@ def _eval_stage_entry(stage) -> dict:
     }
 
 
+def _kept_sources(site: bool) -> Tuple[str, ...]:
+    """The YARA buffer sources whose bytes are a kept body (script_capture): script bodies, runtime
+    stages and the load's document, which is the served HTML in a survey and the rendered DOM in a
+    probe. Frame documents are never kept."""
+    return ("script", "eval", "served") if site else ("script", "eval", "page")
+
+
 def _add_mark(marks: Dict[str, List[str]], sha256: Optional[str], *added: str) -> None:
     """What the scanner found on a kept body, by its hash, each mark once (script_capture's
     ``scanner_marks``)."""
@@ -1042,6 +1049,9 @@ class MandacaruEngine:
             # Matched per buffer in both modes, so every kept body learns its rules (scanner_marks);
             # the URL probe still reports one finding per rule, the first in buffer order.
             yara_matches, stats = await scan_buffers(rules, buffers, per_buffer=True)
+            for match in yara_matches:
+                if match.get("source") not in _kept_sources(site):
+                    match.pop("sha256", None)  # a frame, or a survey's rendered DOM: no body was kept
             stats["scripts_dropped"] = scripts.dropped
             result.metadata["yara"] = stats
             for match in (yara_matches if site else collapse_per_rule(yara_matches)):

@@ -57,6 +57,23 @@ async def test_site_load_writes_page_source_next_to_the_screenshot(site_server, 
 
 
 @requires_browser
+@requires_yara
+@pytest.mark.asyncio
+async def test_only_matches_on_kept_bodies_carry_a_hash(site_server, tmp_path, yara_rules_dir):
+    """The served HTML and the loaded script are kept, so their matches name the kept body; the
+    rendered DOM of a survey load is not kept, so its match names none."""
+    r = await _site_load(_site_engine(tmp_path), f"{site_server}/")
+    hits = [json.loads(h.evidence) for h in r.hops if h.mechanism == "yara_match"]
+    kept = {s.sha256 for s in r._script_captures.scripts}
+    assert {"served", "page", "script"} <= {h["source"] for h in hits}
+    for h in hits:
+        if h["source"] in ("served", "script"):
+            assert h["sha256"] in kept, h["source"]
+        else:
+            assert "sha256" not in h, h["source"]
+
+
+@requires_browser
 @pytest.mark.asyncio
 async def test_site_load_keeps_served_inline_blocks_and_the_served_document(site_server, tmp_path):
     """A survey cuts its inline scripts from the served HTML and keeps that HTML as the document:

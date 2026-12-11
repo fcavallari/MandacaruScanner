@@ -49,7 +49,7 @@ def store_paste(session: Session, job_id: str, body: bytes, url: Optional[str] =
     occurrence; commits and returns the body's hash."""
     sha = sha256_hex(body)
     upsert_bodies(session, {sha: body})
-    session.add(models.ScanScript(job_id=job_id, sha256=sha, kind=PASTE, url=url, size=len(body)))
+    session.add(models.ScanScript(job_id=job_id, sha256=sha, kind=PASTE, url=_cut(url), size=len(body)))
     session.commit()
     return sha
 
@@ -76,8 +76,13 @@ def _not_kept(job_id: str, entry: Any, profile: str, page_url: str, final_url: O
         site_domain=site_domain, not_kept_reason=entry.reason, size=entry.size, created_at=now)
 
 
-def _cut(url: Optional[str]) -> Optional[str]:
-    return url[:MAX_URL_CHARS] if isinstance(url, str) else None
+def _cut(text: Optional[str]) -> Optional[str]:
+    """Page-supplied text (a URL, a stage's self-given caller) as Postgres can store it: cut, with
+    NUL removed and anything UTF-8 can't encode (a lone surrogate) replaced. Either would fail the
+    load's whole transaction."""
+    if not isinstance(text, str):
+        return None
+    return text[:MAX_URL_CHARS].replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
 
 
 MAX_URL_CHARS = 2000  # page-supplied URLs (a data: URL is already cut to 300 by the capture)

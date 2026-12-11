@@ -472,6 +472,18 @@ def test_a_survey_that_fails_after_two_loads_keeps_both_loads_scripts(sink_env):
     assert sorted(dispatched) == sorted([(a, SINK_BUILD, False), (marked, SINK_BUILD, False)])
 
 
+def test_page_text_with_nul_or_a_lone_surrogate_is_stored_clean():
+    """Postgres rejects NUL in text and UTF-8 can't encode a lone surrogate; a stage's caller and a
+    script's URL are whatever the page wrote, so either would otherwise fail the load's transaction."""
+    from mandacaru.src.database.script_store import MAX_URL_CHARS, _cut
+
+    assert _cut("https://s.com/a\x00b.js") == "https://s.com/ab.js"
+    cleaned = _cut("evil\ud800.js")
+    assert cleaned.encode("utf-8") and "\ud800" not in cleaned and cleaned.startswith("evil")
+    assert len(_cut("x" * (MAX_URL_CHARS + 10))) == MAX_URL_CHARS
+    assert _cut(None) is None
+
+
 def test_the_same_body_in_two_loads_is_stored_once_and_analysed_once(sink_env):
     from mandacaru.src.database import models
     from mandacaru.src.workers.celery_app import run_site_scan_worker
