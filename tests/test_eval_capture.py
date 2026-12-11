@@ -305,3 +305,118 @@ async def test_reads_still_queued_when_drain_gives_up_are_counted():
         cdp.parsed(str(i), f"h{i}", f"return {i}")
     await capture.drain(timeout=0.05)  # never released: 4 in flight and 6 waiting are all cancelled
     assert capture.stages == [] and capture.dropped == 10
+
+
+# ---------- what the capture cuts and does not keep (script_capture.py builds on it) ----------
+
+def _caller(url, line=0):
+    return {"stackTrace": {"callFrames": [{"scriptId": "page", "url": url, "lineNumber": line}]}}
+
+
+@pytest.mark.asyncio
+async def test_a_stage_over_the_per_stage_limit_is_kept_cut_with_its_original_length():
+    from mandacaru.src.scanner.engine import _eval_stage_entry
+    from mandacaru.src.scanner.eval_capture import MAX_STAGE_CHARS
+
+    cdp = FakeCdp({})
+    capture = await _capture(cdp)
+    cdp.parsed("1", "big", "a" * (MAX_STAGE_CHARS + 5), **_caller("https://shop.test/app.js"))
+    await capture.drain()
+    [stage] = capture.stages
+    assert len(stage.source) == MAX_STAGE_CHARS and stage.cut_from == MAX_STAGE_CHARS + 5
+    assert _eval_stage_entry(stage)["length"] == MAX_STAGE_CHARS  # the report is as before
+    assert capture.not_kept.entries == [] and capture.dropped == 0
+
+
+@pytest.mark.asyncio
+async def test_a_stage_past_the_read_budget_is_listed_as_not_kept():
+    from mandacaru.src.scanner.eval_capture import MAX_STAGE_FETCHES
+
+    cdp = FakeCdp({})
+    capture = await _capture(cdp)
+    for i in range(MAX_STAGE_FETCHES):
+        cdp.parsed(str(i), f"h{i}", f"return {i}")
+    cdp.parsed("late", "hl", "return 'late'", **_caller("https://shop.test/loader.js", 6))
+    await capture.drain()
+    assert "late" not in cdp.fetched
+    late = [e for e in capture.not_kept.entries if e.reason == "stage_budget"]
+    assert [(e.kind, e.caller, e.size) for e in late] == [("runtime", "https://shop.test/loader.js", 13)]
+
+
+@pytest.mark.asyncio
+async def test_a_stage_replaced_by_a_marked_one_is_listed_as_replaced():
+    from mandacaru.src.scanner.eval_capture import MAX_STAGES
+
+    cdp = FakeCdp({})
+    capture = await _capture(cdp)
+    for i in range(MAX_STAGES):
+        cdp.parsed(str(i), f"h{i}", f"return {i}", **_caller(f"https://shop.test/{i}.js"))
+    await capture.drain()
+    cdp.parsed("late-plain", "hp", "return 'late'", **_caller("https://shop.test/plain.js"))
+    await capture.drain()
+    cdp.parsed("late-marked", "hm", OBF, **_caller("https://evil.test/x.js"))
+    await capture.drain()
+    assert capture.dropped == 2  # as before: the late plain stage and the replaced one
+    got = [(e.reason, e.caller, e.size) for e in capture.not_kept.entries]
+    assert got == [("page_cap", "https://shop.test/plain.js", len(b"return 'late'")),
+                   ("replaced", "https://shop.test/0.js", len(b"return 0"))]
+
+
+async def _inline_capture(cdp):
+    from mandacaru.src.scanner.eval_capture import EvalCapture
+
+    capture = EvalCapture(read_inline=True)
+    await capture.attach(cdp)
+    cdp.handlers["Page.frameNavigated"]({"frame": {"id": "main", "url": "https://shop.test/p#top"}})
+    cdp.handlers["Page.frameNavigated"]({"frame": {"id": "ad", "parentId": "main", "url": "https://ads.test/f"}})
+    return capture
+
+
+@pytest.mark.asyncio
+async def test_a_url_probe_reads_the_documents_own_inline_scripts():
+    """Inline scripts are the page-world scripts embedded by the main frame's document; a
+    network script names its own file, a frame's inline script its frame's document."""
+    cdp = FakeCdp({})
+    capture = await _inline_capture(cdp)
+    page = "https://shop.test/p"
+    cdp.parsed("1", "ha", "var a = 1;", url=page, embedderName=page, startLine=0, startColumn=20)
+    cdp.parsed("2", "hn", "var n = 1;", url="https://shop.test/app.js", embedderName="https://shop.test/app.js",
+               startLine=0, startColumn=0)
+    cdp.parsed("3", "hf", "var f = 1;", url="https://ads.test/f", embedderName="https://ads.test/f",
+               startLine=0, startColumn=8)
+    cdp.parsed("4", "hw", "var w = 1;", url="wc-checkout-js-extra", hasSourceURL=True, embedderName=page,
+               startLine=3, startColumn=8)
+    await capture.drain()
+    got = sorted((s.index, s.page_url, s.source, s.line, s.column) for s in capture.inline)
+    assert got == [(0, page, b"var a = 1;", 0, 20), (1, page, b"var w = 1;", 3, 8)]
+    assert sorted(cdp.fetched) == ["1", "4"] and capture.stages == [] and capture.dropped == 0
+
+
+@pytest.mark.asyncio
+async def test_inline_scripts_are_not_read_unless_asked():
+    cdp = FakeCdp({})
+    capture = await _capture(cdp)
+    page = "https://shop.test/p"
+    cdp.parsed("1", "ha", "var a = 1;", url=page, embedderName=page, startLine=0, startColumn=20)
+    await capture.drain()
+    assert capture.inline == [] and cdp.fetched == []
+
+
+@pytest.mark.asyncio
+async def test_inline_reading_has_its_own_budget_of_200_blocks_and_2_000_000_bytes():
+    from mandacaru.src.scanner.eval_capture import MAX_INLINE_BYTES, MAX_INLINE_SCRIPTS
+
+    assert (MAX_INLINE_SCRIPTS, MAX_INLINE_BYTES) == (200, 2_000_000)
+    page = "https://shop.test/p"
+    cdp = FakeCdp({})
+    capture = await _inline_capture(cdp)
+    cdp.parsed("big", "hb", "x", length=MAX_INLINE_BYTES + 1, url=page, embedderName=page,
+               startLine=0, startColumn=8)
+    for i in range(MAX_INLINE_SCRIPTS + 1):
+        cdp.parsed(str(i), f"h{i}", f"var v{i};", url=page, embedderName=page, startLine=i, startColumn=8)
+    await capture.drain()
+    assert len(capture.inline) == MAX_INLINE_SCRIPTS and "big" not in cdp.fetched
+    got = [(e.kind, e.reason, e.url, e.size) for e in capture.not_kept.entries]
+    assert got == [("inline", "byte_budget", page, MAX_INLINE_BYTES + 1),
+                   ("inline", "page_cap", page, len(f"var v{MAX_INLINE_SCRIPTS};"))]
+    assert capture.dropped == 0 and capture.stages == []

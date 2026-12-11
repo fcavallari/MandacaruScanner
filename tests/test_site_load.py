@@ -58,6 +58,33 @@ async def test_site_load_writes_page_source_next_to_the_screenshot(site_server, 
 
 @requires_browser
 @pytest.mark.asyncio
+async def test_site_load_keeps_served_inline_blocks_and_the_served_document(site_server, tmp_path):
+    """A survey cuts its inline scripts from the served HTML and keeps that HTML as the document:
+    the same bytes as the page source's served.html.txt. Bodies stay off the serialized result."""
+    from mandacaru.src.scanner.code_origin import inline_script_texts
+    from mandacaru.src.scanner.engine import LoadOptions
+
+    engine = _site_engine(tmp_path)
+    async with engine.browser_session() as (browser, _proxy):
+        r = await engine._scan_in_context(browser, f"{site_server}/", "default", engine.artifacts.create_task_folder("j"),
+                                          primary=True, options=LoadOptions(site=True, shot_dir="pages/0/default"))
+    captures = r._script_captures
+    folder = tmp_path / "j" / "pages" / "0" / "default" / "source"
+    served = (folder / "served.html.txt").read_bytes()
+    [document] = [s for s in captures.scripts if s.kind == "document"]
+    assert document.body == served and document.url == f"{site_server}/" and document.cut_from is None
+    index = json.loads((folder / "index.json").read_text())
+    assert document.sha256 == next(f["sha256"] for f in index["files"] if f["kind"] == "served")
+    inline = [s for s in captures.scripts if s.kind == "inline"]
+    assert [s.body.decode() for s in inline] == inline_script_texts(served) and len(inline) == 2
+    assert [s.position["index"] for s in inline] == [0, 1]
+    assert any(s.kind == "external" and s.url.endswith("/payload.js") for s in captures.scripts)
+    # snippets of the page are report data (injection blocks); the whole document never is
+    assert len(served) > 1000 and served.decode() not in json.dumps(r.model_dump(mode="json"), ensure_ascii=False)
+
+
+@requires_browser
+@pytest.mark.asyncio
 async def test_site_load_flags_challenge(site_server, tmp_path):
     from mandacaru.src.scanner.engine import LoadOptions
 

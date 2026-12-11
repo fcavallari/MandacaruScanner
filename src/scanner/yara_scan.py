@@ -26,6 +26,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from .script_capture import NotKept, NotKeptLog
 from .script_trace import blocked_script_reason
 from .snippets import cut_snippet
 
@@ -133,6 +134,24 @@ def _meta_int(meta: dict, key: str, default: int = 0) -> int:
         return default
 
 
+def _declared_length(response) -> Optional[int]:
+    """A response's Content-Length, when it states a usable one."""
+    try:
+        length = int(response.headers.get("content-length") or "")
+    except Exception:
+        return None
+    return length if length >= 0 else None
+
+
+def _frame_url(response) -> Optional[str]:
+    """The URL of the frame a response belongs to; None when Playwright has no frame for it
+    (a worker's request) or it can't be read."""
+    try:
+        return _text(response.frame.url)
+    except Exception:
+        return None
+
+
 def _snippet(match) -> str:
     for string_match in getattr(match, "strings", [])[:1]:
         for instance in getattr(string_match, "instances", [])[:1]:
@@ -142,6 +161,12 @@ def _snippet(match) -> str:
 
 class ScriptCollector:
     """Keeps the bodies of the scripts a page loads (bounded), for scan_buffers().
+
+    The bodies are also what the load keeps of its external scripts (script_capture.py): each
+    kept body has its frame URL and, when it was cut to MAX_BUFFER_BYTES, its original length in
+    ``script_origins``; each script past a limit, or whose body the browser could not give, is a
+    ``not_kept`` entry with the reason. ``dropped`` counts as it always has (an unreadable body
+    is not in it).
 
     Also records, in ``flagged``, the script responses a CDN refused as malware (see
     ``script_trace.blocked_script_reason``): those scripts never ran and have no body to
@@ -159,6 +184,10 @@ class ScriptCollector:
 
     def __init__(self):
         self.scripts: List[Tuple[str, bytes]] = []
+        # (frame URL, original length in bytes when the body was cut) of each kept script, in
+        # ``scripts`` order; the scripts it saw and did not keep, with why (script_capture.py)
+        self.script_origins: List[Tuple[Optional[str], Optional[int]]] = []
+        self.not_kept = NotKeptLog()
         self.flagged: List[dict] = []  # {"url", "status", "reason"}, one per URL
         self.total = 0
         self.dropped = 0
@@ -186,6 +215,7 @@ class ScriptCollector:
             return
         if len(self.scripts) + len(self._tasks) >= MAX_SCRIPTS:
             self.dropped += 1
+            self._not_kept(response, "page_cap", _declared_length(response))
             return
         task = asyncio.ensure_future(self._keep(response))
         self._tasks.add(task)
@@ -248,24 +278,38 @@ class ScriptCollector:
                 pass
         self._record(url, response.status, headers, body[:PROBE_MAX_BYTES])
 
+    def _not_kept(self, response, reason: str, size: Optional[int]) -> None:
+        try:
+            url = _text(response.url)
+        except Exception:
+            url = None
+        self.not_kept.add(NotKept(kind="external", reason=reason, url=url, size=size))
+
     async def _keep(self, response) -> None:
+        frame_url = _frame_url(response)  # now: the frame can navigate on while the body is read
         try:
             length = int(response.headers.get("content-length") or 0)
         except ValueError:
             length = 0
         if length > MAX_BUFFER_BYTES * 4:  # don't pull a huge body just to truncate it
             self.dropped += 1
+            self._not_kept(response, "too_large", length)
             return
         try:
             body = await response.body()
         except Exception:
-            return  # page or context already closed, or a body Playwright can't give us
+            # page or context already closed, or a body Playwright can't give us
+            self._not_kept(response, "body_unavailable", length or None)
+            return
         if self.total >= MAX_TOTAL_BYTES:
             self.dropped += 1
+            self._not_kept(response, "byte_budget", len(body))
             return
+        cut_from = len(body) if len(body) > MAX_BUFFER_BYTES else None
         body = body[:MAX_BUFFER_BYTES]
         self.total += len(body)
         self.scripts.append((_text(response.url), body))
+        self.script_origins.append((frame_url, cut_from))
 
     async def drain(self, timeout: float = 5.0) -> None:
         """Wait (bounded) for body fetches still in flight."""

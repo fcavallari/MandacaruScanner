@@ -81,6 +81,25 @@ stage with obfuscator markers replaces a kept one that has none, so junk cannot 
 out (though about five junk stages near 2 000 000 characters now use up the read budget first). A
 ``debugger;`` loop cannot stall the
 page: breakpoints are deactivated and any pause is resumed at once.
+
+What the capture cuts and leaves out is recorded for the load's kept scripts (script_capture.py):
+a stage cut to ``MAX_STAGE_CHARS`` keeps its original length in UTF-8 bytes (``cut_from``), a
+``data:`` or ``blob:`` stage its URL (cut to 300 characters), and every stage counted in
+``dropped`` or recorded without source is a ``not_kept`` entry: ``too_large`` (oversized, never
+read), ``stage_budget`` (past the read budget), ``body_unavailable`` (no usable ``length``, or the
+source could not be read), ``page_cap`` / ``byte_budget`` (no slot, or past the bytes in all) and
+``replaced`` (a kept stage that gave its slot to one with markers). None of this changes what
+``stages``, ``dropped`` or ``repeated`` hold.
+
+With ``read_inline`` (the URL probe, which has no served HTML to cut inline blocks from) the
+capture also reads the main frame document's own inline scripts: page-world scripts whose
+``embedderName`` (``url`` on a browser without it) is a document the main frame navigated to
+(``Page.frameNavigated``), which a network script, naming its own file, never is. Their sources
+are read as they are parsed, under a budget of their own (``MAX_INLINE_SCRIPTS`` scripts and
+``MAX_INLINE_BYTES`` bytes per load, ``MAX_INLINE_READS_IN_FLIGHT`` reads at once), so they never
+take a stage's read or slot; what doesn't fit, or can't be read, is a ``not_kept`` entry. An event
+handler attribute compiled while the page ran is embedded by the document too, so it is read
+as one of these; the document itself is kept whole anyway.
 """
 import asyncio
 from dataclasses import dataclass, field
@@ -88,6 +107,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urldefrag
 
 from .obfuscation import obfuscator_markers
+from .script_capture import NotKept, NotKeptLog
 
 MAX_STAGES = 20
 MAX_STAGE_CHARS = 200_000
@@ -99,16 +119,32 @@ MAX_STAGE_FETCH_TOTAL_CHARS = 10_000_000  # characters read per load, by each ev
 MAX_FETCHES_IN_FLIGHT = 4  # getScriptSource calls running at once per load
 MAX_TRACKED_HASHES = 10_000  # distinct stage hashes remembered for the repeat count
 MAX_POSITIONS = 2_000  # (url, hash, start) entries kept for code_origin; beyond that, none counts
+MAX_INLINE_SCRIPTS = 200  # with read_inline: the document's inline scripts read per load
+MAX_INLINE_BYTES = 2_000_000  # with read_inline: their bytes per load
+MAX_INLINE_READS_IN_FLIGHT = 2
+MAX_DOCUMENTS = 100  # main-frame documents remembered per load (read_inline)
 
 
 @dataclass
 class Stage:
-    source: bytes  # b"" for an oversized stage
+    source: bytes = field(repr=False)  # b"" for an oversized stage
     caller_url: str  # the top frame of the stack that built it, or ""
     caller_line: Optional[int]  # 1-based
     markers: List[str] = field(default_factory=list)  # obfuscator markers of the source
     oversized: bool = False  # longer than MAX_STAGE_FETCH_CHARS: never read
     length: int = 0  # characters, for an oversized stage
+    url: Optional[str] = None  # a data: or blob: script's URL, cut to MAX_CALLER_CHARS
+    cut_from: Optional[int] = None  # UTF-8 bytes of the whole source, when it was cut to MAX_STAGE_CHARS
+
+
+@dataclass
+class InlineScript:
+    """One of the document's own inline scripts, read through the debugger (read_inline)."""
+    page_url: str  # the document that embeds it (fragment dropped)
+    source: bytes = field(repr=False)  # its text as UTF-8
+    line: Optional[int]  # 0-based start line, as Debugger.scriptParsed reports it
+    column: Optional[int]  # 0-based start column
+    index: int  # its order among the inline scripts of that document
 
 
 _WEB = ("http://", "https://")
@@ -158,10 +194,20 @@ def _top_frame(event: Dict[str, Any], harness_ids: Set[str]) -> Optional[Dict[st
 class EvalCapture:
     """Collects the source of scripts the page built at runtime (see the module docstring)."""
 
-    def __init__(self) -> None:
+    def __init__(self, read_inline: bool = False) -> None:
         self.stages: List[Stage] = []
         self.dropped = 0
         self.repeated = 0
+        self.not_kept = NotKeptLog()  # stages and inline scripts seen but not kept, with why
+        # The main frame document's own inline scripts (the URL probe: see the module docstring)
+        self.read_inline = read_inline
+        self.inline: List[InlineScript] = []
+        self._documents: Set[str] = set()
+        self._inline_order: Dict[str, int] = {}  # inline scripts seen per document
+        self._inline_reads = 0
+        self._inline_bytes = 0  # reserved by each read's claimed length, then its real bytes
+        self._inline_slots = None  # type: Optional[asyncio.Semaphore]
+        self._inline_tasks: Set["asyncio.Future[None]"] = set()
         self._fetches = 0
         self._fetch_chars = 0  # the claimed length of every source read so far
         self._fetch_slots = None  # type: Optional[asyncio.Semaphore]  # made in attach(), on the running loop
@@ -191,6 +237,9 @@ class EvalCapture:
         self._fetch_slots = asyncio.Semaphore(MAX_FETCHES_IN_FLIGHT)
         cdp.on("Debugger.scriptParsed", self._on_parsed)
         cdp.on("Debugger.paused", self._on_paused)
+        if self.read_inline:
+            self._inline_slots = asyncio.Semaphore(MAX_INLINE_READS_IN_FLIGHT)
+            cdp.on("Page.frameNavigated", self._on_navigated)  # Page is enabled by the caller
         try:
             await cdp.send("Debugger.enable")
             self.debugger_on = True
@@ -280,8 +329,12 @@ class EvalCapture:
             # from; its embedder does: a served block or a network file ending in one has an
             # http(s) embedderName (WordPress puts one on every inline script it prints).
             named = event.get("hasSourceURL") is True and not _embedded_by_url(event)
-            if not (url == "" or named or (isinstance(url, str) and url.startswith(("data:", "blob:")))):
+            made_up = isinstance(url, str) and url.startswith(("data:", "blob:"))
+            if not (url == "" or named or made_up):
+                if self.read_inline:
+                    self._on_inline(event, script_id)
                 return  # a network script or the document's own inline script
+            stage_url = url[:MAX_CALLER_CHARS] if made_up else None
             if isinstance(digest, str):
                 if digest in self._harness_hashes:
                     self._note_harness(script_id)
@@ -299,42 +352,56 @@ class EvalCapture:
                 line = number + 1 if isinstance(number, int) and not isinstance(number, bool) and number >= 0 else None
             length = event.get("length")
             if isinstance(length, int) and not isinstance(length, bool) and length > MAX_STAGE_FETCH_CHARS:
-                self._keep(Stage(source=b"", caller_url=caller, caller_line=line, oversized=True, length=length))
+                self._stage_not_kept("too_large", stage_url, caller, length)
+                self._keep(Stage(source=b"", caller_url=caller, caller_line=line, oversized=True, length=length,
+                                 url=stage_url))
                 return
             if not isinstance(length, int) or isinstance(length, bool) or length < 0:
                 self.dropped += 1  # no size to budget by: not read
+                self._stage_not_kept("body_unavailable", stage_url, caller, None)
                 return
             if self._fetches >= MAX_STAGE_FETCHES or self._fetch_chars + length > MAX_STAGE_FETCH_TOTAL_CHARS:
                 self.dropped += 1
+                self._stage_not_kept("stage_budget", stage_url, caller, length)
                 return
             self._fetches += 1
             self._fetch_chars += length  # charged now, so stages arriving together can't all fit
-            task = asyncio.ensure_future(self._fetch(script_id, caller, line))
+            task = asyncio.ensure_future(self._fetch(script_id, caller, line, stage_url, length))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
         except Exception as exc:  # an event handler must never raise into the CDP session
             print(f"[eval-capture] ignored an event: {str(exc)[:200]}")
 
-    async def _fetch(self, script_id: str, caller: str, line: Optional[int]) -> None:
+    async def _fetch(self, script_id: str, caller: str, line: Optional[int], stage_url: Optional[str] = None,
+                     length: Optional[int] = None) -> None:
         try:
             async with self._fetch_slots:  # at most MAX_FETCHES_IN_FLIGHT reads at once
                 reply = await self._cdp.send("Debugger.getScriptSource", {"scriptId": script_id})
             text = reply.get("scriptSource") if isinstance(reply, dict) else None
         except asyncio.CancelledError:
             self.dropped += 1  # drain() gave up on it, read or still queued
+            self._stage_not_kept("body_unavailable", stage_url, caller, length)
             raise
         except Exception:
             text = None  # collected before we asked, or the page is gone
         if not isinstance(text, str):
             self.dropped += 1
+            self._stage_not_kept("body_unavailable", stage_url, caller, length)
             return
-        text = text[:MAX_STAGE_CHARS]
+        cut_from = None
+        if len(text) > MAX_STAGE_CHARS:
+            cut_from = len(text.encode("utf-8", "replace"))
+            text = text[:MAX_STAGE_CHARS]
         self._keep(Stage(source=text.encode("utf-8", "replace"), caller_url=caller, caller_line=line,
-                         markers=obfuscator_markers(text)))
+                         markers=obfuscator_markers(text), url=stage_url, cut_from=cut_from))
+
+    def _stage_not_kept(self, reason: str, url: Optional[str], caller: str, size: Optional[int]) -> None:
+        self.not_kept.add(NotKept(kind="runtime", reason=reason, url=url, caller=caller or None, size=size))
 
     def _keep(self, stage: Stage) -> None:
         """Take a slot for ``stage``, or, when the slots are gone, let a stage with obfuscator
-        markers replace one without (the replaced one is counted as dropped)."""
+        markers replace one without (the replaced one is counted as dropped). An oversized stage
+        is already listed as not kept (``too_large``), so it is not listed again."""
         size = len(stage.source)
         if len(self.stages) < MAX_STAGES and self._bytes + size <= MAX_STAGE_BYTES_TOTAL:
             self.stages.append(stage)
@@ -346,13 +413,84 @@ class EvalCapture:
                     self._bytes += size - len(kept.source)
                     self.stages[i] = stage
                     self.dropped += 1
+                    if not kept.oversized:
+                        self._stage_not_kept("replaced", kept.url, kept.caller_url, len(kept.source))
                     return
         self.dropped += 1
+        if not stage.oversized:
+            reason = "page_cap" if len(self.stages) >= MAX_STAGES else "byte_budget"
+            self._stage_not_kept(reason, stage.url, stage.caller_url, size)
+
+    def _on_navigated(self, event: Dict[str, Any]) -> None:
+        """Remember each http(s) document the main frame commits (read_inline)."""
+        frame = event.get("frame") if isinstance(event, dict) else None
+        if not isinstance(frame, dict) or frame.get("parentId"):
+            return
+        url = frame.get("url")
+        if isinstance(url, str) and url.startswith(_WEB) and len(self._documents) < MAX_DOCUMENTS:
+            self._documents.add(urldefrag(url)[0][:2048])
+
+    def _on_inline(self, event: Dict[str, Any], script_id: str) -> None:
+        """Read one of the main frame document's own inline scripts, within its own budget."""
+        embedder, url = event.get("embedderName"), event.get("url")
+        name = embedder if isinstance(embedder, str) else url
+        if not isinstance(name, str) or not name.startswith(_WEB):
+            return
+        document = urldefrag(name)[0][:2048]
+        if document not in self._documents:
+            return  # a network script (it names its own file) or a frame's document
+        index = self._inline_order.get(document, 0)
+        self._inline_order[document] = index + 1
+        line, column, length = event.get("startLine"), event.get("startColumn"), event.get("length")
+        line = line if isinstance(line, int) and not isinstance(line, bool) else None
+        column = column if isinstance(column, int) and not isinstance(column, bool) else None
+        if not isinstance(length, int) or isinstance(length, bool) or length < 0:
+            self._inline_not_kept("body_unavailable", document, None)
+            return
+        if self._inline_reads >= MAX_INLINE_SCRIPTS:
+            self._inline_not_kept("page_cap", document, length)
+            return
+        if self._inline_bytes + length > MAX_INLINE_BYTES:
+            self._inline_not_kept("byte_budget", document, length)
+            return
+        self._inline_reads += 1
+        self._inline_bytes += length  # reserved now, so scripts arriving together can't all fit
+        task = asyncio.ensure_future(self._fetch_inline(script_id, document, line, column, index, length))
+        self._inline_tasks.add(task)
+        task.add_done_callback(self._inline_tasks.discard)
+
+    def _inline_not_kept(self, reason: str, document: str, size: Optional[int]) -> None:
+        self.not_kept.add(NotKept(kind="inline", reason=reason, url=document, size=size, page_url=document))
+
+    async def _fetch_inline(self, script_id: str, document: str, line: Optional[int], column: Optional[int],
+                            index: int, length: int) -> None:
+        try:
+            async with self._inline_slots:
+                reply = await self._cdp.send("Debugger.getScriptSource", {"scriptId": script_id})
+            text = reply.get("scriptSource") if isinstance(reply, dict) else None
+        except asyncio.CancelledError:
+            self._inline_bytes -= length
+            self._inline_not_kept("body_unavailable", document, length)
+            raise
+        except Exception:
+            text = None
+        if not isinstance(text, str):
+            self._inline_bytes -= length
+            self._inline_not_kept("body_unavailable", document, length)
+            return
+        body = text.encode("utf-8", "replace")
+        self._inline_bytes += len(body) - length  # the real bytes in place of the claimed length
+        if self._inline_bytes > MAX_INLINE_BYTES:
+            self._inline_bytes -= len(body)
+            self._inline_not_kept("byte_budget", document, len(body))
+            return
+        self.inline.append(InlineScript(page_url=document, source=body, line=line, column=column, index=index))
 
     async def drain(self, timeout: float = 5.0) -> None:
         """Wait (bounded) for source fetches still in flight or queued; call before the context
-        closes. The ones it gives up on are cancelled and counted in ``dropped`` before it returns."""
-        pending = list(self._tasks)
+        closes. The ones it gives up on are cancelled and counted in ``dropped`` before it returns
+        (an inline read given up on is a ``not_kept`` entry instead)."""
+        pending = list(self._tasks) + list(self._inline_tasks)
         if pending:
             _done, still = await asyncio.wait(pending, timeout=timeout)
             for task in still:

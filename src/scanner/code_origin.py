@@ -190,18 +190,36 @@ def served_block_positions(served_html: Optional[bytes]) -> Dict[str, Set[Tuple[
     data = served_html[len(_BOM):] if served_html.startswith(_BOM) else served_html
     blocks = inline_blocks(data, data.lower())
     for decode in _DECODERS:
-        line, column, done = 0, 0, 0
-        for start, end in blocks:
-            chunk = _normalized(decode(data[done:start]))  # ends with ">", so no CRLF is split
-            breaks = chunk.count("\n")
-            if breaks:
-                line += breaks
-                column = _utf16_len(chunk[chunk.rfind("\n") + 1:])
-            else:
-                column += _utf16_len(chunk)
-            done = start
-            digest = hashlib.sha256(_normalized(decode(data[start:end])).encode("utf-8")).hexdigest()
+        for text, line, column in _blocks_read(data, blocks, decode):
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
             out.setdefault(digest, set()).add((line, column))
+    return out
+
+
+def served_inline_blocks(served_html: Optional[bytes]) -> List[Tuple[str, int, int]]:
+    """``(text, line, column)`` of every served inline block in document order, read as UTF-8:
+    the text ``inline_script_texts`` gives and where it starts in ``served_block_positions``'
+    coordinates (the UTF-8 reading only, so one position per block)."""
+    if not served_html:
+        return []
+    data = served_html[len(_BOM):] if served_html.startswith(_BOM) else served_html
+    return _blocks_read(data, inline_blocks(data, data.lower()), _DECODERS[0])
+
+
+def _blocks_read(data: bytes, blocks: List[Tuple[int, int]], decode) -> List[Tuple[str, int, int]]:
+    """Each block's text and its CDP start (0-based line, UTF-16 column) under one decoding."""
+    out = []  # type: List[Tuple[str, int, int]]
+    line, column, done = 0, 0, 0
+    for start, end in blocks:
+        chunk = _normalized(decode(data[done:start]))  # ends with ">", so no CRLF is split
+        breaks = chunk.count("\n")
+        if breaks:
+            line += breaks
+            column = _utf16_len(chunk[chunk.rfind("\n") + 1:])
+        else:
+            column += _utf16_len(chunk)
+        done = start
+        out.append((_normalized(decode(data[start:end])), line, column))
     return out
 
 

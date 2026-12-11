@@ -563,6 +563,9 @@ def local_site():
                                  b"<script>atob('aGVsbG8=')</script></body></html>")
             elif self.path == "/injected":
                 self.wfile.write(b"<html><body>shop<script src='/evil.js'></script></body></html>")
+            elif self.path == "/inline-and-src":  # one inline block, one network script, one runtime stage
+                self.wfile.write(b"<html><body>shop<script>var MANDACARU_TEST_INLINE = 1;"
+                                 b"new Function('return 2')();</script><script src='/evil.js'></script></body></html>")
             elif self.path == "/with-frame":
                 self.wfile.write(b"<html><body>news<iframe src='/ad-frame'></iframe></body></html>")
             elif self.path == "/ad-frame":
@@ -920,6 +923,36 @@ async def test_a_flagged_probe_keeps_its_page_source(local_site, tmp_path):
     assert "navigator.clipboard" in (folder / "rendered.html.txt").read_text()
     listed = {a["rel_path"] for a in result.metadata["artifact_manifest"]["artifacts"]}
     assert {"screenshots/source/rendered.html.txt", "screenshots/source/index.json"} <= listed
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_a_url_probe_keeps_its_inline_script_read_through_the_debugger(local_site, tmp_path):
+    """No served HTML in a probe: the page's own inline script is read with Debugger.getScriptSource.
+    The network script and the runtime stage are kept as their own kinds, the rendered DOM as the
+    document, and no body reaches the result's serialized form."""
+    import hashlib
+
+    base, _ = local_site
+    result = await _local_engine(tmp_path).scan(f"{base}/inline-and-src")
+    captures = result._script_captures
+    page = f"{base}/inline-and-src"
+    inline_text = b"var MANDACARU_TEST_INLINE = 1;new Function('return 2')();"
+    [inline] = [s for s in captures.scripts if s.kind == "inline"]
+    assert inline.body == inline_text and inline.page_url == page
+    assert inline.sha256 == hashlib.sha256(inline_text).hexdigest()
+    assert inline.position == {"line": 0, "column": len("<html><body>shop<script>"), "index": 0}
+    [external] = [s for s in captures.scripts if s.kind == "external"]
+    assert external.url == f"{base}/evil.js" and external.body == b"var MANDACARU_TEST_SKIMMER = 1;"
+    assert external.frame_url == page
+    [runtime] = [s for s in captures.scripts if s.kind == "runtime"]
+    assert b"return 2" in runtime.body and runtime.caller == page
+    [document] = [s for s in captures.scripts if s.kind == "document"]
+    assert b"MANDACARU_TEST_INLINE" in document.body and document.url == page
+    index = json.loads((tmp_path / "local-job" / "screenshots" / "source" / "index.json").read_text())
+    assert document.sha256 == next(f["sha256"] for f in index["files"] if f["kind"] == "rendered")
+    assert captures.not_kept == [] and captures.not_kept_more == 0
+    assert "MANDACARU_TEST_INLINE" not in json.dumps(result.model_dump(mode="json"))
 
 
 @requires_browser

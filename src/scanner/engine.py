@@ -26,6 +26,7 @@ from .card_watch import CARD_SELECTOR, CardWatcher, summarize as summarize_card_
 from .checkout_gate import CheckoutGate
 from .checkout_scripts import script_list
 from .eval_capture import EvalCapture
+from .script_capture import LoadCaptures, build_load_captures
 from .snippets import cut_snippet
 from .yara_scan import YARA_MECHANISM, ScriptCollector, load_rules, scan_buffers, MAX_BUFFER_BYTES, MAX_FRAMES
 from .page_source import is_threat, prune_page_sources, write_page_source
@@ -259,25 +260,33 @@ async def _document_charset(cdp: Any, frame_id: str) -> Optional[str]:
     return value[:40] if isinstance(value, str) else None
 
 
-async def _served_body(resp: Response) -> Optional[bytes]:
-    """The HTML body of a main-frame navigation response, capped; None when it isn't HTML,
-    is too large to pull, or the browser can't give it any more."""
+async def _served_body(resp: Response) -> Tuple[Optional[bytes], Optional[int]]:
+    """The HTML body of a main-frame navigation response, capped, and its length before the cap;
+    (None, None) when it isn't HTML, is too large to pull, or the browser can't give it any more."""
     headers = resp.headers
     raw_type = (headers.get("content-type") or "").split(";")[0].strip().lower()
     if raw_type and not raw_type.startswith(HTML_CONTENT_TYPES):
-        return None
+        return None, None
     try:
         length = int(headers.get("content-length") or 0)
     except ValueError:
         length = 0
     if length > MAX_BUFFER_BYTES * 4:  # don't pull a huge body just to truncate it
-        return None
+        return None, None
     try:
         # Bounded: a document that streams forever never finishes its body.
-        return (await asyncio.wait_for(resp.body(), SERVED_BODY_TIMEOUT_S))[:MAX_BUFFER_BYTES]
+        body = await asyncio.wait_for(resp.body(), SERVED_BODY_TIMEOUT_S)
     except BROWSER_ERRORS as e:
         print(f"[engine] served body unavailable: {str(e)[:200]}")
-        return None
+        return None, None
+    return body[:MAX_BUFFER_BYTES], len(body)
+
+
+def _document_capture(url: str, data: bytes, original: Optional[int] = None) -> Tuple[str, bytes, Optional[int]]:
+    """``(url, body, cut_from)`` of a load's document for script_capture: the body cut at
+    MAX_BUFFER_BYTES, the scanner's limit for one document, and its original length when cut."""
+    original = len(data) if original is None else original
+    return url, data[:MAX_BUFFER_BYTES], (original if original > MAX_BUFFER_BYTES else None)
 
 
 class MandacaruEngine:
@@ -441,6 +450,7 @@ class MandacaruEngine:
         main_status: Optional[int] = None  # site mode: the last main-frame navigation status
         served_resp: Optional[Response] = None  # site mode: the last non-3xx one
         served: Optional[bytes] = None  # its body (capped)
+        served_length: Optional[int] = None  # the body's length before the cap
         tracer: Optional[ScriptTracer] = None
         links: List[str] = []
 
@@ -470,13 +480,31 @@ class MandacaruEngine:
         # The landing's rendered DOM and its frame documents, for YARA and the kept page source.
         content, content_url = "", ""
         frame_docs: List[Tuple[str, str]] = []  # (url, html)
-        evals = EvalCapture()  # kept in every mode (bounded, eval_capture.py)
+        # kept in every mode (bounded, eval_capture.py); a URL probe has no served HTML to cut inline
+        # blocks from, so it reads the document's own inline scripts through the debugger instead
+        evals = EvalCapture(read_inline=not site)
         cards: Optional[CardWatcher] = CardWatcher() if site else None  # card inputs inserted, and by whom
         cards_present = 0
         cards_charset: Optional[str] = None  # how the browser decoded the document (card_watch.summarize)
         # Who reads the typed card number (checkout run only). After behavior's: both wrap
         # addEventListener, and ours must be the outer wrapper (card_read.py).
         reads: Optional[CardReadWatcher] = CardReadWatcher() if driver is not None else None
+
+        def load_captures() -> LoadCaptures:
+            """The full body of every script this load kept, and what it saw but did not keep
+            (script_capture.py), from whatever the load holds when called: it works from a
+            ``finally`` too, after a failure or a cancel part-way. The document is the served HTML
+            in a survey and the rendered DOM in a probe, the same bytes the page source keeps."""
+            page_url = str(served_resp.url) if served_resp is not None else final_url
+            document = None
+            if site:
+                if served is not None:
+                    document = _document_capture(page_url, served, served_length)
+            elif content:
+                document = _document_capture(content_url or page_url, content.encode("utf-8", "replace"))
+            return build_load_captures(page_url, collector=scripts, evals=evals,
+                                       served_html=served if site else None, document=document)
+
         try:
             await behavior.attach(ctx)  # before new_page: hooks must precede every page script
             if cards is not None:
@@ -741,7 +769,7 @@ class MandacaruEngine:
                 except BROWSER_ERRORS as e:
                     print(f"[engine] page.content() failed: {str(e)[:200]}")
             if served_resp is not None:
-                served = await _served_body(served_resp)
+                served, served_length = await _served_body(served_resp)
             if site and content:
                 links = extract_links(content, final_url, limit=2000)
             signals = extract_page_signals(content) if content else {"title": "", "password_inputs": 0, "forms": 0}
@@ -935,6 +963,8 @@ class MandacaruEngine:
             (content_url, content) if content else None, frame_docs)
         if source is not None:
             result.metadata["page_source"] = source
+        # Script bodies on a private attribute: never in metadata, model_dump() or the stored result.
+        result._script_captures = await asyncio.to_thread(load_captures)
 
         # What the page tried to do to the visitor, after the context is gone (no late events).
         result.hops = intercepted + behavior.hops()
