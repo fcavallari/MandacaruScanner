@@ -100,6 +100,27 @@ def test_sweeper_also_fails_a_stuck_script_analysis(db):
     s.close()
 
 
+def test_retention_runs_at_most_once_an_hour_and_folders_go_on_the_first(db, tmp_path, monkeypatch):
+    from mandacaru.src.api import main
+    from mandacaru.src.database import models
+
+    monkeypatch.setattr(main, "_last_retention", None)
+    _engine, Session = db
+    now = datetime.now(timezone.utc)
+    _add_job(Session, "old", "completed", now - timedelta(days=40))
+    stray = tmp_path / "artifacts" / "stray"
+    stray.mkdir(parents=True)
+
+    assert main.run_retention(now) is True
+    s = Session()
+    assert s.query(models.ScanJob).count() == 0
+    assert s.get(models.ExpiredScan, "old") is not None
+    s.close()
+    assert not stray.exists()
+    assert main.run_retention(now + timedelta(minutes=30)) is False
+    assert main.run_retention(now + timedelta(minutes=61)) is True
+
+
 # ---------- worker ----------
 
 class _FakeEngine:

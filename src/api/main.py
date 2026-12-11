@@ -18,7 +18,8 @@ from sqlalchemy.orm import joinedload
 from ..analysis import runs
 from ..database.session import SessionLocal, init_db
 from ..database import models
-from ..scanner.artifacts import task_folder_for
+from ..scanner.artifacts import artifacts_base_dir, task_folder_for
+from . import retention
 from ..scanner.netguard import url_is_allowed
 from ..scanner.profiles import PROFILES
 from ..scanner.site_identity import host_of as _site_host  # how the survey reads the entered host
@@ -137,6 +138,29 @@ def sweep_stale_jobs(now: Optional[datetime] = None) -> int:
         db.close()
 
 
+RETENTION_INTERVAL = timedelta(hours=1)
+# When the retention purge last ran in this process; None until the first run, which also removes
+# artifact folders whose job row is gone.
+_last_retention: Optional[datetime] = None
+
+
+def run_retention(now: Optional[datetime] = None) -> bool:
+    """Run the 30-day purge (``retention.purge``) unless it ran less than an hour ago. True when it ran."""
+    global _last_retention
+    now = now or datetime.now(timezone.utc)
+    if _last_retention is not None and now - _last_retention < RETENTION_INTERVAL:
+        return False
+    first_run = _last_retention is None
+    db = SessionLocal()
+    try:
+        _ensure_db()
+        retention.purge(db, artifacts_base_dir(), now, first_run=first_run)
+    finally:
+        db.close()
+    _last_retention = now
+    return True
+
+
 async def _sweep_loop():
     while True:
         await asyncio.sleep(SWEEP_INTERVAL_SECONDS)
@@ -144,6 +168,10 @@ async def _sweep_loop():
             await run_in_threadpool(sweep_stale_jobs)
         except Exception as exc:  # never let the sweeper die
             print(f"[sweeper] error: {exc}")
+        try:
+            await run_in_threadpool(run_retention)
+        except Exception as exc:
+            print(f"[retention] error: {exc}")
 
 
 @asynccontextmanager
