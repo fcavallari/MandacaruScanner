@@ -311,11 +311,21 @@ The report is grouped by where the code lives: finding blocks (one per page URL 
 - **External scripts.** Every script requested from a host other than the site host, grouped by host, with the pages and profiles that loaded it and whether it is in the page's HTML or added by a script (and by which). Other subdomains of the site's own domain are listed and marked "your domain". It is informational and never changes the verdict. At most 100 hosts and 500 URLs are listed; the rest are counted.
 - **What was checked.** Each page with its loads (profile, state, reason, landing, score, screenshot), clean pages folded into "N other pages clean", the number of YARA rule files, how many scripts and frames were scanned, and how many checks could not run.
 
-The report is stored in the result's `metadata_json` (`site`) with no page or script bodies. Screenshots are under `pages/<n>/<profile>/landing_*.png`, where `<n>` is the page's index in the report (0 is the homepage).
+The report is stored in the result's `metadata_json` (`site`) with no page or script bodies; those are kept apart, in the script store (below). Screenshots are under `pages/<n>/<profile>/landing_*.png`, where `<n>` is the page's index in the report (0 is the homepage).
 
 ### Exposure
 
 The site survey is for internal use. It has no rate limit and no per-site cap. The `site-worker` service runs one worker at concurrency 1, so one site survey runs at a time and the rest wait in the `site` queue; the URL probe's workers (`-Q celery`) do not take that queue. Add a rate limit (per IP and per site) and a cap on concurrent checks before exposing it publicly.
+
+## Reading a scan's scripts (JSDecoder)
+
+Every scan keeps the scripts its pages ran, for 30 days, so a researcher can read them through [JSDecoder](https://github.com/fcavallari/jsdecoder):
+
+- **What is kept.** Each load's document, inline scripts, external script bodies and code the page built at runtime (`eval`, `new Function`, inserted scripts), as the scanner's own limits left them, deduplicated by SHA-256 in Postgres. What a load saw but didn't keep is listed with the reason (too large, past a per-page cap, and so on).
+- **Analysis.** After a scan, the `analysis-worker` runs JSDecoder's static analysis on every new body. A researcher can also ask for an emulated run of one script, which runs it for 2 s inside JSDecoder's sandbox. JSDecoder runs with no network at all (an empty network namespace on an internal Docker network), a scrubbed environment and time and memory limits.
+- **The dashboard.** A scan's **Scripts** tab lists every script, with filters (JSDecoder finding, obfuscation, a recovered host, a scanner finding) and scripts common across many scanned sites folded together. A script's page shows JSDecoder's findings, the hosts it recovered (defanged), the scanner's own findings on it, the decoded layers and the code as plain text, with a raw download. Scanner findings link to the scripts they rest on. **Paste script** takes script text (up to 2 MiB) or one script URL and opens the same page.
+- **What it is not.** JSDecoder's output never changes a scan's score, findings or verdict, and its own risk score is not shown: it is there for a researcher to decide, not to decide for them.
+- **Retention.** Scans older than 30 days (`RETENTION_DAYS`) are deleted with their results, artifacts and kept scripts. A link to a deleted scan says it expired and offers to run it again.
 
 ## API
 
@@ -323,9 +333,14 @@ The site survey is for internal use. It has no rate limit and no per-site cap. T
 |---------------|-------------|
 | `POST /scan` | Body `{"url": "https://…", "profile": "default", "compare_profiles": true}`. A URL with no scheme is probed as `https://`. Returns `201` with `task_id`. `400` for a non-public host, `422` for a scheme other than http(s) or an unknown profile, `503` if the queue is unavailable. |
 | `POST /site-scan` | Body `{"site": "example.com", "checkout": false}`, a bare host or a URL; `"checkout": true` adds the checkout test run (above). Returns `201` with `task_id`. `400` for a non-public host, `422` for input that is empty, not http(s), has credentials in it or has a bad port, `503` if the queue is unavailable. |
-| `GET /tasks?limit=20` | Most recent jobs (newest first, `limit` 1–100), with results where available. Each job has a `kind`: `url` or `site`. |
-| `GET /tasks/{id}/status` | `queued`, `running`, `completed` or `failed`, plus `error`. |
-| `GET /tasks/{id}/results` | Final URL, score, hops, findings and artifact list. `404` until the scan has a result. |
+| `GET /tasks?limit=20&before=` | Most recent jobs (newest first, `limit` 1–100), with results where available; `before` (a job's `created_at`) pages back. Each job has a `kind`: `url`, `site` or `paste`. |
+| `GET /tasks/{id}/status` | `queued`, `running`, `completed` or `failed`, plus `error`. `410` with the expired-scan record for a scan the retention purge deleted. |
+| `GET /tasks/{id}/results` | Final URL, score, hops, findings and artifact list. `404` until the scan has a result; `410` once it expired. |
+| `GET /tasks/{id}/scripts` | The scan's kept scripts with their analysis summaries, the not-kept list and notes. Filters: `finding`, `obfuscation`, `host`, `scanner`, `hide_small_inline`; `sort`. |
+| `GET /scripts/{sha}?job={id}` | One script in a scan's context: occurrences, scanner marks, JSDecoder's report and emulations. |
+| `GET /scripts/{sha}/raw` | The script's bytes as a plain-text attachment. |
+| `POST /scripts/{sha}/emulate`, `POST /scripts/{sha}/analyse` | Ask for an emulated run (`{"referrer": "none" \| "search" \| "page", "job": …}`), or retry a failed analysis. `202`. |
+| `POST /paste` | Body `{"text": "…"}` (up to 2 MiB, else `413`) or `{"url": "https://…"}` (`400` for a non-public host). Returns `201` with `task_id`. |
 | `GET /tasks/{id}/artifacts/{path}` | A stored artifact, e.g. `screenshots/landing_20261104_101500.png`. |
 | `GET /health` | Liveness check. |
 
@@ -342,6 +357,9 @@ The site survey is for internal use. It has no rate limit and no per-site cap. T
 | `STUCK_JOB_TIMEOUT_MINUTES` | `15` | API sweeper |
 | `QUEUED_JOB_TIMEOUT_MINUTES` | `60` | API sweeper |
 | `SWEEP_INTERVAL_SECONDS` | `60` | API sweeper |
+| `RETENTION_DAYS` | `30` | API: scans older than this are deleted with their kept scripts |
+| `JSDECODER_DIR` | `/opt/jsdecoder` | Worker, analysis worker: the JSDecoder checkout (its `BUILD` stamp keys each analysis) |
+| `JSDECODER_REF` | the pinned commit | Image build arg (`deploy.sh` passes it when set): the JSDecoder commit to install |
 | `VITE_API_BASE` | `http://localhost:8000` | Frontend, set at build time (`--build-arg`) |
 | `YARA_RULES_DIR` | unset (YARA off) | Worker; `/app/yara-rules` in compose |
 | `YARA_RULES_HOST_DIR` | `./yara-rules` | Compose only: the host directory mounted read-only at `/app/yara-rules` |
@@ -415,8 +433,10 @@ python3 -m pytest tests/test_engine.py::test_redirect_to_internal_host_is_blocke
 ## Project layout
 
 ```
-src/api/            FastAPI app: endpoints, sweeper
-src/workers/        Celery app, the scan task and the site-scan task
+src/api/            FastAPI app: endpoints, sweeper, scripts and paste API (scripts.py),
+                    retention purge (retention.py)
+src/workers/        Celery app: the scan, site-scan, analysis, emulation and paste-fetch tasks
+src/analysis/       JSDecoder runner (jsdecoder.py) and single-flight analysis rows (runs.py)
 src/scanner/        Playwright engine, browser profiles, static analysis,
                     page-behavior hooks (behavior.py), YARA (yara_scan.py),
                     egress guard (netguard.py), artifact storage;
@@ -442,4 +462,5 @@ Mandacaru opens untrusted URLs in a real browser, so the scanner limits what tha
 - Locally, don't scan untrusted URLs on a laptop that holds real credentials unless `BROWSER_CHANNEL=chrome` points at an up-to-date Chrome; the test suite only touches `127.0.0.1` and `google.com`.
 - CORS is open (`*`) by default and the API has no authentication. Don't expose it publicly as-is.
 - Downloads a page starts are cancelled as soon as they begin; the file is never kept. Everything the page-behavior hooks report is treated as attacker input (known event ids only, strings truncated, at most 100 events), so a page faking events can only raise its own score. The hooks report through a randomly named binding that is removed from `window`, and wrapped functions keep their native `toString()`. A determined page can still detect instrumentation (and headless Chromium in general), so a clean scan is not proof that a URL is benign.
+- Kept scripts are live attacker code. They live only in Postgres (never under `ARTIFACTS_DIR`), are served by the API only as plain-text attachments, and the dashboard shows them, and everything JSDecoder recovers from them, as text, under a Content-Security-Policy (`deploy/Caddyfile`). JSDecoder runs in its own `analysis-worker`, on an internal network with no route out, and each run in an empty network namespace.
 - YARA rule sets can be private: they are mounted read-only into the worker and never copied into the image or the repository (`yara-rules/` is git- and docker-ignored).
