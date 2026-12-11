@@ -1,6 +1,9 @@
 import datetime
 
-from sqlalchemy import Column, String, Float, Boolean, DateTime, ForeignKey, Text
+from sqlalchemy import (
+    BigInteger, Boolean, Column, DateTime, Float, ForeignKey, Integer, LargeBinary, String, Text, func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
 
@@ -18,7 +21,8 @@ class ScanJob(Base):
     id = Column(String, primary_key=True)  # UUID
     target_url = Column(String, nullable=False)
     profile = Column(String, default="default")
-    # "url" (one URL, run_scan_worker) or "site" (a site quick check, run_site_scan_worker).
+    # "url" (one URL, run_scan_worker), "site" (a site quick check, run_site_scan_worker) or
+    # "paste" (pasted text, kept in script_bodies; never in target_url). A plain string, no check.
     # server_default so rows created before the column existed read as "url".
     kind = Column(String, nullable=False, default="url", server_default="url")
     # The host a site survey is about (the report's "site"), so the next checkout run can find the
@@ -26,7 +30,8 @@ class ScanJob(Base):
     site_host = Column(String, nullable=True, index=True)
     status = Column(String, index=True)  # queued, running, completed, failed
     error = Column(Text, nullable=True)  # populated when status == "failed"
-    created_at = Column(DateTime(timezone=True), default=utcnow)
+    # Indexed for the 30-day retention purge, which deletes by age.
+    created_at = Column(DateTime(timezone=True), default=utcnow, index=True)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
     results = relationship("ScanResult", back_populates="job", uselist=False, cascade="all, delete-orphan")
@@ -36,7 +41,8 @@ class ScanResult(Base):
     __tablename__ = "scan_results"
 
     id = Column(String, primary_key=True)
-    job_id = Column(String, ForeignKey("scan_jobs.id"), index=True)
+    # ON DELETE CASCADE (Alembic 0004): deleting a job row deletes its result in the database too.
+    job_id = Column(String, ForeignKey("scan_jobs.id", ondelete="CASCADE"), index=True)
     target_url = Column(String, nullable=False)
     malicious_score = Column(Float, default=0.0)
     final_url = Column(String)
@@ -48,5 +54,111 @@ class ScanResult(Base):
     job = relationship("ScanJob", back_populates="results")
 
 
+# The script store (Alembic 0004). Every column, index and ondelete here must match the migration,
+# since create_all runs beside it.
+
+class ScriptBody(Base):
+    """One kept script body (or pasted text), shared by every occurrence with the same bytes."""
+
+    __tablename__ = "script_bodies"
+
+    sha256 = Column(String, primary_key=True)  # lowercase hex SHA-256 of the bytes as kept
+    body = Column(LargeBinary, nullable=False)  # bytea on Postgres
+    size = Column(Integer, nullable=False)  # len(body)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow,
+                        server_default=func.now())
+    # Touched by every scan that links this body; the purge keeps bodies seen in the last day.
+    last_seen_at = Column(DateTime(timezone=True), nullable=False, default=utcnow,
+                          server_default=func.now())
+
+
+class ScanScript(Base):
+    """One script a scan's load ran (an occurrence of a kept body), or one it saw but did not keep."""
+
+    __tablename__ = "scan_scripts"
+
+    # BIGSERIAL on Postgres; SQLite only autoincrements a column declared INTEGER.
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    job_id = Column(String, ForeignKey("scan_jobs.id", ondelete="CASCADE"), nullable=False,
+                    index=True)
+    # NULL for a not-kept entry. A plain foreign key: deleting a job never deletes bodies, and the
+    # purge deletes a body only once no occurrence refers to it.
+    sha256 = Column(String, ForeignKey("script_bodies.sha256"), nullable=True, index=True)
+    kind = Column(String, nullable=False)  # external, inline, runtime, document
+    url = Column(String, nullable=True)  # the script's URL (external), else the document's
+    # Where an inline block starts in its document: 0-based line and 0-based column in UTF-16
+    # units, the basis of CDP Debugger.scriptParsed's startLine/startColumn. NULL otherwise.
+    start_line = Column(Integer, nullable=True)
+    start_column = Column(Integer, nullable=True)
+    caller = Column(String, nullable=True)  # runtime code: the frame that built it, as reported
+    page_url = Column(String, nullable=True)  # the page the load opened
+    profile = Column(String, nullable=True)  # visitor profile of the load
+    phase = Column(String, nullable=True)  # load or click
+    final_url = Column(String, nullable=True)  # where the load landed
+    # Registrable domain of the job's target; NULL for pastes and off-site landings.
+    site_domain = Column(String, nullable=True, index=True)
+    # Lengths of content that was not kept come from the scanned site, so they get 64 bits.
+    cut_from = Column(BigInteger, nullable=True)  # original length when the kept body was cut
+    not_kept_reason = Column(String, nullable=True)  # NULL when kept
+    size = Column(BigInteger, nullable=True)  # original size, when known
+    scanner_marks = Column(JSONB, nullable=True)  # list of rule names that matched this occurrence
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow,
+                        server_default=func.now())
+
+
+class ScriptAnalysis(Base):
+    """A JSDecoder static analysis of one body under one JSDecoder build."""
+
+    __tablename__ = "script_analyses"
+
+    # ON DELETE CASCADE: decoded code never outlives its body.
+    sha256 = Column(String, ForeignKey("script_bodies.sha256", ondelete="CASCADE"), primary_key=True)
+    build = Column(String, primary_key=True)  # the JSDecoder commit
+    state = Column(String, nullable=False)
+    report = Column(JSONB, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow,
+                        server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow,
+                        server_default=func.now())
+
+
+class ScriptEmulation(Base):
+    """A JSDecoder emulation of one body under one build and one referrer."""
+
+    __tablename__ = "script_emulations"
+
+    sha256 = Column(String, ForeignKey("script_bodies.sha256", ondelete="CASCADE"), primary_key=True)
+    build = Column(String, primary_key=True)
+    referrer = Column(String, primary_key=True)
+    state = Column(String, nullable=False)
+    report = Column(JSONB, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow,
+                        server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow,
+                        server_default=func.now())
+
+
+class ExpiredScan(Base):
+    """What is left of a scan the retention purge deleted, so its link can say it expired and offer a
+    rescan. Nothing the scan found is kept. No foreign key: its job is gone by design."""
+
+    __tablename__ = "expired_scans"
+
+    id = Column(String, primary_key=True)  # the deleted job's id
+    kind = Column(String, nullable=False)
+    target_url = Column(String, nullable=True)  # NULL for a pasted text
+    profile = Column(String, nullable=True)
+    site_host = Column(String, nullable=True)
+    compare = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    checkout = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    created_at = Column(DateTime(timezone=True), nullable=True)  # when the scan ran
+    # Indexed for the cleanup that drops records after a year.
+    expired_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, index=True,
+                        server_default=func.now())
+
+
 # For Alembic
-__all__ = ["Base", "ScanJob", "ScanResult"]
+__all__ = ["Base", "ScanJob", "ScanResult", "ScriptBody", "ScanScript", "ScriptAnalysis",
+           "ScriptEmulation", "ExpiredScan"]
