@@ -157,6 +157,68 @@ services:
     depends_on:
       - api
 
+  # The QR app's proxy (src/proxy/app.py) and its own Redis and Postgres. Off unless the qr
+  # profile is on: `docker compose --profile qr up`. It needs a client key for /v1:
+  #   docker compose exec api python -m mandacaru.src.api.clients rotate qr-proxy --key-only
+  # put in .env as MANDACARU_CLIENT_KEY, then `docker compose --profile qr up -d proxy`.
+  # Play Integrity is not enforced here by default; Google sign-in still needs
+  # QR_GOOGLE_CLIENT_IDS (empty: every app route answers 503).
+  proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BROWSER_CHANNEL: ${BROWSER_CHANNEL:-chrome}
+    command: uvicorn mandacaru.src.proxy.app:app --host 0.0.0.0 --port 8000
+    environment:
+      MANDACARU_API_BASE: http://api:8000
+      MANDACARU_CLIENT_KEY: ${MANDACARU_CLIENT_KEY:-}
+      PROXY_DATABASE_URL: postgresql+psycopg2://qr_proxy:qr-proxy-dev-password@proxy-db:5432/qr_proxy
+      PROXY_REDIS_URL: redis://proxy-redis:6379/0
+      QR_GOOGLE_CLIENT_IDS: ${QR_GOOGLE_CLIENT_IDS:-}
+      QR_PACKAGE_NAME: ${QR_PACKAGE_NAME:-}
+      QR_CERT_DIGESTS: ${QR_CERT_DIGESTS:-}
+      QR_ACCESS_MODE: ${QR_ACCESS_MODE:-allowlist}
+      PLAY_INTEGRITY_ENFORCE: ${PLAY_INTEGRITY_ENFORCE:-false}
+      PLAY_INTEGRITY_CREDENTIALS: ${PLAY_INTEGRITY_CREDENTIALS:-}
+      # Per app user.
+      QR_SCANS_PER_HOUR: ${QR_SCANS_PER_HOUR:-30}
+      QR_SCANS_PER_DAY: ${QR_SCANS_PER_DAY:-200}
+      QR_MAX_IN_FLIGHT: ${QR_MAX_IN_FLIGHT:-2}
+      QR_REQUESTS_PER_MINUTE: ${QR_REQUESTS_PER_MINUTE:-60}
+    ports:
+      - "8100:8000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    init: true
+    depends_on:
+      proxy-db: { condition: service_healthy }
+      proxy-redis: { condition: service_started }
+    profiles: [qr]
+
+  # Rate-limit counters only; nothing worth keeping across restarts.
+  proxy-redis:
+    image: redis:7-alpine
+    profiles: [qr]
+
+  # App users, the access lists and which user owns which scan. Mandacaru's own database
+  # never holds any of it.
+  proxy-db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: qr_proxy
+      POSTGRES_PASSWORD: qr-proxy-dev-password
+      POSTGRES_DB: qr_proxy
+    volumes:
+      - proxy_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qr_proxy -d qr_proxy"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    profiles: [qr]
+
 networks:
   default: {}
   # No route out: whatever joins only this network can talk to the other members (db,
@@ -168,3 +230,4 @@ volumes:
   postgres_data:
   redis_data:
   artifacts_data:
+  proxy_postgres_data:

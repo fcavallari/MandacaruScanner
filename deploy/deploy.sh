@@ -90,6 +90,13 @@ if ! grep -q '^BASIC_AUTH_HASH=' .env; then
   printf "BASIC_AUTH_USER=mandacaru\nBASIC_AUTH_HASH='%s'\n" "$hash" >> .env
   echo "Dashboard login created: ssh in and read /root/mandacaru-dashboard-password"
 fi
+# The QR proxy's own Postgres password, generated once like POSTGRES_PASSWORD.
+if ! grep -q '^PROXY_DB_PASSWORD=' .env; then
+  printf 'PROXY_DB_PASSWORD=%s\n' "$(openssl rand -hex 24)" >> .env
+fi
+# Where the Play Integrity service account's key goes (deploy/README.md, "QR proxy"). The
+# proxy runs as uid 1001 and mounts this folder read-only.
+install -d -m 700 -o 1001 -g 1001 /root/mandacaru-proxy-secrets
 dc="docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml"
 # JSDECODER_REF=<full commit> builds another JSDecoder commit than the Dockerfile's pin.
 build_args=""
@@ -109,6 +116,18 @@ if ! $dc up -d --remove-orphans --wait --wait-timeout 180; then
   $dc ps
   echo "The stack did not come up healthy. Logs: $dc logs --tail 100 api" >&2
   exit 1
+fi
+# The QR proxy's client key for /v1: made once, kept only in .env (and as a hash in the
+# database). To replace it: delete the MANDACARU_CLIENT_KEY line and deploy again, which
+# rotates the key, so the old one stops working.
+if ! grep -q '^MANDACARU_CLIENT_KEY=' .env; then
+  key="$($dc exec -T api python -m mandacaru.src.api.clients rotate qr-proxy --key-only | tr -d '\r\n' || true)"
+  case "$key" in
+    mk_*) printf 'MANDACARU_CLIENT_KEY=%s\n' "$key" >> .env
+          $dc up -d proxy
+          echo "== QR proxy: client key created" ;;
+    *) echo "Couldn't create the QR proxy's client key; it answers 503 until it has one." >&2 ;;
+  esac
 fi
 # The Caddyfile is bind-mounted as a single file. rsync replaces a changed file (new
 # inode), so the running Caddy keeps reading the old one, and `up` doesn't recreate it
