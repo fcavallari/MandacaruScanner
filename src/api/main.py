@@ -295,7 +295,8 @@ def list_recent_tasks(limit: int = Query(20, ge=1, le=100), before: Optional[dat
     ``created_at`` from the previous page) pages back through the retention window."""
     db = SessionLocal()
     try:
-        query = db.query(models.ScanJob).options(joinedload(models.ScanJob.results))  # one query
+        query = db.query(models.ScanJob).options(joinedload(models.ScanJob.results),
+                                                 joinedload(models.ScanJob.client))  # one query
         if before is not None:
             if before.tzinfo is None:
                 before = before.replace(tzinfo=timezone.utc)
@@ -309,6 +310,8 @@ def list_recent_tasks(limit: int = Query(20, ge=1, le=100), before: Optional[dat
                 "target_url": job.target_url,
                 "profile": job.profile,
                 "kind": job.kind or "url",
+                # The API client that started the probe; None for dashboard jobs.
+                "client": job.client.name if job.client is not None else None,
                 "error": job.error,
                 "created_at": str(job.created_at) if job.created_at else None,
             }

@@ -1100,6 +1100,37 @@ def test_task_list_is_one_query_and_matches_results_shape(client, db):
     assert detail["findings"] == ["f1"]
 
 
+def test_task_list_names_the_client(client, db):
+    from mandacaru.src.database import models
+
+    engine, Session = db
+    now = datetime.now(timezone.utc)
+    s = Session()
+    s.add(models.ApiClient(id="c1", name="qr-proxy", key_prefix="abcd1234", key_hash="0" * 64))
+    s.add(models.ScanJob(id="from-client", target_url="https://a.example/", status="completed",
+                         created_at=now, updated_at=now, client_id="c1"))
+    s.add(models.ScanJob(id="from-dashboard", target_url="https://b.example/", status="completed",
+                         created_at=now - timedelta(minutes=1), updated_at=now))
+    s.commit()
+    s.close()
+
+    selects = []
+
+    def count(_conn, _cursor, statement, *_args):
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        listed = client.get("/tasks").json()["tasks"]
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+
+    assert [(t["task_id"], t["client"]) for t in listed] == [("from-client", "qr-proxy"),
+                                                             ("from-dashboard", None)]
+    assert len(selects) == 1
+
+
 # ---------- site quick check ----------
 
 def test_site_scan_dispatches_and_lists_kind(client, monkeypatch):
