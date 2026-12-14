@@ -286,3 +286,112 @@ def test_a_scan_deleted_by_retention_is_404(api, db, keys, tmp_path):
         resp = api.get(path, headers=_auth(keys["alpha"]))
         assert resp.status_code == 404
         assert resp.json() == {"detail": "not_found"}
+
+
+# ---------- reuse ----------
+
+COMPARED = {"hops": [], "scoring_findings": ["f1"], "variants": [{"profile": "mobile-android"}, {"profile": "default"}],
+            "page_read": True}
+
+
+def _seed(Session, job_id, url, minutes_old=10, profile="mobile-android", status="completed", score=0.5,
+          metadata=None, client_id=None):
+    """A job someone else started (the dashboard unless client_id), with a result when completed."""
+    from mandacaru.src.database import models
+
+    created = datetime.now(timezone.utc) - timedelta(minutes=minutes_old)
+    with Session() as s:
+        s.add(models.ScanJob(id=job_id, target_url=url, profile=profile, kind="url", status=status,
+                             client_id=client_id, created_at=created, updated_at=created))
+        s.flush()
+        if status == "completed":
+            s.add(models.ScanResult(id=f"res_{job_id}", job_id=job_id, target_url=url,
+                                    final_url="https://landing.example/", malicious_score=score,
+                                    metadata_json=metadata if metadata is not None else COMPARED,
+                                    created_at=created))
+        s.commit()
+
+
+def _links(Session, job_id):
+    from mandacaru.src.database import models
+
+    with Session() as s:
+        rows = s.query(models.ClientScan).filter_by(job_id=job_id).all()
+        return {row.client_id: row.reused for row in rows}
+
+
+def test_a_recent_compared_result_is_reused_without_a_new_probe(api, db, keys, sent):
+    _engine, Session = db
+    _seed(Session, "dash", "http://8.8.8.8/", minutes_old=10, score=0.5)
+
+    resp = _submit(api, keys["alpha"])
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["scan_id"] == "dash"
+    assert body["status"] == "completed"
+    assert body["result"]["verdict"] == "suspicious"
+    assert body["result"]["reused"] is True
+    assert sent == []
+
+    read = api.get("/v1/scans/dash", headers=_auth(keys["alpha"]))
+    assert read.status_code == 200
+    assert read.json()["result"]["reused"] is True
+    assert _links(Session, "dash") == {_client_id(Session, "alpha"): True}
+    assert api.get("/v1/scans/dash", headers=_auth(keys["beta"])).status_code == 404
+
+
+def test_reuse_skips_old_unknown_uncompared_and_other_profile_results(api, db, keys, sent):
+    _engine, Session = db
+    seeded = {
+        "old": "http://8.8.8.1/",
+        "unread": "http://8.8.8.2/",
+        "uncompared": "http://8.8.8.3/",
+        "desktop": "http://8.8.8.4/",
+    }
+    _seed(Session, "old", seeded["old"], minutes_old=31)
+    _seed(Session, "unread", seeded["unread"], score=0.1, metadata={**COMPARED, "page_read": False})
+    _seed(Session, "uncompared", seeded["uncompared"], metadata={**COMPARED, "variants": []})
+    _seed(Session, "desktop", seeded["desktop"], profile="default")
+
+    for count, (job_id, url) in enumerate(seeded.items(), start=1):
+        resp = _submit(api, keys["alpha"], url=url)
+        assert resp.status_code == 202, job_id
+        assert resp.json()["scan_id"] != job_id
+        assert len(sent) == count
+        assert sent[-1][1] == url
+
+
+def test_fresh_true_always_queues(api, db, keys, sent):
+    _engine, Session = db
+    _seed(Session, "dash", "http://8.8.8.8/", minutes_old=5)
+
+    first = _submit(api, keys["alpha"], fresh=True)
+    assert first.status_code == 202
+    assert first.json()["scan_id"] != "dash"
+    second = _submit(api, keys["alpha"], fresh=True)  # the first is still queued
+    assert second.status_code == 202
+    assert second.json()["scan_id"] not in ("dash", first.json()["scan_id"])
+    assert len(sent) == 2
+
+
+def test_a_second_submit_attaches_to_the_queued_probe(api, db, keys, sent):
+    from mandacaru.src.database import models
+
+    _engine, Session = db
+    first = _submit(api, keys["alpha"]).json()
+    scan_id = first["scan_id"]
+    again = _submit(api, keys["alpha"])
+    assert again.status_code == 202
+    assert again.json() == {"scan_id": scan_id, "status": "queued", "poll_after_seconds": 5}
+    assert len(sent) == 1
+    assert _links(Session, scan_id) == {_client_id(Session, "alpha"): False}  # one row, as first made
+
+    with Session() as s:
+        s.get(models.ScanJob, scan_id).status = "running"
+        s.commit()
+    other = _submit(api, keys["beta"])
+    assert other.status_code == 202
+    assert other.json() == {"scan_id": scan_id, "status": "running", "poll_after_seconds": 5}
+    assert len(sent) == 1
+    assert _links(Session, scan_id) == {_client_id(Session, "alpha"): False, _client_id(Session, "beta"): True}
+    assert api.get(f"/v1/scans/{scan_id}", headers=_auth(keys["beta"])).json()["status"] == "running"
