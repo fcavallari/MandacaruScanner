@@ -127,7 +127,7 @@ Until the settings below are in the droplet's `.env`, every app route answers `5
 
    `block` shuts an account out in any mode; `remove` and `unblock` undo.
 
-**At public launch:** set `QR_ACCESS_MODE=open` (anyone signed in who isn't blocked), and raise the limits that the launch traffic needs: per user `QR_SCANS_PER_HOUR` (30), `QR_SCANS_PER_DAY` (200), `QR_MAX_IN_FLIGHT` (2), `QR_REQUESTS_PER_MINUTE` (60) in `.env`; and the proxy's own client limits in Mandacaru with `$dc exec api python -m mandacaru.src.api.clients set-limits qr-proxy ...`. Two scan workers run one probe each; more users need more workers before higher limits help.
+**At public launch:** set `QR_ACCESS_MODE=open` (anyone signed in who isn't blocked), and raise the limits that the launch traffic needs: per user `QR_SCANS_PER_HOUR` (30), `QR_SCANS_PER_DAY` (200), `QR_MAX_IN_FLIGHT` (2), `QR_REQUESTS_PER_MINUTE` (60) in `.env`; and the proxy's own client limits in Mandacaru with `$dc exec api python -m mandacaru.src.api.clients set-limits qr-proxy ...`. Two scan workers run one probe each; more users need more workers before higher limits help. A safe result isn't reused, so every scan of a clean QR code is a probe of its own (`REUSE_SAFE_WINDOW_MINUTES` in the api's environment trades some of that back; see `docs/api-v1.md`, Reuse).
 
 Other scanners get their own key: `$dc exec api python -m mandacaru.src.api.clients create <name>`, which prints it once.
 

@@ -39,7 +39,7 @@ On the droplet, run them in the api container: `$dc exec api python -m mandacaru
 - **Recent result reused:** `200 {"scan_id": "…", "status": "completed", "result": {…}}`
 - **Same URL already being probed:** `202 {"scan_id": "<that probe>", "status": "queued"|"running", "poll_after_seconds": 5}`
 
-Reuse: a completed, compared `mobile-android` probe of the same URL from the last 30 minutes (`REUSE_WINDOW_MINUTES`), whoever started it, answers at once unless its verdict is `unknown`. Otherwise a queued or running probe of the URL is shared. `"fresh": true` skips both and always starts a probe.
+Reuse: a completed, compared `mobile-android` probe of the same URL from the last 30 minutes (`REUSE_WINDOW_MINUTES`), whoever started it, answers at once when its verdict is `suspicious` or `malicious`. A `safe` result is not reused: anyone can probe a link while it is harmless and then switch it, so each request for a URL last found safe gets a probe of its own. `REUSE_SAFE_WINDOW_MINUTES` (default 0) allows reusing a safe result for that many minutes after its page was read. An `unknown` result is never reused. Otherwise a queued or running probe of the URL is shared. `"fresh": true` skips both and always starts a probe.
 
 ### `GET /v1/scans/{scan_id}`
 
@@ -98,13 +98,13 @@ The full probe report, the same shape as the dashboard's `/api/tasks/{id}/result
 | `max_in_flight` | 5 | the client's own queued and running probes |
 | `probes_per_hour` | 200 | probes the client started in the last hour |
 
-A reused result or a shared probe costs a submission, not a probe. Per-client overrides come from `set-limits`, defaults from `V1_<NAME>` in the API's environment, else the table.
+A reused result or a shared probe costs a submission, not a probe. A repeat of a URL last found safe is a new probe and counts against `max_in_flight` and `probes_per_hour`. Per-client overrides come from `set-limits`, defaults from `V1_<NAME>` in the API's environment, else the table.
 
 Over a limit: `429` with a `Retry-After` header and `{"detail": "rate_limited", "limit": "<name>", "retry_after": <seconds>}`.
 
 `503` bodies, each with `Retry-After`:
 
-- `{"detail": "busy", "retry_after": 60}`: more than 20 URL probes are waiting (`MAX_QUEUE_DEPTH_FOR_CLIENTS`); reused results are still served. Also when this client's other submits held its submit lock for over 5 seconds: a client's submits are checked and recorded one at a time, so simultaneous ones can't go past `max_in_flight` or `probes_per_hour`.
+- `{"detail": "busy", "retry_after": 60}`: more than 20 URL probes are waiting (`MAX_QUEUE_DEPTH_FOR_CLIENTS`); reused results (see Reuse) are still served, but a URL last found safe needs a probe and gets `busy` too. Also when this client's other submits held its submit lock for over 5 seconds: a client's submits are checked and recorded one at a time, so simultaneous ones can't go past `max_in_flight` or `probes_per_hour`.
 - `{"detail": "limits_unavailable"}`: Redis can't be reached; nothing is let through unlimited.
 - `{"detail": "queue_unavailable"}`: the probe couldn't be queued.
 

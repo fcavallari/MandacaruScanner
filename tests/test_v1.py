@@ -323,11 +323,14 @@ COMPARED = {"hops": [], "scoring_findings": ["f1"], "variants": [{"profile": "mo
 
 
 def _seed(Session, job_id, url, minutes_old=10, profile="mobile-android", status="completed", score=0.5,
-          metadata=None, client_id=None):
-    """A job someone else started (the dashboard unless client_id), with a result when completed."""
+          metadata=None, client_id=None, read_minutes_old=None):
+    """A job someone else started (the dashboard unless client_id), with a result when completed.
+    ``read_minutes_old`` dates the result (when the page was read) apart from the job."""
     from mandacaru.src.database import models
 
     created = datetime.now(timezone.utc) - timedelta(minutes=minutes_old)
+    read = (created if read_minutes_old is None
+            else datetime.now(timezone.utc) - timedelta(minutes=read_minutes_old))
     with Session() as s:
         s.add(models.ScanJob(id=job_id, target_url=url, profile=profile, kind="url", status=status,
                              client_id=client_id, created_at=created, updated_at=created))
@@ -336,7 +339,7 @@ def _seed(Session, job_id, url, minutes_old=10, profile="mobile-android", status
             s.add(models.ScanResult(id=f"res_{job_id}", job_id=job_id, target_url=url,
                                     final_url="https://landing.example/", malicious_score=score,
                                     metadata_json=metadata if metadata is not None else COMPARED,
-                                    created_at=created))
+                                    created_at=read))
         s.commit()
 
 
@@ -387,6 +390,62 @@ def test_reuse_skips_old_unknown_uncompared_and_other_profile_results(api, db, k
         assert resp.json()["scan_id"] != job_id
         assert len(sent) == count
         assert sent[-1][1] == url
+
+
+def test_a_safe_result_is_not_reused_by_default(api, db, keys, sent):
+    # Someone probes their own link while it is harmless, then switches it: a reused "safe" would
+    # answer everyone else with the old page. A bad verdict can't be seeded that way.
+    _engine, Session = db
+    _seed(Session, "clean", "http://8.8.8.8/", minutes_old=1, score=0.0)
+    _seed(Session, "bad", "http://8.8.8.9/", minutes_old=29, score=0.9)
+
+    clean = _submit(api, keys["alpha"])
+    assert clean.status_code == 202
+    assert clean.json()["scan_id"] != "clean"
+    assert len(sent) == 1
+
+    bad = _submit(api, keys["alpha"], url="http://8.8.8.9/")
+    assert bad.status_code == 200
+    assert bad.json()["scan_id"] == "bad"
+    assert bad.json()["result"]["verdict"] == "malicious"
+    assert bad.json()["result"]["reused"] is True
+    assert len(sent) == 1
+
+
+def test_a_safe_window_counts_from_when_the_page_was_read(api, db, keys, sent, monkeypatch):
+    from mandacaru.src.api import v1
+
+    monkeypatch.setattr(v1, "SAFE_REUSE_WINDOW", timedelta(minutes=2))
+    _engine, Session = db
+    # Queued for 10 minutes, read a minute ago: young enough.
+    _seed(Session, "fresh-read", "http://8.8.8.1/", minutes_old=10, read_minutes_old=1, score=0.0)
+    # Read 3 minutes ago: too old for a safe answer, though inside the 30-minute window.
+    _seed(Session, "stale-read", "http://8.8.8.2/", minutes_old=4, read_minutes_old=3, score=0.0)
+
+    young = _submit(api, keys["alpha"], url="http://8.8.8.1/")
+    assert young.status_code == 200
+    assert young.json()["scan_id"] == "fresh-read"
+    assert young.json()["result"]["verdict"] == "safe"
+    stale = _submit(api, keys["alpha"], url="http://8.8.8.2/")
+    assert stale.status_code == 202
+    assert stale.json()["scan_id"] != "stale-read"
+    assert len(sent) == 1
+
+
+def test_a_safe_result_never_hides_an_older_bad_one_or_a_probe_in_flight(api, db, keys, sent):
+    _engine, Session = db
+    _seed(Session, "bad", "http://8.8.8.1/", minutes_old=20, score=0.9)
+    _seed(Session, "clean", "http://8.8.8.1/", minutes_old=2, score=0.0)
+    resp = _submit(api, keys["alpha"], url="http://8.8.8.1/")
+    assert resp.status_code == 200
+    assert resp.json()["scan_id"] == "bad"
+
+    _seed(Session, "clean2", "http://8.8.8.2/", minutes_old=2, score=0.0)
+    _seed(Session, "running", "http://8.8.8.2/", minutes_old=1, status="running")
+    resp = _submit(api, keys["alpha"], url="http://8.8.8.2/")
+    assert resp.status_code == 202
+    assert resp.json()["scan_id"] == "running"
+    assert sent == []
 
 
 def test_fresh_true_always_queues(api, db, keys, sent):
@@ -560,6 +619,11 @@ def test_queue_guard_answers_503_but_still_serves_reuse(api, db, keys, sent):
 
     assert _submit(api, keys["alpha"], url="http://9.9.9.9/").status_code == 200
     assert _submit(api, keys["beta"], url=_url(1)).status_code == 202  # attached to a queued probe
+    assert len(sent) == 2
+
+    # A safe result isn't reused, so a repeat of a clean URL needs a probe, and waits too.
+    _seed(Session, "clean", "http://9.9.9.8/", minutes_old=5, score=0.0)
+    assert _submit(api, keys["alpha"], url="http://9.9.9.8/").status_code == 503
     assert len(sent) == 2
 
 
