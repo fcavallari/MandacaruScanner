@@ -216,6 +216,23 @@ def test_a_job_still_running_after_30_days_is_deleted_too(Session, artifacts):
         assert s.query(models.ScanJob).count() == 0
 
 
+def test_purging_a_job_deletes_its_client_scans(Session, artifacts):
+    from mandacaru.src.database import models
+
+    with Session() as s:
+        s.add(models.ApiClient(id="client-1", name="qr-proxy", key_prefix="0a1b2c3d", key_hash="f" * 64))
+        _job(s, "old", 35)
+        s.flush()
+        s.add(models.ClientScan(client_id="client-1", job_id="old"))
+        s.commit()
+
+    assert _purge(Session, artifacts) == 1
+
+    with Session() as s:
+        assert s.query(models.ClientScan).count() == 0
+        assert [c.name for c in s.query(models.ApiClient)] == ["qr-proxy"]
+
+
 def test_the_purge_works_in_batches(Session, artifacts, monkeypatch):
     from mandacaru.src.api import retention
     from mandacaru.src.database import models

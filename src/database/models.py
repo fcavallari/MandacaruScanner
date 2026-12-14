@@ -1,8 +1,8 @@
 import datetime
 
 from sqlalchemy import (
-    BigInteger, Boolean, Column, DateTime, Float, ForeignKey, Integer, LargeBinary, String, Text, func,
-    text,
+    BigInteger, Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, String, Text,
+    UniqueConstraint, func, text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import deferred, relationship
@@ -34,11 +34,19 @@ class ScanJob(Base):
     # the job's loads by the script sink (Alembic 0004), so the Scripts tab can say some are missing.
     # NULL when none overflowed, and reset when a re-delivered run forgets the earlier run's scripts.
     scripts_not_kept_more = Column(Integer, nullable=True)
+    # The API client whose request started this probe (Alembic 0005); NULL for dashboard jobs.
+    # ON DELETE SET NULL: deleting a client keeps the scans it started.
+    client_id = Column(String, ForeignKey("api_clients.id", ondelete="SET NULL"), nullable=True,
+                       index=True)
     # Indexed for the 30-day retention purge, which deletes by age.
     created_at = Column(DateTime(timezone=True), default=utcnow, index=True)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
     results = relationship("ScanResult", back_populates="job", uselist=False, cascade="all, delete-orphan")
+    client = relationship("ApiClient")
+
+    # A client's request reuses a recent result for the same URL and profile (Alembic 0005).
+    __table_args__ = (Index("ix_scan_jobs_reuse", "target_url", "profile", "created_at"),)
 
 
 class ScanResult(Base):
@@ -169,6 +177,49 @@ class ExpiredScan(Base):
                         server_default=func.now())
 
 
+# Client API keys and per-client scan visibility (Alembic 0005). Every column, index, constraint and
+# ondelete here must match the migration, since create_all runs beside it.
+
+class ApiClient(Base):
+    """A program allowed to call the client API. Only the SHA-256 of its key is kept."""
+
+    __tablename__ = "api_clients"
+
+    id = Column(String, primary_key=True)  # UUID
+    name = Column(String, unique=True, nullable=False)
+    # The key's 8-character public part, to find the row (and to name the key in logs).
+    key_prefix = Column(String, unique=True, nullable=False)
+    key_hash = Column(String, nullable=False)  # lowercase hex SHA-256 of the whole key
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow,
+                        server_default=func.now())
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    # Per-client limit overrides; NULL means the default.
+    max_in_flight = Column(Integer, nullable=True)
+    probes_per_hour = Column(Integer, nullable=True)
+    submits_per_minute = Column(Integer, nullable=True)
+    reads_per_minute = Column(Integer, nullable=True)
+
+
+class ClientScan(Base):
+    """A job a client asked for. A client can read a job only through a row of its own."""
+
+    __tablename__ = "client_scans"
+
+    # BIGSERIAL on Postgres; SQLite only autoincrements a column declared INTEGER.
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    client_id = Column(String, ForeignKey("api_clients.id", ondelete="CASCADE"), nullable=False,
+                       index=True)
+    # ON DELETE CASCADE: the retention purge deletes jobs without the ORM.
+    job_id = Column(String, ForeignKey("scan_jobs.id", ondelete="CASCADE"), nullable=False,
+                    index=True)
+    requested_at = Column(DateTime(timezone=True), nullable=False, default=utcnow,
+                          server_default=func.now())
+    # True when the request was answered with an existing job instead of a new probe.
+    reused = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+
+    __table_args__ = (UniqueConstraint("client_id", "job_id"),)
+
+
 # For Alembic
 __all__ = ["Base", "ScanJob", "ScanResult", "ScriptBody", "ScanScript", "ScriptAnalysis",
-           "ScriptEmulation", "ExpiredScan"]
+           "ScriptEmulation", "ExpiredScan", "ApiClient", "ClientScan"]
