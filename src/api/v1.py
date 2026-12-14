@@ -15,8 +15,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, text
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import joinedload
 
 from ..database import models
@@ -262,9 +262,29 @@ def _check_work_limits(db, client: models.ApiClient, now: datetime) -> None:
         raise Refused(503, {"detail": "busy", "retry_after": BUSY_RETRY_S}, BUSY_RETRY_S)
 
 
+# Advisory lock namespace for a client's submits ("mkv1" in ASCII); another use picks its own.
+SUBMIT_LOCK_NS = 0x6D6B7631
+
+
+def _lock_client(db, client_id: str) -> None:
+    """Hold this client's submit lock until the transaction ends (the insert's commit, or the
+    rollback of a refusal), so simultaneous submits count and insert one at a time instead of
+    all passing the same count. Postgres only; waits at most 5 s (``lock_timeout``). Two
+    clients whose IDs hash alike just share a lock."""
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    db.execute(text("SET LOCAL lock_timeout = '5s'"))
+    db.execute(text("SELECT pg_advisory_xact_lock(:ns, hashtext(:client_id))"),
+               {"ns": SUBMIT_LOCK_NS, "client_id": client_id})
+
+
 def _submit(client: models.ApiClient, req: V1ScanRequest) -> JSONResponse:
     db = db_session.SessionLocal()
     try:
+        try:
+            _lock_client(db, client.id)
+        except OperationalError:  # lock_timeout: this client's other submits are holding it
+            raise Refused(503, {"detail": "busy", "retry_after": BUSY_RETRY_S}, BUSY_RETRY_S)
         now = utcnow()
         if not req.fresh:
             found = find_reusable(db, req.url, now)
