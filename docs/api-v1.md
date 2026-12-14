@@ -79,7 +79,7 @@ A scan ID the client didn't request, including one that exists, and a scan the 3
 
 ### `GET /v1/scans/{scan_id}/report`
 
-The full probe report, the same shape as the dashboard's `/api/tasks/{id}/results` (hops, findings, variants, YARA matches). `409 {"detail": "not_finished"}` while it runs, `409 {"detail": "no_report"}` for a probe that failed before it wrote a result. Artifact paths in it point at the dashboard's API, which needs the dashboard password.
+The full probe report, the same shape as the dashboard's `/api/tasks/{id}/results` (hops, findings, variants, YARA matches), except that `raw_error` is always null, the report's and each variant's: the engine's error may quote the page. `409 {"detail": "not_finished"}` while it runs, `409 {"detail": "no_report"}` for a probe that failed before it wrote a result. Artifact paths in it point at the dashboard's API, which needs the dashboard password.
 
 ### `GET /v1/usage`
 

@@ -275,6 +275,27 @@ def test_report_is_409_until_finished_then_the_full_result(api, db, keys):
     assert report["cloaking"] == {"x": 1}
 
 
+def test_report_never_carries_the_engine_error(api, db, keys):
+    # The engine's error (job-level and per visitor) may quote the page: /v1 reads never send it.
+    _engine, Session = db
+    scan_id = _submit(api, keys["alpha"]).json()["scan_id"]
+    _finish(Session, scan_id, 0.1, metadata={
+        "hops": [], "scoring_findings": [], "page_read": True,
+        "raw_error": "net::ERR_FAILED <script>attacker</script>",
+        "variants": [{"profile": "mobile-android", "score": 0.1, "raw_error": None},
+                     {"profile": "googlebot", "score": 0.0, "raw_error": "Timeout at <attacker text>"}]})
+    report = api.get(f"/v1/scans/{scan_id}/report", headers=_auth(keys["alpha"])).json()
+    assert report["raw_error"] is None
+    assert [v["raw_error"] for v in report["variants"]] == [None, None]
+    assert [v["profile"] for v in report["variants"]] == ["mobile-android", "googlebot"]
+    assert "attacker" not in str(report)
+
+    # The dashboard's own read keeps it: blanking is /v1's, not the stored row's.
+    from mandacaru.src.database import models
+    with Session() as s:
+        assert s.get(models.ScanJob, scan_id).results.metadata_json["raw_error"].startswith("net::")
+
+
 def test_a_scan_deleted_by_retention_is_404(api, db, keys, tmp_path):
     from mandacaru.src.api import retention
     from mandacaru.src.database import models

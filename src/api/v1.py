@@ -328,6 +328,15 @@ def get_scan(scan_id: str, client: models.ApiClient = Depends(charge_read)):
         db.close()
 
 
+def _without_engine_errors(report: dict) -> dict:
+    """The dashboard's result shape with the engine's errors set to None, the job's and each
+    visitor profile's: they may quote the page. Copies, so the stored row is left as it is."""
+    report = dict(report, raw_error=None)
+    report["variants"] = [dict(v, raw_error=None) if isinstance(v, dict) else v
+                          for v in report.get("variants") or []]
+    return report
+
+
 @router.get("/scans/{scan_id}/report")
 def get_report(scan_id: str, client: models.ApiClient = Depends(charge_read)):
     db = db_session.SessionLocal()
@@ -337,7 +346,7 @@ def get_report(scan_id: str, client: models.ApiClient = Depends(charge_read)):
             raise HTTPException(status_code=409, detail="not_finished")
         if job.results is None:  # failed before a result was written
             raise HTTPException(status_code=409, detail="no_report")
-        return serialize_result(job.results)
+        return _without_engine_errors(serialize_result(job.results))
     finally:
         db.close()
 
