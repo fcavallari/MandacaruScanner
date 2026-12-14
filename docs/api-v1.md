@@ -145,7 +145,7 @@ The app only ever gets the codes below; nothing of `/v1`'s own error text is pas
 
 `503` with `Retry-After`:
 
-- `sign_in_unavailable`, `integrity_unavailable`, `limits_unavailable` (the proxy's own Redis) and `not_configured`: the proxy itself can't serve the request.
+- `sign_in_unavailable`, `integrity_unavailable`, `limits_unavailable` (the proxy's own Redis), `database_unavailable` (the proxy's own Postgres) and `not_configured`: the proxy itself can't serve the request. A `database_unavailable` on `POST /qr/scans` can come after the probe was started; sending the same URL again attaches to that probe.
 - `{"detail": "busy", "retry_after": n}`: Mandacaru's probe queue is full.
 - `upstream_unavailable`: Mandacaru can't be reached or can't take the probe (its own Redis, its queue or its key check failed).
 
