@@ -3,7 +3,15 @@
 A challenge page is the CDN's, not the site's: its content must not be read as a clean
 pass. Plain substring checks over capped, lower-cased input (the page is attacker-controlled).
 """
-from typing import Optional
+from typing import Any, Optional
+
+
+def refused_status(status: Any) -> bool:
+    """The main document's status says the server turned the visitor away or failed: 401, 403,
+    407, 418, 429, 451 or any 5xx. Not 404 or 410, which are the site's own answer."""
+    return (isinstance(status, int) and not isinstance(status, bool)
+            and (status in (401, 403, 407, 418, 429, 451) or 500 <= status <= 599))
+
 
 TITLE_MARKERS = ("just a moment...", "attention required! | cloudflare")
 HTML_MARKERS = ("cf-chl", "cf_chl_opt", "ddos-guard", "/_incapsula_resource")

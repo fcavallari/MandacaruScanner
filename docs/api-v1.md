@@ -71,7 +71,7 @@ Reuse: a completed, compared `mobile-android` probe of the same URL from the las
 ```
 
 - `malicious` at score 0.75 or more, `suspicious` at 0.4 or more (the dashboard's thresholds), otherwise `safe`.
-- `unknown` when the probe failed, or when the phone visit never read a page (an unreachable host, Chrome's error page, a non-HTML landing) and nothing scored 0.4 or more. A score of 0 on a page nobody looked at is not "safe". A suspicious or worse score stands even when the page wasn't read, because other visitor profiles and the redirects before a dead landing are still evidence.
+- `unknown` when the probe failed, or when the phone visit never read a page (an unreachable host, Chrome's error page, a non-HTML landing, a CDN's bot check, or a landing answered with 401, 403, 407, 418, 429, 451 or any 5xx) and nothing scored 0.4 or more. A score of 0 on a page nobody looked at is not "safe". A suspicious or worse score stands even when the page wasn't read, because other visitor profiles and the redirects before a dead landing are still evidence.
 - `reused` is true when this client didn't start the probe.
 - A failed probe has `"error": "The scan could not be completed."` and a result with verdict `unknown` and empty fields. The engine's own error is never sent: it may hold attacker text.
 

@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from .models import ScanResult
-from .challenge import VENDORS
+from .challenge import VENDORS, refused_status
 from .profiles import PROFILES
 from .script_trace import MAX_URL_CHARS  # 300, the external-scripts rule
 from .checkout_scripts import compare, order
@@ -82,13 +82,6 @@ def _hostname(url: Any) -> str:
         return (urlsplit(url).hostname or "") if isinstance(url, str) else ""
     except ValueError:
         return ""
-
-
-def refused_status(status: Any) -> bool:
-    """The main document's status says the server turned the visitor away or failed: 401, 403,
-    407, 418, 429, 451 or any 5xx. Not 404 or 410, which are the site's own answer."""
-    return (isinstance(status, int) and not isinstance(status, bool)
-            and (status in (401, 403, 407, 418, 429, 451) or 500 <= status <= 599))
 
 
 def classify_load(result: Optional[ScanResult], error: Optional[str],
