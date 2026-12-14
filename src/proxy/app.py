@@ -163,9 +163,12 @@ def _bearer(authorization: Optional[str]) -> str:
 
 
 def _touch_and_check(make_session: sessionmaker, mode: str, sub: str, email: Optional[str]) -> bool:
+    # Access first: someone the proxy refuses leaves no user row (sub, email) behind.
     with make_session.begin() as db:
+        if not store.is_allowed(db, mode, sub, email):
+            return False
         store.touch_user(db, sub, email, _utcnow())
-        return store.is_allowed(db, mode, sub, email)
+        return True
 
 
 def _charge(counter, name: str, limit: int, window_s: int, label: str) -> None:

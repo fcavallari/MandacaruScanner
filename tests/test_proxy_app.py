@@ -202,6 +202,10 @@ def test_unlisted_and_blocked_users_are_403(proxy):
         r = proxy.submit("https://example.com/", token=token)
         assert r.status_code == 403
     assert proxy.upstream.submits == []
+    # Someone the proxy refuses leaves no account behind: no sub, no email.
+    from mandacaru.src.proxy import store
+    with proxy.Session() as db:
+        assert db.query(store.User).count() == 0
 
 
 def test_open_mode_admits_anyone_not_blocked(proxy):
