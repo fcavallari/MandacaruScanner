@@ -932,6 +932,10 @@ class MandacaruEngine:
                     content = await page.content()
                 except BROWSER_ERRORS as e:
                     print(f"[engine] page.content() failed: {str(e)[:200]}")
+            # Whether the site's own HTML was read at all: false for Chrome's error page, a
+            # non-HTML landing, about:blank or a failed page.content(). A low score then says
+            # nothing about the page, so the client verdict reads it as unknown.
+            result.metadata["page_read"] = bool(content) and content_url.startswith(("http://", "https://"))
             if served_resp is not None:
                 served, served_length = await _served_body(served_resp)
             if site and content:

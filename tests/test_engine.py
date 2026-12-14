@@ -1104,6 +1104,26 @@ async def test_redirect_to_unreachable_host_is_not_analysed(local_site, tmp_path
 
 @requires_browser
 @pytest.mark.asyncio
+async def test_page_read_is_false_for_an_unreachable_host_and_true_for_a_page(local_site, tmp_path):
+    import socket
+
+    base, _hits = local_site
+    read = await _local_engine(tmp_path).scan(f"{base}/target")
+    assert read.metadata["page_read"] is True
+
+    sock = socket.socket()  # bound but never listening: connections to it are refused
+    sock.bind(("127.0.0.1", 0))
+    try:
+        closed = f"http://127.0.0.1:{sock.getsockname()[1]}/"
+        unread = await _local_engine(tmp_path).scan(closed)
+    finally:
+        sock.close()
+    assert unread.metadata["page_read"] is False
+    assert unread.metadata["page_signals"]["error_page"] is True
+
+
+@requires_browser
+@pytest.mark.asyncio
 async def test_plain_page_has_no_behaviors(local_site, tmp_path):
     base, _ = local_site
     result = await _local_engine(tmp_path).scan(f"{base}/target")

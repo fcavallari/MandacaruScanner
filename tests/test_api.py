@@ -189,7 +189,7 @@ def test_worker_success_writes_result_and_replaces_stale_row(db, fake_engine):
         r.is_redirect_chain_detected = True
         r.metadata = {"scoring_findings": ["x"], "blocked_hosts": ["db"],
                       "variants": [{"profile": "mobile-ios", "final_url": "https://x.example/"}],
-                      "cloaking": {"common": "landing.example"}}
+                      "cloaking": {"common": "landing.example"}, "page_read": False}
         return r
 
     fake_engine.behaviour = scan
@@ -202,6 +202,7 @@ def test_worker_success_writes_result_and_replaces_stale_row(db, fake_engine):
     assert res.metadata_json["blocked_hosts"] == ["db"]
     assert res.metadata_json["variants"][0]["profile"] == "mobile-ios"
     assert res.metadata_json["cloaking"] == {"common": "landing.example"}
+    assert res.metadata_json["page_read"] is False
     assert s.query(models.ScanJob).filter_by(id="ok").one().status == "completed"
     s.close()
 
