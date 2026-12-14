@@ -1,7 +1,7 @@
 import datetime
 
 from sqlalchemy import (
-    BigInteger, Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, String, Text,
+    BigInteger, Boolean, Column, DateTime, Float, ForeignKey, Integer, LargeBinary, String, Text,
     UniqueConstraint, func, text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -44,9 +44,9 @@ class ScanJob(Base):
 
     results = relationship("ScanResult", back_populates="job", uselist=False, cascade="all, delete-orphan")
     client = relationship("ApiClient")
-
-    # A client's request reuses a recent result for the same URL and profile (Alembic 0005).
-    __table_args__ = (Index("ix_scan_jobs_reuse", "target_url", "profile", "created_at"),)
+    # No index on target_url: a btree entry over ~2.7 kB fails the insert in Postgres, and
+    # /scan accepts longer URLs. The client API's reuse lookup reads only the last half hour,
+    # which ix_scan_jobs_created_at narrows enough.
 
 
 class ScanResult(Base):

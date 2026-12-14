@@ -1,5 +1,5 @@
 """client API: api_clients (hashed keys and limit overrides), client_scans (which jobs a client may
-read), scan_jobs.client_id and the result-reuse index
+read) and scan_jobs.client_id
 
 Revision ID: 0005
 Revises: 0004
@@ -65,14 +65,10 @@ def upgrade() -> None:
         "REFERENCES api_clients (id) ON DELETE SET NULL"
     )
     op.execute("CREATE INDEX IF NOT EXISTS ix_scan_jobs_client_id ON scan_jobs (client_id)")
-    # Finding a recent result for the same URL and profile to reuse.
-    op.execute(
-        "CREATE INDEX IF NOT EXISTS ix_scan_jobs_reuse ON scan_jobs (target_url, profile, created_at)"
-    )
+    # No index on target_url (see ScanJob in models.py): long URLs would fail the insert.
 
 
 def downgrade() -> None:
-    op.execute("DROP INDEX IF EXISTS ix_scan_jobs_reuse")
     op.execute("DROP INDEX IF EXISTS ix_scan_jobs_client_id")
     op.execute("ALTER TABLE scan_jobs DROP COLUMN IF EXISTS client_id")
     op.execute("DROP INDEX IF EXISTS ix_client_scans_job_id")
