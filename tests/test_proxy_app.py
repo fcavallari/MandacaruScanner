@@ -512,6 +512,23 @@ def test_redis_down_is_503_not_500(proxy):
     assert proxy.upstream.submits == []
 
 
+def test_database_down_is_503_not_500(proxy, tmp_path):
+    # Postgres unreachable (here: a database file in a folder that doesn't exist) is a 503 with
+    # Retry-After, as a Redis outage is, so the app is told to try again instead of failing.
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    proxy.Session = sessionmaker(bind=create_engine("sqlite:///" + str(tmp_path / "missing" / "proxy.db")),
+                                 expire_on_commit=False)
+    for r in (proxy.client.get("/qr/me", headers=auth()), proxy.submit("https://example.com/"),
+              proxy.client.get("/qr/scans/scan-1", headers=auth()),
+              proxy.client.delete("/qr/me", headers=auth())):
+        assert r.status_code == 503, r.text
+        assert r.json() == {"detail": "database_unavailable"}
+        assert r.headers["Retry-After"] == "30"
+    assert proxy.upstream.submits == []
+
+
 def test_poll_needs_ownership_and_marks_finished(proxy):
     assert proxy.submit("https://example.com/").json()["scan_id"] == "scan-1"
 

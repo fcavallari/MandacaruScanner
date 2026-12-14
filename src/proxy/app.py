@@ -24,7 +24,8 @@ from fastapi import APIRouter, Depends, FastAPI, Header, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import sessionmaker
 
 from .. import ratelimit
@@ -268,6 +269,16 @@ async def _refusal(request: Request, exc: Refusal) -> JSONResponse:
 @app.exception_handler(ratelimit.LimitUnavailable)
 async def _limits_unavailable(request: Request, exc: ratelimit.LimitUnavailable) -> JSONResponse:
     return _json(503, {"detail": "limits_unavailable"}, RETRY_S)
+
+
+# Postgres unreachable, a dropped connection or an exhausted pool: an outage the app should
+# retry, as with Redis. Other database errors (a constraint, a missing table) stay 500s: bugs.
+@app.exception_handler(OperationalError)
+@app.exception_handler(InterfaceError)
+@app.exception_handler(PoolTimeoutError)
+async def _database_unavailable(request: Request, exc: Exception) -> JSONResponse:
+    logger.error("Proxy database unavailable: %s", type(exc).__name__)
+    return _json(503, {"detail": "database_unavailable"}, RETRY_S)
 
 
 @app.middleware("http")
