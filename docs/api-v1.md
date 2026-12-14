@@ -122,7 +122,7 @@ X-Play-Integrity: <standard-request Play Integrity token>
 {"url": "<the QR code's text, exactly as decoded>"}
 ```
 
-- The Play Integrity token's `requestHash` must be the lowercase hex SHA-256 of the `url` string exactly as sent in the body (UTF-8, before any trimming). The proxy requires `PLAY_RECOGNIZED` and `MEETS_DEVICE_INTEGRITY` and a token under 5 minutes old. Failures are `403 {"detail": "integrity_failed", "reason": "…"}`.
+- The Play Integrity token's `requestHash` must be the lowercase hex SHA-256 of the `url` string exactly as sent in the body (UTF-8, before any trimming). The proxy requires `PLAY_RECOGNIZED` and `MEETS_DEVICE_INTEGRITY` and a token under 5 minutes old. Failures are `403 {"detail": "integrity_failed", "reason": "…"}`. A deployment can turn the check off (`PLAY_INTEGRITY_ENFORCE=false`, for a beta): the header is then optional and a failing token doesn't refuse the scan.
 - Text that isn't an http or https link, or that `/v1` refuses as a URL, is `422 {"detail": "not_a_web_link"}` (the app should say the QR code isn't a web link). Over 2048 characters is a `422` with FastAPI's list-shaped `detail`; a client should accept both shapes.
 - A link to a host the scanner may not visit (a private or local address, or a name that doesn't resolve to a public one) is `400 {"detail": "host_not_allowed"}`.
 - Otherwise the answer is `/v1`'s, passed through: `202` with `scan_id` and `poll_after_seconds`, or `200` with a `result` when a recent probe of the URL answered at once.
