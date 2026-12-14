@@ -73,6 +73,27 @@ def test_the_internal_listener_serves_only_v1():
     assert set(handles) == {"/v1/*", "*", ""}
 
 
+def test_password_free_handles_forward_only_plain_paths():
+    # Caddy matches `handle /v1/*` on the cleaned path but forwards the raw one: a path with
+    # dot segments must be refused there, or it reaches the dashboard API with no password.
+    expected = {("{$DOMAIN}", "/v1/*"): "v1", ("{$DOMAIN}", "/qr/*"): "qr", (":8081", "/v1/*"): "v1"}
+    for (site, handle), prefix in expected.items():
+        body = _handles(_site(site))[handle]
+        assert f"import plain_path {prefix}" in [line.strip() for line in body.splitlines()], (site, handle)
+        assert body.index("import plain_path") < body.index("reverse_proxy")
+
+    snippet = _site("(plain_path)")
+    assert "respond @not_plain 400" in snippet
+    m = re.search(r'\.matches\("(.+)"\)', snippet)
+    assert m and "{http.request.uri.path}" in snippet and " not expression " in snippet
+    plain = re.compile(m.group(1).replace("{args[0]}", "v1"))
+    for ok in ("/v1/scans", "/v1/usage", "/v1/scans/6f1c2a4e-1b2d-4c3e-9f00-123456789abc/report"):
+        assert plain.match(ok), ok
+    for bad in ("/tasks/x/artifacts/../../../v1/y", "/v1/../tasks", "/v1/scans/..", "/v1/./scans",
+                "/v1//scans", "/v1/scans/", "/v1", "/V1/scans", "/v1/scans\\..\\x", "/v1/scans/a.b"):
+        assert not plain.match(bad), bad
+
+
 def test_the_proxy_lives_on_its_own_network():
     yaml = pytest.importorskip("yaml")
 
