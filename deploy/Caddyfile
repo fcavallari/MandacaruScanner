@@ -13,6 +13,16 @@
 # The proxy runs on a network of its own and reaches the API only through the :8081
 # listener below, which serves /v1 and nothing else.
 
+# Only plain paths go past the password-free handles: "/<prefix>" and then segments of
+# letters, digits, "-" and "_" (every /v1 and /qr route; scan IDs are UUIDs). Caddy matches
+# `handle /v1/*` on the cleaned path but forwards the raw one, so without this
+# /tasks/x/artifacts/../../../v1/y (or %2e%2e, or %2f) matched /v1 and reached the dashboard
+# API's own routes with no password. Anything else is a 400 and is never forwarded.
+(plain_path) {
+	@not_plain not expression `{http.request.uri.path}.matches("^/{args[0]}(/[A-Za-z0-9_-]+)+$")`
+	respond @not_plain 400
+}
+
 {$DOMAIN} {
 	encode zstd gzip
 
@@ -26,11 +36,13 @@
 
 	# Client API, path kept: /v1/scans -> api:8000/v1/scans.
 	handle /v1/* {
+		import plain_path v1
 		reverse_proxy api:8000
 	}
 
 	# The QR app's proxy, path kept.
 	handle /qr/* {
+		import plain_path qr
 		reverse_proxy proxy:8000
 	}
 
@@ -61,6 +73,7 @@
 # dashboard's /api or the dashboard itself, with or without a password.
 :8081 {
 	handle /v1/* {
+		import plain_path v1
 		reverse_proxy api:8000
 	}
 
