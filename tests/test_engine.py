@@ -515,6 +515,22 @@ def local_site():
                 self.end_headers()
                 self.wfile.write(f'fetch("http://localhost:{port}/leak-sw");'.encode())
                 return
+            # A CDN's bot check, a firewall's refusal, and a 200 challenge: none is the site's page.
+            gatekeepers = {
+                "/challenge-403": (403, b"<html><head><title>Just a moment...</title></head><body>"
+                                        b"<div id=challenge-platform>Checking</div></body></html>"),
+                "/refused-503": (503, b"<html><head><title>Service Unavailable</title></head>"
+                                      b"<body>Try again later.</body></html>"),
+                "/challenge-200": (200, b"<html><head><title>Hold on</title></head><body>"
+                                        b"<script>window._cf_chl_opt = {};</script></body></html>"),
+            }
+            if self.path in gatekeepers:
+                status, body = gatekeepers[self.path]
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/audio":  # a non-HTML landing document; Chrome wraps it in a <video> element
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/mpeg")
@@ -1100,6 +1116,38 @@ async def test_redirect_to_unreachable_host_is_not_analysed(local_site, tmp_path
     assert "no-such-host.invalid" in (result.metadata.get("blocked_hosts") or [])
     assert "Navigation failed: no-such-host.invalid unreachable" in result.metadata["scoring_findings"]
     assert list((tmp_path / "local-job" / "screenshots").glob("*.png"))
+
+
+@requires_browser
+@pytest.mark.asyncio
+async def test_page_read_is_false_for_an_unreachable_host_and_true_for_a_page(local_site, tmp_path):
+    import socket
+
+    base, _hits = local_site
+    read = await _local_engine(tmp_path).scan(f"{base}/target")
+    assert read.metadata["page_read"] is True
+
+    sock = socket.socket()  # bound but never listening: connections to it are refused
+    sock.bind(("127.0.0.1", 0))
+    try:
+        closed = f"http://127.0.0.1:{sock.getsockname()[1]}/"
+        unread = await _local_engine(tmp_path).scan(closed)
+    finally:
+        sock.close()
+    assert unread.metadata["page_read"] is False
+    assert unread.metadata["page_signals"]["error_page"] is True
+
+
+@requires_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/challenge-403", "/refused-503", "/challenge-200"])
+async def test_page_read_is_false_for_a_bot_check_or_a_refusal(local_site, tmp_path, path):
+    # A bot check or a refusal shows the CDN's or firewall's page, not the site's: a low score
+    # there says nothing about the site, so the client verdict must read unknown, never safe.
+    base, _hits = local_site
+    result = await _local_engine(tmp_path).scan(f"{base}{path}")
+    assert result.metadata["page_read"] is False
+    assert result.metadata["page_signals"]["error_page"] is False  # the page itself loaded
 
 
 @requires_browser

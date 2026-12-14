@@ -40,7 +40,7 @@ from .egress_proxy import EgressProxy
 from .netguard import HostCheck, host_is_public, url_is_allowed
 from .script_trace import ScriptTracer, find_injections
 from .page_picker import extract_links
-from .challenge import challenge_vendor, looks_like_challenge
+from .challenge import challenge_vendor, looks_like_challenge, refused_status
 from .woo import looks_like_woocommerce, woocommerce_version
 
 if TYPE_CHECKING:
@@ -602,7 +602,7 @@ class MandacaruEngine:
         final_url = target_url
         redirect_count = 0
         content_type = ""  # Content-Type of the main frame's last 2xx navigation response
-        main_status: Optional[int] = None  # site mode: the last main-frame navigation status
+        main_status: Optional[int] = None  # the last main-frame navigation status (every mode)
         served_resp: Optional[Response] = None  # site mode: the last non-3xx one
         served: Optional[bytes] = None  # its body (capped)
         served_length: Optional[int] = None  # the body's length before the cap
@@ -731,9 +731,9 @@ class MandacaruEngine:
                         # click_hijack hop is the record) and its landing page must not
                         # replace the content_type that page_signals was built from.
                         return
-                    if site and r.request.is_navigation_request() and r.request.frame == page.main_frame:
-                        main_status = r.status
-                        if not (300 <= r.status < 400):
+                    if r.request.is_navigation_request() and r.request.frame == page.main_frame:
+                        main_status = r.status  # every mode: a refused landing is not a page read
+                        if site and not (300 <= r.status < 400):
                             served_resp = r
                     if r.status < 300:
                         # Last main-frame navigation response wins: it is the landing document.
@@ -932,6 +932,10 @@ class MandacaruEngine:
                     content = await page.content()
                 except BROWSER_ERRORS as e:
                     print(f"[engine] page.content() failed: {str(e)[:200]}")
+            # Whether the site's own HTML was read at all: false for Chrome's error page, a
+            # non-HTML landing, about:blank or a failed page.content(). A low score then says
+            # nothing about the page, so the client verdict reads it as unknown.
+            result.metadata["page_read"] = bool(content) and content_url.startswith(("http://", "https://"))
             if served_resp is not None:
                 served, served_length = await _served_body(served_resp)
             if site and content:
@@ -939,6 +943,11 @@ class MandacaruEngine:
             signals = extract_page_signals(content) if content else {"title": "", "password_inputs": 0, "forms": 0}
             signals["content_type"] = content_type
             signals["error_page"] = error_page
+            # A firewall's refusal or a CDN's bot check is their page, not the site's: the site
+            # wasn't read, so a low score must not reach a client as "safe" (or be reused).
+            if result.metadata["page_read"] and (
+                    refused_status(main_status) or looks_like_challenge(main_status, signals["title"], content)):
+                result.metadata["page_read"] = False
             result.metadata["page_signals"] = signals
             # Ad slots are iframes, often cross-origin: their documents are where injected code
             # tends to be. Bounded count; a frame that's gone is skipped. Read in every mode: a

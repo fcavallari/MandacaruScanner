@@ -146,6 +146,11 @@ function Row({ task, selected, onSelect, now }: { task: TaskState; selected: boo
         <span className="flex items-baseline justify-between gap-3">
           <span className="flex items-baseline gap-2 min-w-0">
             <KindTag kind={task.kind} />
+            {task.client ? (
+              <span className="font-mono text-[12px] leading-none text-faint flex-none max-w-[10rem] truncate" title={`Started by API client ${task.client}`}>
+                {task.client}
+              </span>
+            ) : null}
             <span className={`text-[14px] truncate min-w-0 ${selected ? 'text-ink font-medium' : 'text-ink'}`}>{shortHost(host, 40)}</span>
           </span>
           <span className={`font-mono num text-[14px] flex-none ${tone === 'negative' ? 'text-negative' : tone === 'warning' ? 'text-warning' : score != null ? 'text-ink' : 'text-faint'}`}>

@@ -1,21 +1,37 @@
 # Caddy gets a Let's Encrypt certificate for $DOMAIN on first start, redirects HTTP to
 # HTTPS, and renews on its own. Port 80 answers only the ACME challenge and the redirect.
 #
-# Access control: one shared username and password (HTTP basic auth) in front of the
-# whole site, dashboard and API alike. The API has no login of its own, and without this
-# anyone could make the server open arbitrary URLs in Chrome. deploy.sh generates the
-# password on the droplet and puts only its bcrypt hash in .env.
+# Three kinds of access:
+# - The dashboard (/) and its API (/api/*): one shared username and password (HTTP basic
+#   auth). That API has no login of its own, and without this anyone could make the server
+#   open arbitrary URLs in Chrome. deploy.sh generates the password on the droplet and puts
+#   only its bcrypt hash in .env.
+# - The client API (/v1/*): no shared password; every request needs a client's own key
+#   (Authorization: Bearer mk_...), and each client has its own limits (src/api/v1.py).
+# - The QR app's proxy (/qr/*): no shared password; the proxy checks the app user's Google
+#   sign-in and Play Integrity itself (src/proxy/app.py).
+# The proxy runs on a network of its own and reaches the API only through the :8081
+# listener below, which serves /v1 and nothing else.
 
 {$DOMAIN} {
 	encode zstd gzip
 
-	basic_auth {
-		{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
-	}
-
 	# API: /api/scan -> api:8000/scan, and so on.
 	handle_path /api/* {
+		basic_auth {
+			{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
+		}
 		reverse_proxy api:8000
+	}
+
+	# Client API, path kept: /v1/scans -> api:8000/v1/scans.
+	handle /v1/* {
+		reverse_proxy api:8000
+	}
+
+	# The QR app's proxy, path kept.
+	handle /qr/* {
+		reverse_proxy proxy:8000
 	}
 
 	# Dashboard (static build served by nginx in the frontend container). The dashboard shows
@@ -24,6 +40,9 @@
 	# bundle's own scripts run. Fonts come from Google Fonts; images are screenshots under
 	# /api and the CSS's data: grain; the API is same-origin (/api).
 	handle {
+		basic_auth {
+			{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
+		}
 		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 		reverse_proxy frontend:80
 	}
@@ -34,5 +53,18 @@
 		Referrer-Policy "no-referrer"
 		X-Frame-Options "DENY"
 		-Server
+	}
+}
+
+# Internal listener for the proxy only: plain HTTP on the proxy network, not published on
+# the host. It serves the client API and nothing else, so the proxy can't reach the
+# dashboard's /api or the dashboard itself, with or without a password.
+:8081 {
+	handle /v1/* {
+		reverse_proxy api:8000
+	}
+
+	handle {
+		respond 404
 	}
 }

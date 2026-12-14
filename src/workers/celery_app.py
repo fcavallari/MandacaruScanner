@@ -170,6 +170,7 @@ def run_scan_worker(job_id: str, url: str, profile: str, task_folder: Optional[s
                 "raw_error": result.metadata.get("raw_error"),
                 "redirect_loop": result.metadata.get("redirect_loop", False),
                 "blocked_hosts": result.metadata.get("blocked_hosts", []),
+                "page_read": result.metadata.get("page_read"),  # false: the probe never saw the page
                 "scan_time": str(result.end_time) if result.end_time else None,
             }
         )

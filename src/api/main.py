@@ -1,10 +1,8 @@
 import asyncio
 import os
-import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from urllib.parse import urlparse
 
 import uuid
 
@@ -19,7 +17,10 @@ from ..analysis import runs
 from ..database.session import SessionLocal, init_db
 from ..database import models
 from ..scanner.artifacts import artifacts_base_dir, task_folder_for
-from . import retention, scripts
+from . import retention, scripts, v1
+from .common import (
+    PROBE_URL_PATTERN, QUEUED_JOB_TIMEOUT, assert_public_host, normalize_probe_url, serialize_result,
+)
 from ..scanner.netguard import url_is_allowed
 from ..scanner.profiles import PROFILES
 from ..scanner.site_identity import host_of as _site_host  # how the survey reads the entered host
@@ -36,9 +37,6 @@ CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if 
 
 # Jobs stuck in "running" longer than this are considered dead (worker crash / lost message).
 STUCK_JOB_TIMEOUT = timedelta(minutes=int(os.getenv("STUCK_JOB_TIMEOUT_MINUTES", "15")))
-# Jobs still "queued" this long were never picked up (message lost, no worker running).
-# Longer than the running timeout: a busy queue legitimately holds jobs for a while.
-QUEUED_JOB_TIMEOUT = timedelta(minutes=int(os.getenv("QUEUED_JOB_TIMEOUT_MINUTES", "60")))
 SWEEP_INTERVAL_SECONDS = int(os.getenv("SWEEP_INTERVAL_SECONDS", "60"))
 # Every non-PNG artifact (saved page source): no scripts, no subresources, a unique origin even if
 # a browser renders it.
@@ -48,12 +46,8 @@ ARTIFACT_CSP = "sandbox; default-src 'none'"
 _db_ready = False
 
 
-# A leading "<scheme>://"; anything else is treated as a bare host and given https.
-_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
-
-
 class ScanRequest(BaseModel):
-    url: str = Field(..., pattern=r"^https?://\S")  # [P2] Validated input
+    url: str = Field(..., pattern=PROBE_URL_PATTERN)  # [P2] Validated input
     profile: str = "default"
     # Also load the URL in every other browser profile and compare landings (cloaking).
     compare_profiles: bool = True
@@ -61,17 +55,7 @@ class ScanRequest(BaseModel):
     @field_validator("url", mode="before")
     @classmethod
     def _default_https(cls, v):
-        # "example.com/x" means https://example.com/x. An explicit scheme is kept (lowercased)
-        # so ftp:// still fails the pattern instead of becoming https://ftp://...
-        if not isinstance(v, str):
-            return v
-        v = v.strip()
-        if not v:
-            return v
-        m = _SCHEME.match(v)
-        if m:
-            return m.group(1).lower() + v[m.end(1):]
-        return "https://" + v.lstrip("/")
+        return normalize_probe_url(v)
 
     @field_validator("profile")
     @classmethod
@@ -88,14 +72,8 @@ class SiteScanRequest(BaseModel):
 
 
 async def _assert_public_host(url: str) -> None:
-    """Fast-fail SSRF check: reject targets whose host resolves to a non-public address.
-
-    This is only the early 400; the engine re-checks every browser request (including
-    redirect hops) because a public URL can still redirect inward. See scanner/netguard.py.
-    """
-    if not await url_is_allowed(url):
-        host = urlparse(url).hostname or url
-        raise HTTPException(status_code=400, detail=f"Host {host} is not a public address")
+    """``common.assert_public_host`` with this module's ``url_is_allowed``, which tests replace."""
+    await assert_public_host(url, check=url_is_allowed)
 
 
 def _ensure_db() -> None:
@@ -192,31 +170,8 @@ async def lifespan(_app):
 app = FastAPI(title="Mandacaru API", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 app.include_router(scripts.router)
-
-
-def serialize_result(res: models.ScanResult) -> dict:
-    """The one `result` shape shared by /tasks and /tasks/{id}/results
-    (mirrored by ScanResultData in frontend/src/lib/api.ts)."""
-    meta = res.metadata_json or {}  # None-safe
-    kind = meta.get("kind", "url")
-    out = {
-        "kind": kind,
-        "final_url": res.final_url,
-        "malicious_score": res.malicious_score,
-        "is_redirect_chain_detected": res.is_redirect_chain_detected,
-        "hops": meta.get("hops", []),
-        "artifacts": meta.get("artifact_manifest", {}),
-        "findings": meta.get("scoring_findings", []),
-        "decisive": meta.get("decisive_findings", []),  # also at the head of findings
-        "variants": meta.get("variants", []),  # the other profiles, when compared
-        "cloaking": meta.get("cloaking"),
-        "yara": meta.get("yara"),  # None when the worker had no YARA_RULES_DIR
-        "raw_error": meta.get("raw_error"),
-    }
-    if kind == "site":
-        out["site"] = meta.get("site")
-        out["cleanup_url"] = os.getenv("CLEANUP_URL", "https://facheiro.space.fast/")
-    return out
+app.include_router(v1.router)
+app.add_exception_handler(v1.Refused, v1.refused_response)
 
 
 def _create_and_dispatch(req: ScanRequest) -> dict:
@@ -341,7 +296,8 @@ def list_recent_tasks(limit: int = Query(20, ge=1, le=100), before: Optional[dat
     ``created_at`` from the previous page) pages back through the retention window."""
     db = SessionLocal()
     try:
-        query = db.query(models.ScanJob).options(joinedload(models.ScanJob.results))  # one query
+        query = db.query(models.ScanJob).options(joinedload(models.ScanJob.results),
+                                                 joinedload(models.ScanJob.client))  # one query
         if before is not None:
             if before.tzinfo is None:
                 before = before.replace(tzinfo=timezone.utc)
@@ -355,6 +311,8 @@ def list_recent_tasks(limit: int = Query(20, ge=1, le=100), before: Optional[dat
                 "target_url": job.target_url,
                 "profile": job.profile,
                 "kind": job.kind or "url",
+                # The API client that started the probe; None for dashboard jobs.
+                "client": job.client.name if job.client is not None else None,
                 "error": job.error,
                 "created_at": str(job.created_at) if job.created_at else None,
             }

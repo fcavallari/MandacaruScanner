@@ -298,6 +298,7 @@ export interface TaskState {
   kind: JobKind;
   target_url: string; // a paste: "" for pasted text, the script URL for a pasted URL
   profile?: string | null;
+  client?: string | null; // /tasks only: the API client that started the probe; null for dashboard jobs
   error?: string | null;
   created_at?: string | null; // ISO timestamp from the API
   result?: ScanResultData | null;

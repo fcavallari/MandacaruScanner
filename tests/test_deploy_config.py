@@ -1,0 +1,91 @@
+"""The droplet's routing: which paths the dashboard password guards, and the proxy's network."""
+import os
+import re
+
+import pytest
+
+DEPLOY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deploy")
+
+
+def _strip_comments(text):
+    return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+
+
+def _blocks(text):
+    """Top-level `head {` ... `}` blocks of a Caddyfile, as (head, body). A block opens on a
+    line ending in `{` and closes on a line that is `}`; placeholders such as `{$DOMAIN}`
+    close on their own line and don't count."""
+    out, depth, head, body = [], 0, None, []
+    for line in text.splitlines():
+        s = line.strip()
+        if s.endswith("{"):
+            if depth == 0:
+                head, body = s[:-1].strip(), []
+            else:
+                body.append(line)
+            depth += 1
+        elif s == "}":
+            depth -= 1
+            if depth == 0:
+                out.append((head, "\n".join(body)))
+            else:
+                body.append(line)
+        elif depth > 0:
+            body.append(line)
+    return out
+
+
+def _site(head):
+    text = _strip_comments(open(os.path.join(DEPLOY, "Caddyfile")).read())
+    for h, body in _blocks(text):
+        if h == head:
+            return body
+    raise AssertionError("no site block " + head)
+
+
+def _handles(site_body):
+    """{matcher: body} for each handle / handle_path block of a site, plus "" for site-level text."""
+    handles, level = {}, site_body
+    for head, body in _blocks(site_body):
+        m = re.match(r"(handle_path|handle)\s*(\S*)$", head)
+        if m:
+            handles[m.group(2) or "*"] = body
+        level = level.replace(body, "")
+    handles[""] = level
+    return handles
+
+
+def test_the_dashboard_password_guards_only_the_dashboard_and_its_api():
+    handles = _handles(_site("{$DOMAIN}"))
+    assert "basic_auth" in handles["/api/*"]
+    assert "basic_auth" in handles["*"]
+    assert "basic_auth" not in handles["/v1/*"]
+    assert "basic_auth" not in handles["/qr/*"]
+    assert "basic_auth" not in handles[""]
+    assert "api:8000" in handles["/v1/*"]
+    assert "proxy:8000" in handles["/qr/*"]
+
+
+def test_the_internal_listener_serves_only_v1():
+    handles = _handles(_site(":8081"))
+    assert "api:8000" in handles["/v1/*"]
+    assert "respond 404" in handles["*"]
+    assert set(handles) == {"/v1/*", "*", ""}
+
+
+def test_the_proxy_lives_on_its_own_network():
+    yaml = pytest.importorskip("yaml")
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    # Compose's merge tags (`ports: !reset []`): read the value as written.
+    Loader.add_constructor("!reset", lambda loader, node: loader.construct_sequence(node)
+                           if isinstance(node, yaml.SequenceNode) else None)
+    prod = yaml.load(open(os.path.join(DEPLOY, "docker-compose.prod.yml")), Loader=Loader)
+    for name in ("proxy", "proxy-redis", "proxy-db"):
+        assert prod["services"][name]["networks"] == ["proxy"], name
+    assert sorted(prod["services"]["caddy"]["networks"]) == ["default", "proxy"]
+    assert "proxy" in prod["networks"]
+    # The internal listener is not published on the host.
+    assert not any("8081" in str(p) for p in prod["services"]["caddy"]["ports"])

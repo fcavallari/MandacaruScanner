@@ -1,6 +1,6 @@
 # Deploying Mandacaru to a DigitalOcean droplet
 
-One droplet runs the whole stack from `docker-compose.yml` plus `deploy/docker-compose.prod.yml`. Caddy sits in front and holds the Let's Encrypt certificate. It serves the dashboard at `/` and the API at `/api/`, both behind one shared username and password.
+One droplet runs the whole stack from `docker-compose.yml` plus `deploy/docker-compose.prod.yml`. Caddy sits in front and holds the Let's Encrypt certificate. It serves the dashboard at `/` and the API at `/api/`, both behind one shared username and password, and the client API at `/v1/` and the QR app's proxy at `/qr/`, which have logins of their own (see "Client API and QR proxy").
 
 | Item | Choice |
 |---|---|
@@ -17,7 +17,7 @@ One droplet runs the whole stack from `docker-compose.yml` plus `deploy/docker-c
 | `provision.sh` | Creates the tag, SSH key, firewall and droplet with `doctl`. Safe to run again. `SSH_CIDRS` narrows port 22 if you ever want to |
 | `cloud-init.yaml` | First boot: Docker from Docker's apt repository, 4 GB swap, log rotation, unattended upgrades, key-only SSH, fail2ban |
 | `docker-compose.prod.yml` | Adds Caddy, removes the published API and dashboard ports, reads the Postgres role, database name and password from `.env`, sets one scan at a time per worker, adds restart policies |
-| `Caddyfile` | TLS, the password prompt, `/api/*` to `api:8000` with the prefix stripped, everything else to the dashboard |
+| `Caddyfile` | TLS; the password prompt on `/api/*` (to `api:8000` with the prefix stripped) and the dashboard; `/v1/*` to `api:8000` and `/qr/*` to `proxy:8000` without it; an internal `:8081` listener serving only `/v1/*` for the proxy |
 | `deploy.sh` | Rsyncs this working tree to `/opt/mandacaru/pnakotic`, builds the images and runs `docker compose up -d --wait`, failing if the api doesn't report healthy within 180 s |
 | `rsync-exclude` | Paths that are never copied, including `.git`, `.env`, `artifacts` and `node_modules` |
 
@@ -82,6 +82,54 @@ docker stats --no-stream    # memory per container
 ```
 
 To restrict SSH to certain addresses, run `provision.sh` again with `SSH_CIDRS="a.b.c.d/32,..."`. It updates the firewall in place. AutoProxxy can't carry SSH (it refuses port 22), so don't restrict it to Automattic's ranges.
+
+## Client API and QR proxy
+
+`/v1` (client keys) and `/qr` (the MandacaruQRScanner app's proxy) are served without the dashboard password; `docs/api-v1.md` describes both. The proxy runs on the `proxy` network with its own Redis and Postgres, and reaches Mandacaru only through Caddy's internal `:8081` listener, which serves `/v1` and nothing else.
+
+`deploy.sh` does the first part on its own: it generates `PROXY_DB_PASSWORD`, creates `/root/mandacaru-proxy-secrets` (owned by uid 1001, the image's user), and, when `.env` has no `MANDACARU_CLIENT_KEY`, makes the `qr-proxy` client, writes its key to `.env` and restarts the proxy. To replace the key, delete that line from `.env` and deploy again (the old key stops working).
+
+Until the settings below are in the droplet's `.env`, every app route answers `503`. Add them, then run `deploy.sh` again (or `$dc up -d proxy`):
+
+1. **Google Cloud project** for the app, with the Play Integrity API enabled and linked to the app in the Play Console (App integrity).
+2. **OAuth client IDs.** Sign-in tokens are checked against these, comma-separated: the Android client and, when the app asks for an ID token with a web client ID (the usual Google Sign-In setup), that web client too.
+
+   ```
+   QR_GOOGLE_CLIENT_IDS=<web-client-id>.apps.googleusercontent.com,<android-client-id>.apps.googleusercontent.com
+   ```
+
+3. **The app's identity.** The package name and the signing certificate's SHA-256 digests, URL-safe base64 exactly as Google reports them in the Play Integrity verdict (`appIntegrity.certificateSha256Digest`), comma-separated. Play App Signing's certificate is the one installed apps carry.
+
+   ```
+   QR_PACKAGE_NAME=<package>
+   QR_CERT_DIGESTS=<digest>
+   ```
+
+4. **Play Integrity service account.** In the same Google Cloud project, a service account with no roles beyond what the Play Integrity API needs, and a JSON key for it. Copy the key to the droplet, readable by the proxy only, and name it in `.env`:
+
+   ```bash
+   scp key.json root@<ip>:/root/mandacaru-proxy-secrets/play-integrity.json
+   ssh root@<ip> 'chown 1001:1001 /root/mandacaru-proxy-secrets/play-integrity.json && chmod 400 /root/mandacaru-proxy-secrets/play-integrity.json'
+   ```
+
+   ```
+   PLAY_INTEGRITY_CREDENTIALS=/run/proxy-secrets/play-integrity.json
+   ```
+
+   Play Integrity is always enforced on the droplet: without these, scans answer `503 integrity_unavailable`.
+
+5. **Beta testers.** The proxy starts in allow-list mode. Add each tester's Google account:
+
+   ```bash
+   $dc exec proxy python -m mandacaru.src.proxy.cli allow tester@example.com
+   $dc exec proxy python -m mandacaru.src.proxy.cli list
+   ```
+
+   `block` shuts an account out in any mode; `remove` and `unblock` undo.
+
+**At public launch:** set `QR_ACCESS_MODE=open` (anyone signed in who isn't blocked), and raise the limits that the launch traffic needs: per user `QR_SCANS_PER_HOUR` (30), `QR_SCANS_PER_DAY` (200), `QR_MAX_IN_FLIGHT` (2), `QR_REQUESTS_PER_MINUTE` (60) in `.env`; and the proxy's own client limits in Mandacaru with `$dc exec api python -m mandacaru.src.api.clients set-limits qr-proxy ...`. Two scan workers run one probe each; more users need more workers before higher limits help.
+
+Other scanners get their own key: `$dc exec api python -m mandacaru.src.api.clients create <name>`, which prints it once.
 
 ## Notes
 

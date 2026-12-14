@@ -2,13 +2,17 @@
 #
 #   docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml up -d --build
 #
-# Needs a .env next to docker-compose.yml with DOMAIN, POSTGRES_PASSWORD, BASIC_AUTH_USER
-# and BASIC_AUTH_HASH (deploy/deploy.sh creates it on the droplet; secrets never leave it).
+# Needs a .env next to docker-compose.yml with DOMAIN, POSTGRES_PASSWORD, BASIC_AUTH_USER,
+# BASIC_AUTH_HASH and PROXY_DB_PASSWORD, and MANDACARU_CLIENT_KEY once the proxy has a key
+# (deploy/deploy.sh creates them on the droplet; secrets never leave it).
 #
 # Changes from the dev stack:
 # - Caddy is the only thing listening (80/443). It serves the dashboard at / and the API
 #   at /api/, so the browser talks to one origin and nothing else is published, and it
-#   asks for a shared username and password before either.
+#   asks for a shared username and password before either. It also serves the client API
+#   at /v1/ (per-client keys) and the QR app's proxy at /qr/ (Google sign-in), without
+#   that password.
+# - The QR proxy runs, on a network of its own (see the proxy service below).
 # - The Postgres password (and role and database name) come from .env instead of the
 #   dev defaults.
 # - Each scan worker runs one scan at a time. Celery's default (one process per core)
@@ -85,6 +89,8 @@ services:
   caddy:
     image: caddy:2.8.4-alpine
     restart: unless-stopped
+    # Only 80 and 443 are published. 8081, the proxy's way to /v1, is reachable on the
+    # proxy network alone.
     ports:
       - "80:80"
       - "443:443"
@@ -97,9 +103,54 @@ services:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    networks: [default, proxy]
     depends_on:
       - api
       - frontend
+
+  # The QR app's proxy. It runs here whatever the base file's profile says, and only on the
+  # proxy network: it reaches Caddy (and through Caddy's :8081, /v1 only) and its own Redis
+  # and Postgres, never the api, db, redis or workers directly. Without QR_GOOGLE_CLIENT_IDS
+  # every app route answers 503; with Play Integrity enforced and its settings missing, so
+  # do scans. deploy/README.md, "QR proxy", lists the settings.
+  proxy:
+    profiles: !reset []
+    restart: unless-stopped
+    ports: !reset []
+    networks: [proxy]
+    environment:
+      MANDACARU_API_BASE: http://caddy:8081
+      MANDACARU_CLIENT_KEY: ${MANDACARU_CLIENT_KEY:-}
+      PROXY_DATABASE_URL: postgresql+psycopg2://qr_proxy:${PROXY_DB_PASSWORD:?set PROXY_DB_PASSWORD in .env}@proxy-db:5432/qr_proxy
+      PLAY_INTEGRITY_ENFORCE: "true"
+    # The Play Integrity service account's JSON key goes in this folder on the droplet
+    # (owned by uid 1001, the image's user; deploy.sh creates it), and .env names it:
+    # PLAY_INTEGRITY_CREDENTIALS=/run/proxy-secrets/play-integrity.json
+    volumes:
+      - /root/mandacaru-proxy-secrets:/run/proxy-secrets:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/qr/health', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  proxy-redis:
+    profiles: !reset []
+    restart: unless-stopped
+    networks: [proxy]
+
+  proxy-db:
+    profiles: !reset []
+    restart: unless-stopped
+    networks: [proxy]
+    environment:
+      POSTGRES_PASSWORD: ${PROXY_DB_PASSWORD:?set PROXY_DB_PASSWORD in .env}
+
+networks:
+  # Not internal: the proxy fetches Google's sign-in certificates and calls the Play
+  # Integrity API.
+  proxy: {}
 
 volumes:
   caddy_data:
