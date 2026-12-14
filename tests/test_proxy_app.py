@@ -446,13 +446,28 @@ def test_upstream_429_and_503_pass_through_with_retry_after(proxy):
     assert r.headers["Retry-After"] == "7"
 
 
-def test_upstream_rejecting_the_url_passes_through(proxy):
+def test_upstream_refusals_reach_the_app_as_fixed_codes(proxy):
+    # The app only ever sees codes docs/api-v1.md lists: /v1's free text (which names the host)
+    # and its other 503 details never pass through.
     from mandacaru.src.proxy.upstream import UpstreamReply
 
-    proxy.upstream.next_reply = UpstreamReply(400, {"detail": "Target host is not allowed"}, None)
-    r = proxy.submit("http://10.0.0.1/")
-    assert r.status_code == 400
-    assert r.json() == {"detail": "Target host is not allowed"}
+    cases = [
+        (UpstreamReply(400, {"detail": "Host 10.0.0.1 is not a public address"}, None),
+         400, {"detail": "host_not_allowed"}, None),
+        (UpstreamReply(422, {"detail": [{"loc": ["body", "url"], "msg": "bad", "input": "x"}]}, None),
+         422, {"detail": "not_a_web_link"}, None),
+        (UpstreamReply(503, {"detail": "queue_unavailable"}, 30), 503, {"detail": "upstream_unavailable"}, "30"),
+        (UpstreamReply(503, {"detail": "limits_unavailable"}, 30), 503, {"detail": "upstream_unavailable"}, "30"),
+        (UpstreamReply(503, {"detail": "busy", "retry_after": 60, "extra": "x"}, None),
+         503, {"detail": "busy", "retry_after": 30}, "30"),
+        (UpstreamReply(429, {"detail": "rate_limited", "limit": "<b>odd</b>", "retry_after": 5, "note": "x"}, 5),
+         429, {"detail": "rate_limited", "limit": "service", "retry_after": 5}, "5"),
+    ]
+    for reply, status, body, retry in cases:
+        proxy.upstream.next_reply = reply
+        r = proxy.submit("http://10.0.0.1/")
+        assert (r.status_code, r.json()) == (status, body), reply
+        assert r.headers.get("Retry-After") == retry
     assert _owned(proxy) == []
 
 

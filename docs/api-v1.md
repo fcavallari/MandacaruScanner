@@ -123,7 +123,8 @@ X-Play-Integrity: <standard-request Play Integrity token>
 ```
 
 - The Play Integrity token's `requestHash` must be the lowercase hex SHA-256 of the `url` string exactly as sent in the body (UTF-8, before any trimming). The proxy requires `PLAY_RECOGNIZED` and `MEETS_DEVICE_INTEGRITY` and a token under 5 minutes old. Failures are `403 {"detail": "integrity_failed", "reason": "…"}`.
-- Text that isn't an http or https link is `422 {"detail": "not_a_web_link"}` (the app should say the QR code isn't a web link). Over 2048 characters is a `422` with FastAPI's list-shaped `detail`, as is a `422` relayed from `/v1`; a client should accept both shapes.
+- Text that isn't an http or https link, or that `/v1` refuses as a URL, is `422 {"detail": "not_a_web_link"}` (the app should say the QR code isn't a web link). Over 2048 characters is a `422` with FastAPI's list-shaped `detail`; a client should accept both shapes.
+- A link to a host the scanner may not visit (a private or local address, or a name that doesn't resolve to a public one) is `400 {"detail": "host_not_allowed"}`.
 - Otherwise the answer is `/v1`'s, passed through: `202` with `scan_id` and `poll_after_seconds`, or `200` with a `result` when a recent probe of the URL answered at once.
 
 Before scanning a link, the app should warn that opening a one-time link (a ticket, a payment link, a sign-in link) in the scanner can use it up.
@@ -138,4 +139,14 @@ Before scanning a link, the app should warn that opening a one-time link (a tick
 
 ### Refusals
 
-`429 {"detail": "rate_limited", "limit": "<name>", "retry_after": n}` with `Retry-After`. `503` with `Retry-After` for `sign_in_unavailable`, `integrity_unavailable`, `limits_unavailable`, `not_configured` and `upstream_unavailable`, and `/v1`'s `busy` passed through.
+The app only ever gets the codes below; nothing of `/v1`'s own error text is passed on.
+
+`429 {"detail": "rate_limited", "limit": "<name>", "retry_after": n}` with `Retry-After`. The `limit` is the user's own (`scans_per_hour`, `scans_per_day`, `max_in_flight`, `requests_per_minute`) or, when the proxy's shared `/v1` allowance ran out, one of `/v1`'s (`submits_per_minute`, `reads_per_minute`, `max_in_flight`, `probes_per_hour`) or `service`.
+
+`503` with `Retry-After`:
+
+- `sign_in_unavailable`, `integrity_unavailable`, `limits_unavailable` (the proxy's own Redis) and `not_configured`: the proxy itself can't serve the request.
+- `{"detail": "busy", "retry_after": n}`: Mandacaru's probe queue is full.
+- `upstream_unavailable`: Mandacaru can't be reached or can't take the probe (its own Redis, its queue or its key check failed).
+
+`403 {"detail": "unsupported_client"}`: the `User-Agent` doesn't start with `MandacaruQRScanner/`.

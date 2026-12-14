@@ -75,6 +75,11 @@ def test_v1_refusals_reach_the_app_as_the_app_can_act_on_them(wired):
     assert r.json() == {"detail": "rate_limited", "limit": "max_in_flight", "retry_after": 30}
     assert r.headers["Retry-After"] == "30"
 
+    # /v1's free-text 400 for a private host reaches the app as a fixed code, never the text.
+    r = wired.submit("http://10.0.0.1/router")
+    assert r.status_code == 400
+    assert r.json() == {"detail": "host_not_allowed"}
+
     # A key Mandacaru no longer accepts is the operator's problem, not the user's: 503.
     with wired.v1_session() as s:
         revoke_client(s, "alpha")

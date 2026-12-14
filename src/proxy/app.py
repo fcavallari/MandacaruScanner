@@ -320,13 +320,29 @@ def _check_integrity(settings: Settings, check: Callable[[str, str], Optional[st
     logger.warning("Play Integrity check failed (%s); not enforced, so the scan goes ahead", reason)
 
 
+# The /v1 limit names a relayed 429 may carry; anything else is reported as "service".
+V1_LIMITS = ("submits_per_minute", "reads_per_minute", "max_in_flight", "probes_per_hour")
+
+
 def _relay(reply: UpstreamReply, passed: tuple) -> JSONResponse:
-    """Pass an upstream refusal on as is when the app can act on it; anything else is 503."""
+    """Turn an upstream refusal the app can act on into one of the fixed bodies docs/api-v1.md
+    lists for /qr; anything else is 503 upstream_unavailable. Nothing of /v1's body passes as
+    text: its 400 names the host, and its other 503 details aren't the app's to act on."""
+    retry = reply.retry_after if reply.retry_after is not None else RETRY_S
     if reply.status in passed:
-        retry = reply.retry_after
-        if reply.status in (429, 503) and retry is None:
-            retry = RETRY_S
-        return _json(reply.status, reply.body, retry)
+        if reply.status == 400:
+            return _json(400, {"detail": "host_not_allowed"})
+        if reply.status == 422:
+            return _json(422, {"detail": "not_a_web_link"})
+        if reply.status == 429:
+            limit = reply.body.get("limit")
+            return _json(429, {"detail": "rate_limited", "limit": limit if limit in V1_LIMITS else "service",
+                               "retry_after": retry}, retry)
+        if reply.status == 503 and reply.body.get("detail") == "busy":
+            return _json(503, {"detail": "busy", "retry_after": retry}, retry)
+        if reply.status == 503:
+            logger.warning("Mandacaru's /v1 is unavailable (%s)", str(reply.body.get("detail"))[:100])
+            return _json(503, UPSTREAM_UNAVAILABLE, retry)
     logger.error("Mandacaru's /v1 answered %d", reply.status)
     return _json(503, UPSTREAM_UNAVAILABLE, RETRY_S)
 
