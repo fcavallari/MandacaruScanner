@@ -17,7 +17,7 @@ from ..analysis import runs
 from ..database.session import SessionLocal, init_db
 from ..database import models
 from ..scanner.artifacts import artifacts_base_dir, task_folder_for
-from . import retention, scripts
+from . import retention, scripts, v1
 from .common import PROBE_URL_PATTERN, assert_public_host, normalize_probe_url, serialize_result
 from ..scanner.netguard import url_is_allowed
 from ..scanner.profiles import PROFILES
@@ -171,6 +171,7 @@ async def lifespan(_app):
 app = FastAPI(title="Mandacaru API", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 app.include_router(scripts.router)
+app.include_router(v1.router)
 
 
 def _create_and_dispatch(req: ScanRequest) -> dict:
