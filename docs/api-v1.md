@@ -104,7 +104,7 @@ Over a limit: `429` with a `Retry-After` header and `{"detail": "rate_limited", 
 
 `503` bodies, each with `Retry-After`:
 
-- `{"detail": "busy", "retry_after": 60}`: more than 20 URL probes are waiting (`MAX_QUEUE_DEPTH_FOR_CLIENTS`); reused results are still served.
+- `{"detail": "busy", "retry_after": 60}`: more than 20 URL probes are waiting (`MAX_QUEUE_DEPTH_FOR_CLIENTS`); reused results are still served. Also when this client's other submits held its submit lock for over 5 seconds: a client's submits are checked and recorded one at a time, so simultaneous ones can't go past `max_in_flight` or `probes_per_hour`.
 - `{"detail": "limits_unavailable"}`: Redis can't be reached; nothing is let through unlimited.
 - `{"detail": "queue_unavailable"}`: the probe couldn't be queued.
 

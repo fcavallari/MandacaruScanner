@@ -630,3 +630,137 @@ def test_usage_reports_limits_and_counts(api, db, keys):
         "submits_this_minute": 2,
         "reads_this_minute": 2,  # the poll and this read
     }
+
+
+# ---------- simultaneous submits ----------
+
+def test_a_submit_locks_its_client_on_postgres_only():
+    from types import SimpleNamespace
+
+    from mandacaru.src.api.v1 import _lock_client
+
+    class FakeSession:
+        def __init__(self, dialect):
+            self.dialect, self.sql = dialect, []
+
+        def get_bind(self):
+            return SimpleNamespace(dialect=SimpleNamespace(name=self.dialect))
+
+        def execute(self, statement, params=None):
+            self.sql.append((str(statement), params))
+
+    postgres, sqlite = FakeSession("postgresql"), FakeSession("sqlite")
+    _lock_client(postgres, "client-1")
+    _lock_client(sqlite, "client-1")
+    assert postgres.sql == [
+        ("SET LOCAL lock_timeout = '5s'", None),
+        ("SELECT pg_advisory_xact_lock(:ns, hashtext(:client_id))", {"ns": 0x6D6B7631, "client_id": "client-1"}),
+    ]
+    assert sqlite.sql == []
+
+
+def test_a_submit_takes_the_lock_before_it_counts(db, sent, keys, monkeypatch):
+    # The lock only helps if it is held from before the count until the insert commits.
+    from mandacaru.src.api import v1
+    from mandacaru.src.database import models
+
+    _engine, Session = db
+    order = []
+    real_check = v1._check_work_limits
+    monkeypatch.setattr(v1, "_lock_client", lambda db, client_id: order.append("lock"))
+    monkeypatch.setattr(v1, "_check_work_limits",
+                        lambda *a: (order.append("count"), real_check(*a))[1])
+    with Session() as s:
+        client = s.query(models.ApiClient).filter_by(name="alpha").one()
+        s.expunge(client)
+    assert v1._submit(client, v1.V1ScanRequest(url=_url(1))).status_code == 202
+    assert order == ["lock", "count"]
+
+
+@pytest.fixture
+def pg(monkeypatch):
+    """A throwaway Postgres database behind the API, from MANDACARU_TEST_POSTGRES_URL. Its
+    tables are dropped and made again: never point it at a database you want to keep."""
+    import os
+
+    url = os.environ.get("MANDACARU_TEST_POSTGRES_URL")
+    if not url:
+        pytest.skip("set MANDACARU_TEST_POSTGRES_URL to a throwaway Postgres database")
+    from mandacaru.src.api import main
+    from mandacaru.src.database import session as db_session
+    from mandacaru.src.database.session import Base
+
+    engine = create_engine(url, pool_size=10)
+    Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    monkeypatch.setattr(main, "SessionLocal", Session)
+    monkeypatch.setattr(db_session, "SessionLocal", Session)
+    yield Session
+    Base.metadata.drop_all(engine)
+    engine.dispose()
+
+
+def test_simultaneous_submits_cannot_overshoot_max_in_flight(pg, sent, monkeypatch):
+    # Eight submits at once with room for two. Each one waits between its count and its
+    # insert, so without the per-client lock every one of them would see room.
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mandacaru.src.api import v1
+    from mandacaru.src.api.clients import rotate_client, set_limits
+    from mandacaru.src.database import models
+
+    with pg() as s:
+        rotate_client(s, "alpha")
+        set_limits(s, "alpha", max_in_flight=2)
+        s.commit()
+        client = s.query(models.ApiClient).filter_by(name="alpha").one()
+        s.expunge(client)
+    real_check = v1._check_work_limits
+
+    def slow_check(db, c, now):
+        real_check(db, c, now)
+        time.sleep(0.3)
+
+    monkeypatch.setattr(v1, "_check_work_limits", slow_check)
+
+    def submit(i):
+        try:
+            return v1._submit(client, v1.V1ScanRequest(url=_url(i), fresh=True)).status_code
+        except v1.Refused as refused:
+            return refused.status_code
+
+    with ThreadPoolExecutor(8) as pool:
+        codes = sorted(pool.map(submit, range(8)))
+    assert codes == [202, 202] + [429] * 6
+    with pg() as s:
+        assert s.query(models.ScanJob).count() == 2
+    assert len(sent) == 2
+
+
+def test_a_submit_that_cannot_get_the_lock_in_5s_is_busy(pg, sent):
+    from sqlalchemy import text
+
+    from mandacaru.src.api import v1
+    from mandacaru.src.api.clients import rotate_client
+    from mandacaru.src.database import models
+
+    with pg() as s:
+        rotate_client(s, "alpha")
+        s.commit()
+        client = s.query(models.ApiClient).filter_by(name="alpha").one()
+        s.expunge(client)
+    holder = pg()
+    try:  # another submit of this client, stuck while holding the lock
+        holder.execute(text("SELECT pg_advisory_xact_lock(:ns, hashtext(:cid))"),
+                       {"ns": v1.SUBMIT_LOCK_NS, "cid": client.id})
+        with pytest.raises(v1.Refused) as refused:
+            v1._submit(client, v1.V1ScanRequest(url=_url(1)))
+        assert refused.value.status_code == 503
+        assert refused.value.body == {"detail": "busy", "retry_after": v1.BUSY_RETRY_S}
+    finally:
+        holder.rollback()
+        holder.close()
+    assert sent == []
+    assert v1._submit(client, v1.V1ScanRequest(url=_url(1))).status_code == 202  # released
