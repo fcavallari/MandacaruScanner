@@ -20,17 +20,19 @@ _UNFINISHED = ("queued", "running")
 
 def verdict_of(status: str, score: Optional[float], metadata: Optional[dict]) -> str:
     """safe / suspicious / malicious by score, or unknown when there is nothing to judge: the
-    job didn't complete, or the probe never read the page (``page_read`` false), since a score of
-    0 on a page nobody looked at must not read as safe. Rows from before ``page_read`` was stored
-    are judged by their score."""
+    job didn't complete, or the probe never read the page (``page_read`` false) and found nothing
+    suspicious, since a low score on a page nobody looked at must not read as safe. A suspicious
+    or worse score stands even then: the job score is the worst visitor profile's, and redirects
+    before a dead landing are still evidence. Rows from before ``page_read`` was stored are judged
+    by their score."""
     if status != "completed" or score is None:
-        return UNKNOWN
-    if (metadata or {}).get("page_read") is False:
         return UNKNOWN
     if score >= MALICIOUS_AT:
         return MALICIOUS
     if score >= SUSPICIOUS_AT:
         return SUSPICIOUS
+    if (metadata or {}).get("page_read") is False:
+        return UNKNOWN
     return SAFE
 
 

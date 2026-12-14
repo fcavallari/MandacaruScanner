@@ -16,7 +16,11 @@ def test_thresholds_match_the_dashboard():
 def test_unseen_pages_and_failed_jobs_are_unknown():
     from mandacaru.src.api.verdict import verdict_of
     assert verdict_of("completed", 0.0, {"page_read": False}) == "unknown"
-    assert verdict_of("completed", 0.9, {"page_read": False}) == "unknown"
+    assert verdict_of("completed", 0.39, {"page_read": False}) == "unknown"
+    # Evidence found elsewhere (another visitor profile, the redirects before a dead landing)
+    # still counts when the requested profile's page wasn't read.
+    assert verdict_of("completed", 0.5, {"page_read": False}) == "suspicious"
+    assert verdict_of("completed", 0.9, {"page_read": False}) == "malicious"
     assert verdict_of("failed", None, None) == "unknown"
     assert verdict_of("completed", 0.1, {}) == "safe"  # rows from before page_read: judged by score
 
