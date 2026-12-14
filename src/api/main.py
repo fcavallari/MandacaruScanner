@@ -18,7 +18,9 @@ from ..database.session import SessionLocal, init_db
 from ..database import models
 from ..scanner.artifacts import artifacts_base_dir, task_folder_for
 from . import retention, scripts, v1
-from .common import PROBE_URL_PATTERN, assert_public_host, normalize_probe_url, serialize_result
+from .common import (
+    PROBE_URL_PATTERN, QUEUED_JOB_TIMEOUT, assert_public_host, normalize_probe_url, serialize_result,
+)
 from ..scanner.netguard import url_is_allowed
 from ..scanner.profiles import PROFILES
 from ..scanner.site_identity import host_of as _site_host  # how the survey reads the entered host
@@ -35,9 +37,6 @@ CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if 
 
 # Jobs stuck in "running" longer than this are considered dead (worker crash / lost message).
 STUCK_JOB_TIMEOUT = timedelta(minutes=int(os.getenv("STUCK_JOB_TIMEOUT_MINUTES", "15")))
-# Jobs still "queued" this long were never picked up (message lost, no worker running).
-# Longer than the running timeout: a busy queue legitimately holds jobs for a while.
-QUEUED_JOB_TIMEOUT = timedelta(minutes=int(os.getenv("QUEUED_JOB_TIMEOUT_MINUTES", "60")))
 SWEEP_INTERVAL_SECONDS = int(os.getenv("SWEEP_INTERVAL_SECONDS", "60"))
 # Every non-PNG artifact (saved page source): no scripts, no subresources, a unique origin even if
 # a browser renders it.

@@ -25,12 +25,14 @@ Base = declarative_base()
 
 ACCESS_KINDS = ("allow", "block")
 
-# A scan the proxy hasn't seen finish within this long no longer counts as in flight
-# (Mandacaru's sweeper fails a stuck job after about as long).
+# A scan the proxy hasn't seen finish within this long no longer counts as in flight, so a scan
+# whose user never polled again can't hold a slot forever. Mandacaru fails a running probe after
+# 15 minutes but a queued one only after 60, so a long-queued scan may stop counting early: that
+# can let a user past the in-flight limit for a while, never lock them out.
 IN_FLIGHT_WINDOW = datetime.timedelta(minutes=15)
 
 
-def _utcnow() -> datetime.datetime:
+def utcnow() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
 
 
@@ -39,8 +41,8 @@ class User(Base):
 
     sub = Column(String(255), primary_key=True)
     email = Column(String(320), nullable=True)
-    first_seen = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
-    last_seen = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    first_seen = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    last_seen = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class AccessEntry(Base):
@@ -50,7 +52,7 @@ class AccessEntry(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     kind = Column(String(16), nullable=False)  # allow | block
     value = Column(String(320), nullable=False)  # lowercased email, or a Google sub
-    created_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class OwnedScan(Base):
@@ -59,7 +61,7 @@ class OwnedScan(Base):
     scan_id = Column(String(64), primary_key=True)
     sub = Column(String(255), primary_key=True, index=True)
     url = Column(String(2048), nullable=False)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow, index=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
     finished = Column(Boolean, nullable=False, default=False)
 
 

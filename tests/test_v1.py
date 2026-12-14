@@ -404,6 +404,23 @@ def test_a_second_submit_attaches_to_the_queued_probe(api, db, keys, sent):
     assert api.get(f"/v1/scans/{scan_id}", headers=_auth(keys["beta"])).json()["status"] == "running"
 
 
+def test_resubmitting_your_own_finished_probe_is_not_reported_as_reused(api, db, keys, sent):
+    _engine, Session = db
+    scan_id = _submit(api, keys["alpha"]).json()["scan_id"]
+    _finish(Session, scan_id, 0.5, metadata=COMPARED)
+
+    again = _submit(api, keys["alpha"])
+    assert again.status_code == 200
+    assert again.json()["scan_id"] == scan_id
+    assert again.json()["result"]["reused"] is False
+    read = api.get(f"/v1/scans/{scan_id}", headers=_auth(keys["alpha"]))
+    assert read.json()["result"]["reused"] is False
+    assert len(sent) == 1
+
+    other = _submit(api, keys["beta"])  # someone else's probe is still reused
+    assert other.json()["result"]["reused"] is True
+
+
 # ---------- limits ----------
 
 def _set_limits(Session, name, **limits):

@@ -274,6 +274,22 @@ def test_failed_or_missing_integrity_is_403_with_reason(proxy):
     assert _owned(proxy) == []
 
 
+def test_failed_integrity_attempts_count_against_the_scan_limit(proxy):
+    # A refused attempt costs a scan, so one account can't send Google a decode per request.
+    proxy.set(scans_per_hour=3)
+    proxy.integrity.reason = "device_integrity"
+    for _ in range(3):
+        assert proxy.submit("https://example.com/").status_code == 403
+    assert len(proxy.integrity.calls) == 3
+
+    r = proxy.submit("https://example.com/")
+    assert r.status_code == 429
+    assert r.json()["limit"] == "scans_per_hour"
+    assert len(proxy.integrity.calls) == 3  # refused before the decoder was asked
+    # Every attempt is counted, the rate-limited one too (docs/api-v1.md: "refused attempts count").
+    assert proxy.client.get("/qr/me", headers=auth()).json()["scans_this_hour"] == 4
+
+
 def test_integrity_unavailable_or_not_configured_is_503_when_enforced(proxy):
     proxy.integrity.unavailable = True
     r = proxy.submit("https://example.com/")

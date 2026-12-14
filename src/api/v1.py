@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import joinedload
 
 from ..database import models
 from ..database import session as db_session
@@ -24,21 +25,22 @@ from ..database.models import utcnow
 from ..ratelimit import LimitUnavailable, RedisCounter, hit, peek
 from ..workers.celery_app import run_scan_worker
 from .clients import LIMIT_FIELDS, authenticate
-from .common import PROBE_URL_PATTERN, assert_public_host, normalize_probe_url, serialize_result
-from .verdict import UNKNOWN, compact_result, verdict_of
+from .common import (
+    PROBE_URL_PATTERN, QUEUED_JOB_TIMEOUT, assert_public_host, normalize_probe_url, serialize_result,
+)
+from .verdict import UNFINISHED, UNKNOWN, compact_result, verdict_of
 
 router = APIRouter(prefix="/v1")
 
 V1_PROFILE = "mobile-android"
 POLL_AFTER_SECONDS = 5
 FAILED_MESSAGE = "The scan could not be completed."
-_UNFINISHED = ("queued", "running")
 
 # A compared mobile-android result this young answers a request for the same URL, whoever asked.
 REUSE_WINDOW = timedelta(minutes=int(os.getenv("REUSE_WINDOW_MINUTES", "30")))
 # A queued or running job older than the sweeper's queued timeout is about to be failed; don't
-# attach to it (main.QUEUED_JOB_TIMEOUT reads the same variable).
-IN_FLIGHT_WINDOW = timedelta(minutes=int(os.getenv("QUEUED_JOB_TIMEOUT_MINUTES", "60")))
+# attach to it.
+IN_FLIGHT_WINDOW = QUEUED_JOB_TIMEOUT
 REUSE_CANDIDATES = 20
 
 # Per-client limits: the client's override column, else V1_<NAME> from the environment, else these.
@@ -180,7 +182,9 @@ def find_reusable(db, url: str, now: datetime) -> Optional[Tuple[models.ScanJob,
     a probe of the URL that is queued or running. Any requester's job counts, the dashboard's too.
     The job row carries no compare flag, so an in-flight dashboard probe started without
     comparison is attached to as well."""
-    for job in _url_jobs(db, url, now - REUSE_WINDOW, ("completed",)).limit(REUSE_CANDIDATES):
+    candidates = (_url_jobs(db, url, now - REUSE_WINDOW, ("completed",))
+                  .options(joinedload(models.ScanJob.results)).limit(REUSE_CANDIDATES))
+    for job in candidates:
         res = job.results
         if res is None:
             continue
@@ -190,30 +194,37 @@ def find_reusable(db, url: str, now: datetime) -> Optional[Tuple[models.ScanJob,
         if verdict_of(job.status, res.malicious_score, meta) == UNKNOWN:
             continue
         return job, "completed"
-    job = _url_jobs(db, url, now - IN_FLIGHT_WINDOW, _UNFINISHED).first()
+    job = _url_jobs(db, url, now - IN_FLIGHT_WINDOW, UNFINISHED).first()
     if job is not None:
         return job, "in_flight"
     return None
 
 
-def _link_reused(db, client: models.ApiClient, job_id: str) -> None:
-    """Give the caller a request row for a job it didn't start. A row it already has (a repeated
-    request) is kept as it was."""
-    existing = db.query(models.ClientScan).filter_by(client_id=client.id, job_id=job_id).one_or_none()
-    if existing is not None:
-        return
+def _link_reused(db, client: models.ApiClient, job_id: str) -> bool:
+    """Give the caller a request row for a job it didn't start, and return that row's ``reused``.
+    A row it already has (a repeated request, or its own probe) is kept as it was, so a client
+    that resubmits a URL it probed itself still reads ``reused: false``."""
+    def existing():
+        return db.query(models.ClientScan).filter_by(client_id=client.id, job_id=job_id).one_or_none()
+
+    row = existing()
+    if row is not None:
+        return row.reused
     db.add(models.ClientScan(client_id=client.id, job_id=job_id, reused=True))
     try:
         db.commit()
     except IntegrityError:  # the same client's simultaneous request made the row first
         db.rollback()
+        row = existing()
+        return row.reused if row is not None else True
+    return True
 
 
 def _answer_reused(db, client: models.ApiClient, job: models.ScanJob, state: str) -> JSONResponse:
-    _link_reused(db, client, job.id)
+    reused = _link_reused(db, client, job.id)
     if state == "completed":
         return JSONResponse(status_code=200, content={
-            "scan_id": job.id, "status": "completed", "result": compact_result(job, job.results, True)})
+            "scan_id": job.id, "status": "completed", "result": compact_result(job, job.results, reused)})
     return JSONResponse(status_code=202, content={
         "scan_id": job.id, "status": job.status, "poll_after_seconds": POLL_AFTER_SECONDS})
 
@@ -221,7 +232,7 @@ def _answer_reused(db, client: models.ApiClient, job: models.ScanJob, state: str
 def _in_flight(db, client: models.ApiClient) -> int:
     # From Postgres, not a counter, so it can't drift from the jobs themselves.
     return (db.query(func.count(models.ScanJob.id))
-            .filter(models.ScanJob.client_id == client.id, models.ScanJob.status.in_(_UNFINISHED))
+            .filter(models.ScanJob.client_id == client.id, models.ScanJob.status.in_(UNFINISHED))
             .scalar())
 
 
@@ -293,7 +304,8 @@ def _own_scan(db, client: models.ApiClient, scan_id: str):
     """The caller's request row and its job, or 404. A job the retention purge deleted is 404 too
     (its row goes with it by cascade); the dashboard's 410 isn't exposed here."""
     link = db.query(models.ClientScan).filter_by(client_id=client.id, job_id=scan_id).one_or_none()
-    job = db.get(models.ScanJob, scan_id) if link is not None else None
+    job = (db.get(models.ScanJob, scan_id, options=[joinedload(models.ScanJob.results)])
+           if link is not None else None)
     if job is None:
         raise HTTPException(status_code=404, detail="not_found")
     return link, job
@@ -321,7 +333,7 @@ def get_report(scan_id: str, client: models.ApiClient = Depends(charge_read)):
     db = db_session.SessionLocal()
     try:
         _link, job = _own_scan(db, client, scan_id)
-        if job.status in _UNFINISHED:
+        if job.status in UNFINISHED:
             raise HTTPException(status_code=409, detail="not_finished")
         if job.results is None:  # failed before a result was written
             raise HTTPException(status_code=409, detail="no_report")

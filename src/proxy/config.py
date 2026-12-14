@@ -58,22 +58,23 @@ class Settings:
 
 
 def load_settings() -> Settings:
+    d = Settings  # the dataclass's own defaults, written once
     return Settings(
-        mandacaru_api_base=_text("MANDACARU_API_BASE", "http://api:8000").rstrip("/") or "http://api:8000",
+        mandacaru_api_base=_text("MANDACARU_API_BASE", d.mandacaru_api_base).rstrip("/") or d.mandacaru_api_base,
         mandacaru_client_key=_text("MANDACARU_CLIENT_KEY"),
         google_client_ids=_list("QR_GOOGLE_CLIENT_IDS"),
         package_name=_text("QR_PACKAGE_NAME"),
         cert_digests=_list("QR_CERT_DIGESTS"),
         play_integrity_credentials=_text("PLAY_INTEGRITY_CREDENTIALS"),
-        play_integrity_enforce=_bool("PLAY_INTEGRITY_ENFORCE", True),
-        play_integrity_max_age_s=_int("PLAY_INTEGRITY_MAX_AGE_S", 300),
-        access_mode=_text("QR_ACCESS_MODE", "allowlist").lower() or "allowlist",
+        play_integrity_enforce=_bool("PLAY_INTEGRITY_ENFORCE", d.play_integrity_enforce),
+        play_integrity_max_age_s=_int("PLAY_INTEGRITY_MAX_AGE_S", d.play_integrity_max_age_s),
+        access_mode=_text("QR_ACCESS_MODE", d.access_mode).lower() or d.access_mode,
         proxy_database_url=_text("PROXY_DATABASE_URL"),
         proxy_redis_url=_text("PROXY_REDIS_URL"),
-        ua_prefix=_text("QR_UA_PREFIX", "MandacaruQRScanner/") or "MandacaruQRScanner/",
-        scans_per_hour=_int("QR_SCANS_PER_HOUR", 30),
-        scans_per_day=_int("QR_SCANS_PER_DAY", 200),
-        max_in_flight=_int("QR_MAX_IN_FLIGHT", 2),
-        requests_per_minute=_int("QR_REQUESTS_PER_MINUTE", 60),
-        retention_days=_int("QR_RETENTION_DAYS", 30),
+        ua_prefix=_text("QR_UA_PREFIX", d.ua_prefix) or d.ua_prefix,
+        scans_per_hour=_int("QR_SCANS_PER_HOUR", d.scans_per_hour),
+        scans_per_day=_int("QR_SCANS_PER_DAY", d.scans_per_day),
+        max_in_flight=_int("QR_MAX_IN_FLIGHT", d.max_in_flight),
+        requests_per_minute=_int("QR_REQUESTS_PER_MINUTE", d.requests_per_minute),
+        retention_days=_int("QR_RETENTION_DAYS", d.retention_days),
     )

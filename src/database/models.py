@@ -205,7 +205,6 @@ class ClientScan(Base):
 
     __tablename__ = "client_scans"
 
-    # BIGSERIAL on Postgres; SQLite only autoincrements a column declared INTEGER.
     id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     client_id = Column(String, ForeignKey("api_clients.id", ondelete="CASCADE"), nullable=False,
                        index=True)

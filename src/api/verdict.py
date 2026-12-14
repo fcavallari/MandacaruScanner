@@ -15,7 +15,7 @@ MALICIOUS_AT = 0.75
 SUSPICIOUS_AT = 0.4
 
 MAX_FINDINGS = 5
-_UNFINISHED = ("queued", "running")
+UNFINISHED = ("queued", "running")
 
 
 def verdict_of(status: str, score: Optional[float], metadata: Optional[dict]) -> str:
@@ -39,7 +39,7 @@ def verdict_of(status: str, score: Optional[float], metadata: Optional[dict]) ->
 def compact_result(job: models.ScanJob, res: Optional[models.ScanResult], reused: bool) -> Optional[dict]:
     """None while the job is queued or running; otherwise the verdict and a few fields to show
     with it. A job that ended without a result row (failed) is unknown with empty fields."""
-    if job.status in _UNFINISHED:
+    if job.status in UNFINISHED:
         return None
     if res is None:
         return {"verdict": verdict_of(job.status, None, None), "score": None, "final_url": None,

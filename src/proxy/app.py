@@ -47,10 +47,6 @@ SIGN_IN_REQUIRED = {"detail": "sign_in_required"}
 UPSTREAM_UNAVAILABLE = {"detail": "upstream_unavailable"}
 
 
-def _utcnow() -> datetime.datetime:
-    return datetime.datetime.now(datetime.timezone.utc)
-
-
 # Counter names, shared by the limit checks and /qr/me.
 def _requests_counter(sub: str) -> str:
     return "qr:" + sub + ":req"
@@ -141,7 +137,7 @@ def get_integrity(settings: Settings = Depends(get_settings)) -> Callable[[str, 
                                        settings.play_integrity_credentials)
         except integrity.Invalid:
             return "invalid_token"
-        now_ms = int(_utcnow().timestamp() * 1000)
+        now_ms = int(store.utcnow().timestamp() * 1000)
         return integrity.check(
             payload, package=settings.package_name, cert_digests=list(settings.cert_digests),
             expected_hash=integrity.request_hash(url), now_ms=now_ms,
@@ -167,7 +163,7 @@ def _touch_and_check(make_session: sessionmaker, mode: str, sub: str, email: Opt
     with make_session.begin() as db:
         if not store.is_allowed(db, mode, sub, email):
             return False
-        store.touch_user(db, sub, email, _utcnow())
+        store.touch_user(db, sub, email, store.utcnow())
         return True
 
 
@@ -218,7 +214,7 @@ def purge_once(make_session: Callable[[], Any], days: int,
     try:
         db = make_session()
         try:
-            removed = store.purge(db, now or _utcnow(), days)
+            removed = store.purge(db, now or store.utcnow(), days)
             db.commit()
             return removed
         except Exception:
@@ -346,16 +342,18 @@ def submit_scan(
     upstream: Upstream = Depends(get_upstream),
     check: Callable[[str, str], Optional[str]] = Depends(get_integrity),
 ):
-    url = body.url.strip()
+    sent_url = body.url
+    url = sent_url.strip()
     if not url.lower().startswith(("http://", "https://")):
         raise Refusal(422, {"detail": "not_a_web_link"})
-    # The request hash covers the URL exactly as the app sent it, before any stripping.
-    _check_integrity(settings, check, x_play_integrity, body.url)
-
+    # Charged before the integrity check, so every attempt (a refused one too) costs a scan and
+    # one account can't spend the project's Play Integrity decode quota at the request rate.
     _charge(counter, _hour_counter(user.sub), settings.scans_per_hour, HOUR_S, "scans_per_hour")
     _charge(counter, _day_counter(user.sub), settings.scans_per_day, DAY_S, "scans_per_day")
+    _check_integrity(settings, check, x_play_integrity, sent_url)
+
     with make_session() as db:
-        busy = store.in_flight(db, user.sub, _utcnow())
+        busy = store.in_flight(db, user.sub, store.utcnow())
     if busy >= settings.max_in_flight:
         raise _rate_limited("max_in_flight", RETRY_S)
 
@@ -368,7 +366,7 @@ def submit_scan(
         return _json(503, UPSTREAM_UNAVAILABLE, RETRY_S)
     with make_session.begin() as db:
         # A second submit that attached to a scan this user already owns adds nothing.
-        store.own(db, user.sub, scan_id, url, _utcnow())
+        store.own(db, user.sub, scan_id, url, store.utcnow())
         if reply.body.get("status") in FINISHED:
             store.mark_finished(db, user.sub, scan_id)
     return _json(reply.status, reply.body)
@@ -382,8 +380,9 @@ def read_scan(
     upstream: Upstream = Depends(get_upstream),
 ):
     with make_session() as db:
-        owned = store.owns(db, user.sub, scan_id) is not None
-    if not owned:
+        row = store.owns(db, user.sub, scan_id)
+        was_finished = row is not None and row.finished
+    if row is None:
         raise Refusal(404, NOT_FOUND)
     reply = upstream.get(scan_id)
     if reply.status == 404:
@@ -391,7 +390,7 @@ def read_scan(
     if reply.status != 200:
         return _relay(reply, (429, 503))
     status = reply.body.get("status")
-    if status in FINISHED:
+    if status in FINISHED and not was_finished:
         with make_session.begin() as db:
             store.mark_finished(db, user.sub, scan_id)
     return {
@@ -410,7 +409,7 @@ def me(
     counter=Depends(get_counter),
 ):
     with make_session() as db:
-        busy = store.in_flight(db, user.sub, _utcnow())
+        busy = store.in_flight(db, user.sub, store.utcnow())
     return {
         "email": user.email,
         "limits": {

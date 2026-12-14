@@ -164,6 +164,53 @@ def test_verify_id_token_maps_errors(monkeypatch):
         google_auth.verify_id_token("tok", [])
 
 
+def test_google_keys_are_fetched_once_per_max_age():
+    from types import SimpleNamespace
+
+    from mandacaru.src.proxy import google_auth
+
+    now = [1000.0]
+    calls = []
+
+    def inner(url, method="GET", body=None, headers=None, timeout=None, **kwargs):
+        calls.append((url, timeout))
+        cache = "public, max-age=600" if "certs" in url else "no-store"
+        return SimpleNamespace(status=200, data=b"{}", headers={"Cache-Control": cache})
+
+    request = google_auth.CachingRequest(inner, clock=lambda: now[0])
+    for _ in range(5):
+        request("https://www.googleapis.com/oauth2/v1/certs", method="GET")
+    assert calls == [("https://www.googleapis.com/oauth2/v1/certs", google_auth.TIMEOUT_S)]
+
+    now[0] += 601  # past max-age: fetched again
+    request("https://www.googleapis.com/oauth2/v1/certs", method="GET")
+    assert len(calls) == 2
+
+    request("https://example.com/other", method="GET")  # no max-age: never kept
+    request("https://example.com/other", method="GET")
+    assert len(calls) == 4
+
+
+def test_failed_google_key_fetch_is_not_kept():
+    from types import SimpleNamespace
+
+    from mandacaru.src.proxy import google_auth
+
+    answers = [SimpleNamespace(status=503, data=b"", headers={"Cache-Control": "max-age=600"}),
+               SimpleNamespace(status=200, data=b"{}", headers={"Cache-Control": "max-age=600"})]
+    calls = []
+
+    def inner(url, **kwargs):
+        calls.append(url)
+        return answers[len(calls) - 1]
+
+    request = google_auth.CachingRequest(inner, clock=lambda: 0.0)
+    assert request("https://www.googleapis.com/oauth2/v1/certs").status == 503
+    assert request("https://www.googleapis.com/oauth2/v1/certs").status == 200
+    assert request("https://www.googleapis.com/oauth2/v1/certs").status == 200
+    assert len(calls) == 2
+
+
 class FakeResponse:
     def __init__(self, status_code, body):
         self.status_code = status_code

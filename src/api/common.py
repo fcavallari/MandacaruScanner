@@ -1,6 +1,7 @@
 """Probe input checks and the result shape, shared by the dashboard API and the client API."""
 import os
 import re
+from datetime import timedelta
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlparse
 
@@ -8,6 +9,10 @@ from fastapi import HTTPException
 
 from ..database import models
 from ..scanner.netguard import url_is_allowed
+
+# Jobs still "queued" this long were never picked up (message lost, no worker running).
+# Longer than the running timeout: a busy queue legitimately holds jobs for a while.
+QUEUED_JOB_TIMEOUT = timedelta(minutes=int(os.getenv("QUEUED_JOB_TIMEOUT_MINUTES", "60")))
 
 # What a probe URL must look like once normalised.
 PROBE_URL_PATTERN = r"^https?://\S"
