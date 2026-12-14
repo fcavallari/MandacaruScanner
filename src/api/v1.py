@@ -28,7 +28,7 @@ from .clients import LIMIT_FIELDS, authenticate
 from .common import (
     PROBE_URL_PATTERN, QUEUED_JOB_TIMEOUT, assert_public_host, normalize_probe_url, serialize_result,
 )
-from .verdict import UNFINISHED, UNKNOWN, compact_result, verdict_of
+from .verdict import SAFE, UNFINISHED, UNKNOWN, compact_result, verdict_of
 
 router = APIRouter(prefix="/v1")
 
@@ -38,6 +38,10 @@ FAILED_MESSAGE = "The scan could not be completed."
 
 # A compared mobile-android result this young answers a request for the same URL, whoever asked.
 REUSE_WINDOW = timedelta(minutes=int(os.getenv("REUSE_WINDOW_MINUTES", "30")))
+# A safe result is reused only this long after its page was read (0: never). Anyone can probe a
+# link while it is harmless and then switch it; a reused "safe" would hand that old page to
+# everyone else. A bad verdict can't be planted that way, so it keeps REUSE_WINDOW.
+SAFE_REUSE_WINDOW = timedelta(minutes=int(os.getenv("REUSE_SAFE_WINDOW_MINUTES", "0")))
 # A queued or running job older than the sweeper's queued timeout is about to be failed; don't
 # attach to it.
 IN_FLIGHT_WINDOW = QUEUED_JOB_TIMEOUT
@@ -178,7 +182,8 @@ def _url_jobs(db, url: str, since: datetime, statuses):
 
 def find_reusable(db, url: str, now: datetime) -> Optional[Tuple[models.ScanJob, str]]:
     """An existing job that can answer a request for ``url``: ``(job, "completed")`` for a compared
-    result from the reuse window with a verdict other than unknown, else ``(job, "in_flight")`` for
+    result from the reuse window with a verdict other than unknown (a safe one only if its page was
+    read within ``SAFE_REUSE_WINDOW``), else ``(job, "in_flight")`` for
     a probe of the URL that is queued or running. Any requester's job counts, the dashboard's too.
     The job row carries no compare flag, so an in-flight dashboard probe started without
     comparison is attached to as well."""
@@ -191,7 +196,13 @@ def find_reusable(db, url: str, now: datetime) -> Optional[Tuple[models.ScanJob,
         meta = res.metadata_json or {}
         if not meta.get("variants"):  # not compared across profiles
             continue
-        if verdict_of(job.status, res.malicious_score, meta) == UNKNOWN:
+        verdict = verdict_of(job.status, res.malicious_score, meta)
+        if verdict == UNKNOWN:
+            continue
+        # Counted from the result row, written when the page was read, not from the job: a probe
+        # that waited in the queue would otherwise use up the window before it ran.
+        if verdict == SAFE and (not SAFE_REUSE_WINDOW or res.created_at is None
+                                or _as_utc(res.created_at) < now - SAFE_REUSE_WINDOW):
             continue
         return job, "completed"
     job = _url_jobs(db, url, now - IN_FLIGHT_WINDOW, UNFINISHED).first()
