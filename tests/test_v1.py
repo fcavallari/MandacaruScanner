@@ -40,11 +40,18 @@ def db(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def counter():
-    """One in-memory counter for the whole test, standing in for Redis."""
+def counter(monkeypatch):
+    """One in-memory counter for the whole test, standing in for Redis, with the clock held
+    30 s into a minute so no window ends mid-test."""
+    from types import SimpleNamespace
+
+    from mandacaru.src import ratelimit
     from mandacaru.src.api import main, v1
     from mandacaru.src.ratelimit import MemoryCounter
 
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: 60 * 28_333_333 + 30.0))
+    for name in ("V1_MAX_IN_FLIGHT", "V1_PROBES_PER_HOUR", "V1_SUBMITS_PER_MINUTE", "V1_READS_PER_MINUTE"):
+        monkeypatch.delenv(name, raising=False)
     shared = MemoryCounter()
     main.app.dependency_overrides[v1.get_counter] = lambda: shared
     yield shared
@@ -395,3 +402,193 @@ def test_a_second_submit_attaches_to_the_queued_probe(api, db, keys, sent):
     assert len(sent) == 1
     assert _links(Session, scan_id) == {_client_id(Session, "alpha"): False, _client_id(Session, "beta"): True}
     assert api.get(f"/v1/scans/{scan_id}", headers=_auth(keys["beta"])).json()["status"] == "running"
+
+
+# ---------- limits ----------
+
+def _set_limits(Session, name, **limits):
+    from mandacaru.src.api.clients import set_limits
+
+    with Session() as s:
+        assert set_limits(s, name, **limits)
+
+
+def _assert_limited(resp, limit, retry_after=None):
+    assert resp.status_code == 429
+    body = resp.json()
+    assert body["detail"] == "rate_limited"
+    assert body["limit"] == limit
+    assert resp.headers["Retry-After"] == str(body["retry_after"])
+    if retry_after is not None:
+        assert body["retry_after"] == retry_after
+    return body["retry_after"]
+
+
+def _url(i):
+    return f"http://8.8.4.{i}/"
+
+
+def _set_status(Session, job_id, status):
+    from mandacaru.src.database import models
+
+    with Session() as s:
+        s.get(models.ScanJob, job_id).status = status
+        s.commit()
+
+
+def test_submits_per_minute_limit(api, db, keys, sent):
+    _engine, Session = db
+    _set_limits(Session, "alpha", submits_per_minute=3)
+    for i in range(3):
+        assert _submit(api, keys["alpha"], url=_url(i)).status_code == 202
+    _assert_limited(_submit(api, keys["alpha"], url=_url(9)), "submits_per_minute", retry_after=30)
+    assert len(sent) == 3
+    assert _submit(api, keys["beta"], url=_url(9)).status_code == 202  # counted per client
+
+
+def test_in_flight_limit_counts_only_queued_and_running(api, db, keys, sent):
+    _engine, Session = db
+    alpha = _client_id(Session, "alpha")
+    _seed(Session, "done-before", "http://9.9.9.1/", status="completed", client_id=alpha)
+    _seed(Session, "failed-before", "http://9.9.9.2/", status="failed", client_id=alpha)
+
+    ids = [_submit(api, keys["alpha"], url=_url(i)).json()["scan_id"] for i in range(5)]
+    _set_status(Session, ids[0], "running")
+    _assert_limited(_submit(api, keys["alpha"], url=_url(5)), "max_in_flight", retry_after=30)
+    assert len(sent) == 5
+
+    _finish(Session, ids[1], 0.1)
+    assert _submit(api, keys["alpha"], url=_url(5)).status_code == 202
+
+
+def test_probes_per_hour_limit_and_retry_after(api, db, keys, sent):
+    _engine, Session = db
+    alpha = _client_id(Session, "alpha")
+    _set_limits(Session, "alpha", probes_per_hour=3)
+    _seed(Session, "hour-ago", "http://9.9.9.1/", minutes_old=61, client_id=alpha)  # outside the hour
+    _seed(Session, "earlier", "http://9.9.9.2/", minutes_old=50, client_id=alpha)
+
+    assert _submit(api, keys["alpha"], url=_url(1)).status_code == 202
+    assert _submit(api, keys["alpha"], url=_url(2)).status_code == 202
+    retry = _assert_limited(_submit(api, keys["alpha"], url=_url(3)), "probes_per_hour")
+    assert 590 <= retry <= 600  # until the 50-minute-old probe is an hour old
+    assert len(sent) == 2
+
+
+def test_reused_results_dont_count_against_work_limits(api, db, keys, sent):
+    _engine, Session = db
+    _set_limits(Session, "alpha", max_in_flight=1, probes_per_hour=1)
+    _seed(Session, "dash", "http://9.9.9.9/", minutes_old=5)
+
+    assert _submit(api, keys["alpha"], url=_url(1)).status_code == 202  # in flight 1, hour 1
+    assert _submit(api, keys["alpha"], url=_url(1)).status_code == 202  # attached, not a new probe
+    assert _submit(api, keys["beta"], url=_url(1)).status_code == 202
+    assert _submit(api, keys["alpha"], url="http://9.9.9.9/").status_code == 200  # reused result
+    _assert_limited(_submit(api, keys["alpha"], url=_url(2)), "max_in_flight")
+    assert len(sent) == 1
+
+
+def test_reads_are_limited_apart_from_submits(api, db, keys, sent):
+    _engine, Session = db
+    _set_limits(Session, "alpha", reads_per_minute=2)
+    scan_id = _submit(api, keys["alpha"]).json()["scan_id"]
+    assert api.get(f"/v1/scans/{scan_id}", headers=_auth(keys["alpha"])).status_code == 200
+    assert api.get(f"/v1/scans/{scan_id}/report", headers=_auth(keys["alpha"])).status_code == 409
+    _assert_limited(api.get(f"/v1/scans/{scan_id}", headers=_auth(keys["alpha"])), "reads_per_minute",
+                    retry_after=30)
+    _assert_limited(api.get("/v1/usage", headers=_auth(keys["alpha"])), "reads_per_minute")
+    assert _submit(api, keys["alpha"], url=_url(1)).status_code == 202
+
+
+def test_queue_guard_answers_503_but_still_serves_reuse(api, db, keys, sent):
+    _engine, Session = db
+    for i in range(19):
+        _seed(Session, f"waiting-{i}", f"http://9.9.{i}.1/", status="queued")
+    _seed(Session, "dash", "http://9.9.9.9/", minutes_old=5)
+    _seed(Session, "site", "https://site.example/", status="queued", profile="default")
+    with Session() as s:
+        from mandacaru.src.database import models
+
+        s.get(models.ScanJob, "site").kind = "site"  # only URL probes count
+        s.commit()
+
+    assert _submit(api, keys["alpha"], url=_url(1)).status_code == 202  # 20 queued now
+    assert _submit(api, keys["alpha"], url=_url(2)).status_code == 202  # 21: more than 20
+    resp = _submit(api, keys["alpha"], url=_url(3))
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "busy", "retry_after": 60}
+    assert resp.headers["Retry-After"] == "60"
+    assert len(sent) == 2
+
+    assert _submit(api, keys["alpha"], url="http://9.9.9.9/").status_code == 200
+    assert _submit(api, keys["beta"], url=_url(1)).status_code == 202  # attached to a queued probe
+    assert len(sent) == 2
+
+
+def test_per_client_overrides_beat_defaults(api, db, keys, monkeypatch):
+    from mandacaru.src.api import v1
+    from mandacaru.src.database import models
+
+    _engine, Session = db
+    monkeypatch.setenv("V1_SUBMITS_PER_MINUTE", "2")
+    _set_limits(Session, "alpha", submits_per_minute=4, reads_per_minute=7)
+
+    for i in range(4):
+        assert _submit(api, keys["alpha"], url=_url(i)).status_code == 202
+    _assert_limited(_submit(api, keys["alpha"], url=_url(9)), "submits_per_minute")
+    for i in range(2):
+        assert _submit(api, keys["beta"], url=_url(10 + i)).status_code == 202
+    _assert_limited(_submit(api, keys["beta"], url=_url(19)), "submits_per_minute")
+
+    with Session() as s:
+        alpha = s.query(models.ApiClient).filter_by(name="alpha").one()
+        assert v1.limits_for(alpha) == {"max_in_flight": 5, "probes_per_hour": 200,
+                                        "submits_per_minute": 4, "reads_per_minute": 7}
+
+
+def test_redis_down_is_503_not_500(api, db, keys, sent):
+    from mandacaru.src.api import main, v1
+    from mandacaru.src.database import models
+    from mandacaru.src.ratelimit import LimitUnavailable
+
+    class DownCounter:
+        def incr(self, key, ttl_s):
+            raise LimitUnavailable("connection refused")
+
+        def get(self, key):
+            raise LimitUnavailable("connection refused")
+
+    main.app.dependency_overrides[v1.get_counter] = lambda: DownCounter()
+    _engine, Session = db
+    for resp in (_submit(api, keys["alpha"]),
+                 api.get("/v1/scans/x", headers=_auth(keys["alpha"])),
+                 api.get("/v1/scans/x/report", headers=_auth(keys["alpha"])),
+                 api.get("/v1/usage", headers=_auth(keys["alpha"]))):
+        assert resp.status_code == 503
+        assert resp.json() == {"detail": "limits_unavailable"}
+        assert resp.headers["Retry-After"] == "30"
+    assert sent == []
+    with Session() as s:
+        assert s.query(models.ScanJob).count() == 0
+
+
+def test_usage_reports_limits_and_counts(api, db, keys):
+    _engine, Session = db
+    _set_limits(Session, "alpha", probes_per_hour=50)
+    first = _submit(api, keys["alpha"], url=_url(1)).json()["scan_id"]
+    _submit(api, keys["alpha"], url=_url(2))
+    _finish(Session, first, 0.1)
+    api.get(f"/v1/scans/{first}", headers=_auth(keys["alpha"]))
+    _submit(api, keys["beta"], url=_url(3))  # another client's work isn't counted
+
+    resp = api.get("/v1/usage", headers=_auth(keys["alpha"]))
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "client": "alpha",
+        "limits": {"max_in_flight": 5, "probes_per_hour": 50, "submits_per_minute": 120,
+                   "reads_per_minute": 1200},
+        "in_flight": 1,
+        "probes_last_hour": 2,
+        "submits_this_minute": 2,
+        "reads_this_minute": 2,  # the poll and this read
+    }

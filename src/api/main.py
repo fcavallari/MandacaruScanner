@@ -172,6 +172,7 @@ app = FastAPI(title="Mandacaru API", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 app.include_router(scripts.router)
 app.include_router(v1.router)
+app.add_exception_handler(v1.Refused, v1.refused_response)
 
 
 def _create_and_dispatch(req: ScanRequest) -> dict:

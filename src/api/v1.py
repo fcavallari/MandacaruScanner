@@ -5,23 +5,25 @@ through a ``client_scans`` row of its own; any other job ID, one that exists inc
 so IDs leak nothing. Reads give a compact verdict (``verdict.compact_result``) and never the raw
 engine error, which may hold attacker text.
 """
+import math
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 
 from ..database import models
 from ..database import session as db_session
 from ..database.models import utcnow
-from ..ratelimit import RedisCounter
+from ..ratelimit import LimitUnavailable, RedisCounter, hit, peek
 from ..workers.celery_app import run_scan_worker
-from .clients import authenticate
+from .clients import LIMIT_FIELDS, authenticate
 from .common import PROBE_URL_PATTERN, assert_public_host, normalize_probe_url, serialize_result
 from .verdict import UNKNOWN, compact_result, verdict_of
 
@@ -39,7 +41,56 @@ REUSE_WINDOW = timedelta(minutes=int(os.getenv("REUSE_WINDOW_MINUTES", "30")))
 IN_FLIGHT_WINDOW = timedelta(minutes=int(os.getenv("QUEUED_JOB_TIMEOUT_MINUTES", "60")))
 REUSE_CANDIDATES = 20
 
+# Per-client limits: the client's override column, else V1_<NAME> from the environment, else these.
+DEFAULT_LIMITS = {"max_in_flight": 5, "probes_per_hour": 200, "submits_per_minute": 120,
+                  "reads_per_minute": 1200}
+# More URL probes than this waiting in the queue and /v1 starts no new ones, so client traffic
+# can't push dashboard probes past the sweeper's queued timeout. Reused results are still served.
+MAX_QUEUE_DEPTH_FOR_CLIENTS = int(os.getenv("MAX_QUEUE_DEPTH_FOR_CLIENTS", "20"))
+IN_FLIGHT_RETRY_S = 30
+BUSY_RETRY_S = 60
+UNAVAILABLE_RETRY_S = 30
+_HOUR = timedelta(hours=1)
+
 _counter: Optional[RedisCounter] = None
+
+
+class Refused(Exception):
+    """A /v1 refusal whose body is more than a ``detail`` string; answered with a Retry-After."""
+
+    def __init__(self, status_code: int, body: dict, retry_after: int) -> None:
+        super().__init__(body.get("detail"))
+        self.status_code = status_code
+        self.body = body
+        self.retry_after = retry_after
+
+
+def refused_response(_request: Request, exc: Refused) -> JSONResponse:
+    """The app's exception handler for ``Refused`` (registered in main)."""
+    return JSONResponse(status_code=exc.status_code, content=exc.body,
+                        headers={"Retry-After": str(exc.retry_after)})
+
+
+def _rate_limited(limit: str, retry_after: int) -> Refused:
+    return Refused(429, {"detail": "rate_limited", "limit": limit, "retry_after": retry_after}, retry_after)
+
+
+def _limits_unavailable() -> Refused:
+    # Redis can't be reached: refuse rather than let requests through unlimited.
+    return Refused(503, {"detail": "limits_unavailable"}, UNAVAILABLE_RETRY_S)
+
+
+def limits_for(client: models.ApiClient) -> Dict[str, int]:
+    out = {}
+    for field in LIMIT_FIELDS:
+        override = getattr(client, field)
+        out[field] = override if override is not None else int(
+            os.getenv("V1_" + field.upper(), str(DEFAULT_LIMITS[field])))
+    return out
+
+
+def _counter_name(client: models.ApiClient, kind: str) -> str:
+    return f"v1:{client.id}:{kind}"
 
 
 def get_counter():
@@ -65,6 +116,29 @@ def require_client(authorization: Optional[str] = Header(None)) -> models.ApiCli
     return client  # detached; its columns are loaded
 
 
+def _charge(counter, client: models.ApiClient, kind: str, limit: str) -> None:
+    try:
+        retry_after = hit(counter, _counter_name(client, kind), limits_for(client)[limit], 60)
+    except LimitUnavailable:
+        raise _limits_unavailable()
+    if retry_after is not None:
+        raise _rate_limited(limit, retry_after)
+
+
+def charge_submit(client: models.ApiClient = Depends(require_client), counter=Depends(get_counter)):
+    """Count a submission against ``submits_per_minute``: every one, reused or not, before any URL
+    or DNS work."""
+    _charge(counter, client, "submit", "submits_per_minute")
+    return client
+
+
+def charge_read(client: models.ApiClient = Depends(require_client), counter=Depends(get_counter)):
+    """Count a read against ``reads_per_minute``, apart from submissions, so polling can't lock out
+    new scans."""
+    _charge(counter, client, "read", "reads_per_minute")
+    return client
+
+
 class V1ScanRequest(BaseModel):
     # Validated exactly as POST /scan's url, plus a length cap (a QR code holds about 4 KB).
     url: str = Field(..., pattern=PROBE_URL_PATTERN, max_length=2048)
@@ -76,12 +150,12 @@ class V1ScanRequest(BaseModel):
         return normalize_probe_url(v)
 
 
-def _iso(value) -> Optional[str]:
-    if value is None:
-        return None
-    if value.tzinfo is None:  # SQLite drops the zone; stored values are UTC
-        value = value.replace(tzinfo=timezone.utc)
-    return value.isoformat()
+def _as_utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)  # SQLite drops it
+
+
+def _iso(value: Optional[datetime]) -> Optional[str]:
+    return _as_utc(value).isoformat() if value is not None else None
 
 
 def _queued(job_id: str) -> dict:
@@ -144,13 +218,48 @@ def _answer_reused(db, client: models.ApiClient, job: models.ScanJob, state: str
         "scan_id": job.id, "status": job.status, "poll_after_seconds": POLL_AFTER_SECONDS})
 
 
+def _in_flight(db, client: models.ApiClient) -> int:
+    # From Postgres, not a counter, so it can't drift from the jobs themselves.
+    return (db.query(func.count(models.ScanJob.id))
+            .filter(models.ScanJob.client_id == client.id, models.ScanJob.status.in_(_UNFINISHED))
+            .scalar())
+
+
+def _probes_last_hour(db, client: models.ApiClient, now: datetime) -> Tuple[int, Optional[datetime]]:
+    """How many probes the client started in the last hour, and when the oldest of them was."""
+    count, oldest = (db.query(func.count(models.ScanJob.id), func.min(models.ScanJob.created_at))
+                     .filter(models.ScanJob.client_id == client.id,
+                             models.ScanJob.created_at >= now - _HOUR)
+                     .one())
+    return count, oldest
+
+
+def _check_work_limits(db, client: models.ApiClient, now: datetime) -> None:
+    """Refuse a new probe over the client's in-flight or hourly limit, or when the queue is too deep."""
+    limits = limits_for(client)
+    if _in_flight(db, client) >= limits["max_in_flight"]:
+        raise _rate_limited("max_in_flight", IN_FLIGHT_RETRY_S)
+    count, oldest = _probes_last_hour(db, client, now)
+    if count >= limits["probes_per_hour"]:
+        # Until the oldest probe in the hour drops out of it.
+        wait = (_as_utc(oldest) + _HOUR - now).total_seconds() if oldest is not None else 1
+        raise _rate_limited("probes_per_hour", max(1, math.ceil(wait)))
+    waiting = (db.query(func.count(models.ScanJob.id))
+               .filter(models.ScanJob.kind == "url", models.ScanJob.status == "queued")
+               .scalar())
+    if waiting > MAX_QUEUE_DEPTH_FOR_CLIENTS:
+        raise Refused(503, {"detail": "busy", "retry_after": BUSY_RETRY_S}, BUSY_RETRY_S)
+
+
 def _submit(client: models.ApiClient, req: V1ScanRequest) -> JSONResponse:
     db = db_session.SessionLocal()
     try:
+        now = utcnow()
         if not req.fresh:
-            found = find_reusable(db, req.url, utcnow())
-            if found is not None:
+            found = find_reusable(db, req.url, now)
+            if found is not None:  # no new probe, so only submits_per_minute was charged
                 return _answer_reused(db, client, *found)
+        _check_work_limits(db, client, now)
         return _create_and_dispatch(db, client, req)
     finally:
         db.close()
@@ -175,7 +284,7 @@ def _create_and_dispatch(db, client: models.ApiClient, req: V1ScanRequest) -> JS
 
 
 @router.post("/scans", status_code=202)
-async def submit_scan(req: V1ScanRequest, client: models.ApiClient = Depends(require_client)):
+async def submit_scan(req: V1ScanRequest, client: models.ApiClient = Depends(charge_submit)):
     await assert_public_host(req.url)  # async DNS lookup
     return await run_in_threadpool(_submit, client, req)  # sync DB + broker publish
 
@@ -191,7 +300,7 @@ def _own_scan(db, client: models.ApiClient, scan_id: str):
 
 
 @router.get("/scans/{scan_id}")
-def get_scan(scan_id: str, client: models.ApiClient = Depends(require_client)):
+def get_scan(scan_id: str, client: models.ApiClient = Depends(charge_read)):
     db = db_session.SessionLocal()
     try:
         link, job = _own_scan(db, client, scan_id)
@@ -208,7 +317,7 @@ def get_scan(scan_id: str, client: models.ApiClient = Depends(require_client)):
 
 
 @router.get("/scans/{scan_id}/report")
-def get_report(scan_id: str, client: models.ApiClient = Depends(require_client)):
+def get_report(scan_id: str, client: models.ApiClient = Depends(charge_read)):
     db = db_session.SessionLocal()
     try:
         _link, job = _own_scan(db, client, scan_id)
@@ -217,5 +326,28 @@ def get_report(scan_id: str, client: models.ApiClient = Depends(require_client))
         if job.results is None:  # failed before a result was written
             raise HTTPException(status_code=409, detail="no_report")
         return serialize_result(job.results)
+    finally:
+        db.close()
+
+
+@router.get("/usage")
+def get_usage(client: models.ApiClient = Depends(charge_read), counter=Depends(get_counter)):
+    """The client's limits and what it has used of each (this request counts as a read)."""
+    try:
+        submits = peek(counter, _counter_name(client, "submit"), 60)
+        reads = peek(counter, _counter_name(client, "read"), 60)
+    except LimitUnavailable:
+        raise _limits_unavailable()
+    db = db_session.SessionLocal()
+    try:
+        probes, _oldest = _probes_last_hour(db, client, utcnow())
+        return {
+            "client": client.name,
+            "limits": limits_for(client),
+            "in_flight": _in_flight(db, client),
+            "probes_last_hour": probes,
+            "submits_this_minute": submits,
+            "reads_this_minute": reads,
+        }
     finally:
         db.close()
