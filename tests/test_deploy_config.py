@@ -112,6 +112,16 @@ def test_the_proxy_lives_on_its_own_network():
     assert not any("8081" in str(p) for p in prod["services"]["caddy"]["ports"])
 
 
+def test_play_integrity_is_on_in_production_unless_env_turns_it_off():
+    # The beta can turn it off in .env; a droplet whose .env doesn't mention it enforces it.
+    import re
+
+    prod = open(os.path.join(DEPLOY, "docker-compose.prod.yml")).read()
+    lines = [line.strip() for line in prod.splitlines() if "PLAY_INTEGRITY_ENFORCE:" in line]
+    assert lines == ["PLAY_INTEGRITY_ENFORCE: ${PLAY_INTEGRITY_ENFORCE:-true}"]
+    assert not re.search(r"PLAY_INTEGRITY_ENFORCE:\s*[\"']?false", prod)
+
+
 def _remote_script():
     """The part of deploy.sh that runs on the droplet: the `bash -s <<'EOF'` heredoc."""
     lines = open(os.path.join(DEPLOY, "deploy.sh")).read().splitlines()

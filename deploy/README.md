@@ -116,7 +116,7 @@ Until the settings below are in the droplet's `.env`, every app route answers `5
    PLAY_INTEGRITY_CREDENTIALS=/run/proxy-secrets/play-integrity.json
    ```
 
-   Play Integrity is always enforced on the droplet: without these, scans answer `503 integrity_unavailable`.
+   Play Integrity is enforced on the droplet by default: without these, scans answer `503 integrity_unavailable`. For a beta that can't use Play Integrity yet, `PLAY_INTEGRITY_ENFORCE=false` in `.env` turns it off: scans go ahead without a token (or with one that fails) and the proxy logs a warning for each. Google sign-in, the allow list and the per-user limits still apply. Remove the line, or set it to `true`, before the public launch; then every scan needs a valid token again.
 
 5. **Beta testers.** The proxy starts in allow-list mode. Add each tester's Google account:
 

@@ -122,7 +122,9 @@ services:
       MANDACARU_API_BASE: http://caddy:8081
       MANDACARU_CLIENT_KEY: ${MANDACARU_CLIENT_KEY:-}
       PROXY_DATABASE_URL: postgresql+psycopg2://qr_proxy:${PROXY_DB_PASSWORD:?set PROXY_DB_PASSWORD in .env}@proxy-db:5432/qr_proxy
-      PLAY_INTEGRITY_ENFORCE: "true"
+      # On unless .env says PLAY_INTEGRITY_ENFORCE=false (the beta, before the Play Console
+      # project exists). Off, the proxy logs each scan it lets through unchecked.
+      PLAY_INTEGRITY_ENFORCE: ${PLAY_INTEGRITY_ENFORCE:-true}
     # The Play Integrity service account's JSON key goes in this folder on the droplet
     # (owned by uid 1001, the image's user; deploy.sh creates it), and .env names it:
     # PLAY_INTEGRITY_CREDENTIALS=/run/proxy-secrets/play-integrity.json
