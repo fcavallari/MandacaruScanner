@@ -110,3 +110,29 @@ def test_the_proxy_lives_on_its_own_network():
     assert "proxy" in prod["networks"]
     # The internal listener is not published on the host.
     assert not any("8081" in str(p) for p in prod["services"]["caddy"]["ports"])
+
+
+def _remote_script():
+    """The part of deploy.sh that runs on the droplet: the `bash -s <<'EOF'` heredoc."""
+    lines = open(os.path.join(DEPLOY, "deploy.sh")).read().splitlines()
+    start = next(i for i, line in enumerate(lines) if line.rstrip().endswith("bash -s <<'EOF'"))
+    end = next(i for i in range(start + 1, len(lines)) if lines[i] == "EOF")
+    return lines[start + 1:end]
+
+
+def test_the_droplet_script_is_read_whole_before_it_runs():
+    # bash -s reads the script from stdin, which `docker compose exec` also reads: outside one
+    # brace group, a command that reads stdin swallows the rest and bash still exits 0.
+    import subprocess
+
+    code = [line for line in _remote_script() if line.strip() and not line.lstrip().startswith("#")]
+    assert code[0] == "{" and code[-1] == "}"
+    assert subprocess.run(["bash", "-n"], input="\n".join(_remote_script()), text=True).returncode == 0
+
+    # The same wrapper around a command that reads stdin: the line after it still runs.
+    probe = "\n".join(["{", "set -euo pipefail", "if true; then", '  x="$(cat)"', "fi",
+                       "echo after", "}", ""])
+    out = subprocess.run(["bash", "-s"], input=probe, capture_output=True, text=True)
+    assert (out.returncode, out.stdout) == (0, "after\n")
+    unwrapped = probe.replace("{\n", "", 1).replace("\n}\n", "\n")
+    assert subprocess.run(["bash", "-s"], input=unwrapped, capture_output=True, text=True).stdout == ""

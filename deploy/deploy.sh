@@ -51,6 +51,11 @@ rsync -az --delete --exclude-from "$ROOT/deploy/rsync-exclude" "$ROOT/" "$DEPLOY
 
 echo "== starting stack"
 ssh -T "$DEPLOY_HOST" DOMAIN="$DOMAIN" REMOTE_DIR="$REMOTE_DIR" FRESH="${FRESH:-}" JSDECODER_REF="${JSDECODER_REF:-}" bash -s <<'EOF'
+# One brace group, so bash reads the whole script before running any of it. bash -s reads its
+# script from stdin, which the commands below share: `docker compose exec` reads stdin, and
+# outside a group it swallowed the rest of the script and bash exited 0 (2026-12-14: the run
+# that made the proxy's key skipped the Caddy restart, the image prune and the final ps).
+{
 set -euo pipefail
 cd "$REMOTE_DIR"
 mkdir -p yara-rules
@@ -142,6 +147,7 @@ if [ "$caddy_sum" != "$(cat /var/lib/mandacaru-caddyfile.sha256 2>/dev/null || t
 fi
 docker image prune -f >/dev/null
 $dc ps
+}
 EOF
 
 echo
