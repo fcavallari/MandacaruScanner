@@ -305,6 +305,8 @@ function FindingView({ taskId, finding, block }: { taskId: string; finding: Site
   const pagesLabel = offsite ? 'Visitors were sent there from' : block.location_kind === 'script' ? 'Loaded on' : 'Found on';
   const kept = React.useContext(Kept);
   const hashes = Array.isArray(finding.details?.script_hashes) ? finding.details.script_hashes.filter((h) => typeof h === 'string') : [];
+  const artifacts = React.useContext(Artifacts);
+  const sources = (finding.details?.sources ?? []).map((folder) => ({ folder, files: sourceFiles(artifacts, folder) })).filter((s) => s.files.length > 0);
   return (
     <li className="py-3 first:pt-0 last:pb-0 border-b border-rule last:border-b-0 flex flex-col gap-2">
       <div className="flex items-baseline gap-2.5">
@@ -316,6 +318,7 @@ function FindingView({ taskId, finding, block }: { taskId: string; finding: Site
         </span>
         <p className="text-[14px] text-ink m-0 break-words min-w-0">{finding.kind === 'yara' && /^js_wooskimmer_00[45]$/.test(finding.details?.rule ?? '') ? 'Code matched a known skimmer signature. Investigate its source and checkout; the signature alone does not establish whether payment data was stolen.' : finding.message}</p>
       </div>
+      {finding.details?.rule ? <p className="text-[12px] text-muted m-0 break-all">Rule: <span className="font-mono text-ink">{finding.details.rule}</span></p> : null}
       {finding.snippet ? <SnippetView snippet={finding.snippet} /> : null}
       <div className="text-[13px] text-muted space-y-0.5">
         {origin ? <p className="m-0">{origin}</p> : null}
@@ -330,6 +333,7 @@ function FindingView({ taskId, finding, block }: { taskId: string; finding: Site
         </div>
       ) : null}
       {hashes.length > 0 ? <ScriptLinks kept={kept} hashes={hashes} /> : null}
+      {sources.length > 0 ? <div><p className="text-[12px] text-faint m-0 mb-0.5">Captured page source{sources.length > 1 ? ` · ${sources.length - 1} more in Details` : ''}</p><PageSourceLinks taskId={taskId} files={sources[0].files} label={shotLabel(sources[0].folder + '/')} /></div> : null}
       <FindingDetails taskId={taskId} finding={finding} block={block} />
     </li>
   );
@@ -360,9 +364,7 @@ function BlockView({ taskId, block }: { taskId: string; block: SiteBlock }) {
             <p className="text-[14px] text-ink m-0 mb-2">{group[0].severity === 'compromised' ? 'Compromised' : 'Suspicious'} · {plural(group.length, 'skimmer signature match')} on the same pages and visitor profiles. The signatures alone do not establish whether payment data was stolen.</p>
             <p className="text-[13px] text-muted m-0">{group[0].details?.offsite ? 'On the website visitors were sent to, not on your site' : group[0].origin ? ORIGINS[group[0].origin] : ''} · Observed profiles: {group[0].visitors.map(profileLabel).join(', ')}</p>
             <UrlList urls={group[0].pages} more={group[0].pages_more} noun="page" />
-            <details><summary className="text-[13px] text-muted cursor-pointer">Show individual evidence and rules</summary>
-              <ul className="m-0 mt-3 p-0 list-none">{group.map((f) => <FindingView key={f.id} taskId={taskId} finding={f} block={block} />)}</ul>
-            </details>
+            <ul className="m-0 mt-3 p-0 list-none">{group.map((f) => <FindingView key={f.id} taskId={taskId} finding={f} block={block} />)}</ul>
           </li>
         ))}
         {block.findings_more > 0 ? (
@@ -606,8 +608,8 @@ function WhatWasChecked({ taskId, report }: { taskId: string; report: SiteReport
           )}
         </li>
         <li>
-          <span className="font-mono num">{checked?.scripts_scanned ?? 0}</span> {checked?.scripts_scanned === 1 ? 'script' : 'scripts'} and{' '}
-          <span className="font-mono num">{checked?.frames_scanned ?? 0}</span> {checked?.frames_scanned === 1 ? 'frame' : 'frames'} scanned
+          <span className="font-mono num">{checked?.scripts_scanned ?? 0}</span> distinct script URLs and{' '}
+          <span className="font-mono num">{checked?.frames_scanned ?? 0}</span> {checked?.frames_scanned === 1 ? 'frame' : 'frames'} observed in survey loads
         </li>
         {checked && checked.not_checked > 0 ? (
           <li>
@@ -708,6 +710,8 @@ export default function SiteReport({
   const verdictRest = ruleOnly ? safeRest.replace(/(\d+) findings?(?= on| · page count)/, (_m, n) => plural(Number(n), 'rule match')) : safeRest;
   const pageTotal = / on \d+ of (\d+) pages/.exec(safeRest);
   const hasExtraPages = pageTotal && Number(pageTotal[1]) > (report.checked?.pages?.length ?? 0);
+  const activeCheckoutIncomplete = report.checkout?.requested && ['stopped', 'skipped', 'not_finished'].includes(report.checkout.state);
+  const passiveCheckoutIncomplete = (report.checked?.pages ?? []).some((p) => p.checkout && (p.checkout_state === 'redirected' || p.checkout_state === 'not_found'));
 
   return (
     <Artifacts.Provider value={result.artifacts?.artifacts ?? []}>
@@ -721,6 +725,8 @@ export default function SiteReport({
           </span>
           <span className="text-muted font-normal">{verdictRest}</span>
         </p>
+        {v.verdict === 'clean' ? <p className="text-[14px] text-muted m-0 mt-1">No findings were reported on the pages checked. This does not establish that the whole site is clean.</p> : null}
+        {activeCheckoutIncomplete ? <p className="text-[14px] text-warning m-0 mt-1">{report.checkout?.state === 'skipped' ? 'The checkout test was skipped' : 'The checkout test did not finish'}; see the Checkout section below.</p> : passiveCheckoutIncomplete ? <p className="text-[14px] text-warning m-0 mt-1">The checkout itself was not checked in the survey; see What was checked below.</p> : null}
         {report.redirected_from ? (
           <p className="text-[13px] text-muted m-0 mt-1">
             Scanned <span className="font-mono text-ink">{report.site}</span> (<span className="font-mono">{report.redirected_from}</span> redirects here)

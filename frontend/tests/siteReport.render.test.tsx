@@ -81,3 +81,54 @@ test('omitted findings do not get renamed to rule matches', () => {
   assert.match(html, /2 findings on 1 of 2 pages/);
   assert.doesNotMatch(html, /2 rule matches/);
 });
+
+
+test('clean verdict qualifies an interrupted checkout and gives recorded context', () => {
+  const site: any = report();
+  site.verdict = { verdict: 'clean', label: 'Clean', summary: 'Clean', rules_loaded: true };
+  site.blocks = [];
+  site.checkout = { requested: true, state: 'stopped', reason: 'The checkout page did not load', record: { checkout_url: 'https://example.test/checkout/', stopped: 'no_checkout', steps: [{step: 'checkout', ok: false, why: 'no_checkout'}] }, notes: [], scripts: [], scripts_more: 0, conditions: {} };
+  const html = render(site);
+  assert.match(html, /No findings were reported on the pages checked/);
+  assert.match(html, /checkout test did not finish/);
+  assert.match(html, /Checkout URL:/);
+  assert.match(html, /no_checkout/);
+});
+
+test('a redirected passive checkout is qualified without claiming an active test ran', () => {
+  const site: any = report();
+  site.verdict = { verdict: 'clean', label: 'Clean', summary: 'Clean', rules_loaded: true };
+  site.blocks = [];
+  site.checked.pages[1] = { ...site.checked.pages[1], probe: false, checkout: true, checkout_state: 'redirected', checkout_landing: 'https://example.test/cart/' };
+  const html = render(site);
+  assert.match(html, /checkout itself was not checked in the survey/);
+  assert.doesNotMatch(html, /checkout test did not finish/);
+});
+
+test('grouped signatures expose individual evidence and rule names', () => {
+  const site = report();
+  site.blocks = [block([finding('js_wooskimmer_004'), finding('js_wooskimmer_005')])];
+  const html = render(site);
+  assert.match(html, /Rule:.*js_wooskimmer_004/);
+  assert.match(html, /Rule:.*js_wooskimmer_005/);
+  assert.doesNotMatch(html, /Show individual evidence and rules/);
+});
+
+
+test('a missing passive checkout does not promise a final URL', () => {
+  const site: any = report();
+  site.verdict = { verdict: 'clean', label: 'Clean', summary: 'Clean', rules_loaded: true };
+  site.blocks = [];
+  site.checked.pages[1] = { ...site.checked.pages[1], probe: false, checkout: true, checkout_state: 'not_found', checkout_landing: null };
+  const html = render(site);
+  assert.match(html, /checkout itself was not checked in the survey; see What was checked/);
+  assert.doesNotMatch(html, /requested and final URLs/);
+});
+
+test('a skipped checkout is not described as started', () => {
+  const site: any = report();
+  site.checkout = { requested: true, state: 'skipped', reason: null, record: null, notes: [], scripts: [], scripts_more: 0, conditions: {} };
+  const html = render(site);
+  assert.match(html, /checkout test was skipped/);
+  assert.doesNotMatch(html, /checkout test did not finish/);
+});
