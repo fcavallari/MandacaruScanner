@@ -132,3 +132,22 @@ test('a skipped checkout is not described as started', () => {
   assert.match(html, /checkout test was skipped/);
   assert.doesNotMatch(html, /checkout test did not finish/);
 });
+
+test('untrusted evidence stays inert and source links come from the artifact manifest', () => {
+  const site: any = report();
+  const payload = '<img src=x onerror=alert(1)>';
+  site.blocks[0].findings[0].details.rule = payload;
+  site.blocks[0].findings[0].details.sources = ['pages/0/default/source', 'pages/0/mobile-ios/source', 'pages/missing/source'];
+  site.checkout = { requested: true, state: 'stopped', reason: null, record: { checkout_url: payload, stopped: payload, steps: [] }, notes: [], scripts: [], scripts_more: 0, conditions: {} };
+  const artifacts = [
+    { name: 'served.html.txt', rel_path: 'pages/0/default/source/served.html.txt' },
+    { name: 'served.html.txt', rel_path: 'pages/0/mobile-ios/source/served.html.txt' },
+  ];
+  const html = renderToStaticMarkup(<SiteReport taskId="test" result={{ site, artifacts: { artifacts } } as any} />);
+  assert.doesNotMatch(html, /<img src=x/);
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(html, /pages\/0\/default\/source\/served\.html\.txt/);
+  assert.match(html, /1 more in Details/);
+  assert.doesNotMatch(html, /pages\/missing\/source/);
+  assert.match(html, /rel="noreferrer"/);
+});
