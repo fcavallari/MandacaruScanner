@@ -97,7 +97,7 @@ export function occurrenceWhere(o: ScriptOccurrence | NotKeptScript): string {
     case 'inline':
       return `${o.page_url || o.url || 'inline'}${line != null ? ` · line ${line}` : ''}`;
     case 'runtime':
-      return o.caller ? `built by ${o.caller}` : `built at runtime on ${o.page_url || 'the page'}`;
+      return o.caller ? `reported initiator: ${o.caller}` : `built at runtime on ${o.page_url || 'the page'}`;
     case 'document':
       return o.page_url || o.url || 'the page';
     case 'paste':

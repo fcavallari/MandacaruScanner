@@ -15,6 +15,7 @@ import type {
 import type { ArtifactEntry } from '../lib/api';
 import { artifactUrl } from '../lib/api';
 import { profileLabel } from '../lib/format';
+import { repairPageCount } from '../lib/reportPresentation';
 import CheckoutSection from './CheckoutSection';
 import PageSourceLinks, { sourceFiles } from './PageSourceLinks';
 import { ScriptLinks } from './ScriptsTab';
@@ -80,7 +81,7 @@ const PROBE_LABEL = "Your 'page not found' page";
 const CHECKOUT_LABEL = 'Your checkout page';
 
 function plural(n: number, noun: string): string {
-  return `${n} ${noun}${n === 1 ? '' : 's'}`;
+  return `${n} ${noun}${n === 1 ? '' : noun.endsWith('match') ? 'es' : 's'}`;
 }
 
 function SectionTitle({ children, meta }: { children: React.ReactNode; meta?: React.ReactNode }) {
@@ -207,7 +208,7 @@ function FindingDetails({ taskId, finding, block }: { taskId: string; finding: S
         {finding.origin === 'runtime' ? (
           // The builder's URL is what the page's own code calls itself, so it is named as the code that built
           // this, never as where the finding is: the finding is on the page.
-          <DetailRow label="Built by">
+          <DetailRow label="Reported initiator">
             {d?.initiator ? (
               <span className="font-mono text-[12px] text-muted break-all">{d.initiator}</span>
             ) : (
@@ -217,7 +218,7 @@ function FindingDetails({ taskId, finding, block }: { taskId: string; finding: S
             )}
           </DetailRow>
         ) : d?.initiator ? (
-          <DetailRow label="Added by">
+          <DetailRow label="Reported initiator">
             <span className="font-mono text-[12px] text-muted break-all">{d.initiator}</span>
           </DetailRow>
         ) : null}
@@ -313,15 +314,13 @@ function FindingView({ taskId, finding, block }: { taskId: string; finding: Site
         >
           {compromised ? 'Compromised' : 'Suspicious'}
         </span>
-        <p className="text-[14px] text-ink m-0 break-words min-w-0">{finding.message}</p>
+        <p className="text-[14px] text-ink m-0 break-words min-w-0">{finding.kind === 'yara' && /^js_wooskimmer_00[45]$/.test(finding.details?.rule ?? '') ? 'Code matched a known skimmer signature. Investigate its source and checkout; the signature alone does not establish whether payment data was stolen.' : finding.message}</p>
       </div>
       {finding.snippet ? <SnippetView snippet={finding.snippet} /> : null}
       <div className="text-[13px] text-muted space-y-0.5">
         {origin ? <p className="m-0">{origin}</p> : null}
-        {finding.all_visitors ? (
-          <p className="m-0">Seen by every visitor type</p>
-        ) : finding.visitors.length > 0 ? (
-          <p className="m-0">Only: {finding.visitors.map((v) => profileLabel(v)).join(', ')}</p>
+        {finding.visitors.length > 0 ? (
+          <p className="m-0">Observed profiles: {finding.visitors.map((v) => profileLabel(v)).join(', ')}. See coverage below for profiles not checked.</p>
         ) : null}
       </div>
       {showPages ? (
@@ -337,6 +336,11 @@ function FindingView({ taskId, finding, block }: { taskId: string; finding: Site
 }
 
 function BlockView({ taskId, block }: { taskId: string; block: SiteBlock }) {
+  const groups: SiteFinding[][] = [];
+  for (const f of block.findings) {
+    const group = f.kind === 'yara' && /^js_wooskimmer_00[45]$/.test(f.details?.rule ?? '') && !f.pages_more ? groups.find((g) => g.length === 1 && g[0].kind === 'yara' && /^js_wooskimmer_00[45]$/.test(g[0].details?.rule ?? '') && g[0].details?.rule !== f.details?.rule && g[0].severity === f.severity && g[0].origin === f.origin && g[0].details?.offsite === f.details?.offsite && !g[0].pages_more && JSON.stringify(g[0].pages) === JSON.stringify(f.pages) && JSON.stringify(g[0].visitors) === JSON.stringify(f.visitors) && JSON.stringify(g[0].details?.sources) === JSON.stringify(f.details?.sources)) : undefined;
+    if (group) group.push(f); else groups.push([f]);
+  }
   return (
     <div className="border border-line rounded-card">
       {block.probe ? (
@@ -351,8 +355,15 @@ function BlockView({ taskId, block }: { taskId: string; block: SiteBlock }) {
         </div>
       )}
       <ul className="m-0 p-0 list-none px-4 py-3">
-        {block.findings.map((f) => (
-          <FindingView key={f.id} taskId={taskId} finding={f} block={block} />
+        {groups.map((group) => group.length === 1 ? <FindingView key={group[0].id} taskId={taskId} finding={group[0]} block={block} /> : (
+          <li key={group[0].id} className="py-3 border-b border-rule last:border-b-0">
+            <p className="text-[14px] text-ink m-0 mb-2">{group[0].severity === 'compromised' ? 'Compromised' : 'Suspicious'} · {plural(group.length, 'skimmer signature match')} on the same pages and visitor profiles. The signatures alone do not establish whether payment data was stolen.</p>
+            <p className="text-[13px] text-muted m-0">{group[0].details?.offsite ? 'On the website visitors were sent to, not on your site' : group[0].origin ? ORIGINS[group[0].origin] : ''} · Observed profiles: {group[0].visitors.map(profileLabel).join(', ')}</p>
+            <UrlList urls={group[0].pages} more={group[0].pages_more} noun="page" />
+            <details><summary className="text-[13px] text-muted cursor-pointer">Show individual evidence and rules</summary>
+              <ul className="m-0 mt-3 p-0 list-none">{group.map((f) => <FindingView key={f.id} taskId={taskId} finding={f} block={block} />)}</ul>
+            </details>
+          </li>
         ))}
         {block.findings_more > 0 ? (
           <li className="pt-2 text-[12px] text-faint">and {plural(block.findings_more, 'more finding')} here</li>
@@ -364,8 +375,8 @@ function BlockView({ taskId, block }: { taskId: string; block: SiteBlock }) {
 
 /* ---------- external scripts ---------- */
 
-function HostView({ host }: { host: ExternalScriptHost }) {
-  const tied = host.urls.some((u) => u.finding);
+function HostView({ host, initiators }: { host: ExternalScriptHost; initiators: Set<string> }) {
+  const tied = host.urls.some((u) => u.finding || initiators.has(u.url));
   return (
     <details className="border-b border-rule last:border-b-0">
       {/* the summary stays display:list-item so it keeps its disclosure marker */}
@@ -375,7 +386,7 @@ function HostView({ host }: { host: ExternalScriptHost }) {
           <span className="font-mono num text-[12px] text-faint whitespace-nowrap">
             {plural(host.urls.length, 'script')}
             {host.your_domain ? ' · your domain' : ''}
-            {tied ? ' · tied to a finding' : ''}
+            {tied ? ' · associated with a finding' : ''}
           </span>
         </span>
       </summary>
@@ -383,6 +394,7 @@ function HostView({ host }: { host: ExternalScriptHost }) {
         {host.urls.map((u) => (
           <li key={u.url} className="text-[12px]">
             <p className="font-mono text-muted m-0 break-all">{u.url}</p>
+            {initiators.has(u.url) ? <p className="text-warning m-0">Reported as the initiator of code associated with a finding; see the evidence above.</p> : null}
             <p className="text-faint m-0">
               {u.how === 'script' ? `Added by a script${u.injected_by ? ` (${u.injected_by})` : ''}` : 'In the page HTML'}
               {u.in_frame ? ` · inside a frame from ${u.in_frame}` : ''}
@@ -398,7 +410,7 @@ function HostView({ host }: { host: ExternalScriptHost }) {
   );
 }
 
-function ExternalScripts({ data }: { data: SiteReportData['external_scripts'] }) {
+function ExternalScripts({ data, initiators }: { data: SiteReportData['external_scripts']; initiators: Set<string> }) {
   const hosts = data?.hosts ?? [];
   return (
     <div>
@@ -407,10 +419,10 @@ function ExternalScripts({ data }: { data: SiteReportData['external_scripts'] })
       </SectionTitle>
       {hosts.length > 0 ? (
         <>
-          <p className="text-[13px] text-faint m-0 mb-2">Scripts your pages load from other websites. Listed for you to recognise, not judged.</p>
+          <p className="text-[13px] text-faint m-0 mb-2">Scripts observed on your pages. Associations with findings are marked; other scripts are listed for review.</p>
           <div className="border border-line rounded-card overflow-hidden">
             {hosts.map((h) => (
-              <HostView key={h.host} host={h} />
+              <HostView key={h.host} host={h} initiators={initiators} />
             ))}
           </div>
           {data.hosts_more > 0 || data.urls_more > 0 ? (
@@ -548,13 +560,15 @@ function WhatWasChecked({ taskId, report }: { taskId: string; report: SiteReport
   const pages = checked?.pages ?? [];
   const flagged = pagesWithFindings(report.blocks ?? []);
   const skimmed = pagesWithCardFindings(report.blocks ?? []);
+  const findingsIncomplete = !!report.blocks_more || !!report.findings_more_total || (report.blocks ?? []).some((b) => !!b.findings_more || b.findings.some((f) => !!f.pages_more));
   // Clean pages fold into "N other pages clean"; the homepage always stays as the anchor.
   // A page whose card fields couldn't be checked stays in view: unchecked must not read as clean.
   // So does a checkout that sent visitors elsewhere or wasn't found: the checkout itself wasn't checked.
   const checkoutElsewhere = (p: SiteCheckedPage) =>
     !!p.checkout && (p.checkout_state === 'redirected' || p.checkout_state === 'not_found');
+  const pageHasFinding = (p: SiteCheckedPage) => flagged.has(p.url) || (!!p.probe && p.loads.some((l) => !!l.landing && flagged.has(l.landing)));
   const isClean = (p: SiteCheckedPage) =>
-    !flagged.has(p.url) && !p.card_fields_unchecked && !checkoutElsewhere(p) && p.loads.every((l) => l.state === 'checked');
+    !findingsIncomplete && !pageHasFinding(p) && !p.card_fields_unchecked && !checkoutElsewhere(p) && p.loads.every((l) => l.state === 'checked');
   const shown = pages.filter((p) => p.index === 0 || !isClean(p));
   const folded = pages.filter((p) => p.index !== 0 && isClean(p));
   const blocked = report.blocked_hosts ?? [];
@@ -625,7 +639,11 @@ const VENDOR_NAMES: Record<NonNullable<SiteChallenge['vendor']>, string> = {
  * A CDN's bot check stood between the scanner and the site. Says so plainly, says it is not a
  * sign of a hack, and tells the owner how to let a re-check through.
  */
-function ChallengeAlert({ data }: { data: SiteChallenge }) {
+function ChallengeAlert({ data, pages }: { data: SiteChallenge; pages: SiteCheckedPage[] }) {
+  const home = pages.find((p) => p.index === 0);
+  const homeChecked = home?.loads.filter((l) => l.state === 'checked').map((l) => profileLabel(l.profile)) ?? [];
+  const homePartial = home?.loads.filter((l) => l.state === 'partial').map((l) => profileLabel(l.profile)) ?? [];
+  const homeBlocked = home?.loads.filter((l) => l.reason === 'challenge').length ?? 0;
   const vendor = data.vendor ? VENDOR_NAMES[data.vendor] : null;
   const all = data.loads >= data.of;
   return (
@@ -635,8 +653,8 @@ function ChallengeAlert({ data }: { data: SiteChallenge }) {
       </p>
       <p className="text-[14px] text-muted m-0 mt-1.5 leading-relaxed">
         {all ? 'It blocked every check' : `It blocked ${data.loads} of ${data.of} checks`}
-        {data.homepage && !all ? ', including your homepage' : ''}, so we couldn't see what your visitors see
-        {all || data.homepage ? '' : ' on those pages'}. A bot check is not a sign of a hack.
+        . The affected visitor profiles could not be checked. A bot check is not a sign of a hack.
+        {data.homepage ? ` Homepage: ${[homeChecked.length ? `checked with ${homeChecked.join(', ')}` : '', homePartial.length ? `partially checked with ${homePartial.join(', ')}` : '', homeBlocked ? `${plural(homeBlocked, 'profile')} blocked` : ''].filter(Boolean).join('; ') || 'some checks were blocked'}.` : ''}
       </p>
       <p className="text-[14px] text-muted m-0 mt-2 leading-relaxed">
         {data.vendor === 'cloudflare' ? (
@@ -683,7 +701,13 @@ export default function SiteReport({
   const cleanup = (v.verdict === 'compromised' || v.verdict === 'suspicious') && result.cleanup_url;
   const blocks = report.blocks ?? [];
   const checked = <WhatWasChecked taskId={taskId} report={report} />;
-  const external = <ExternalScripts data={report.external_scripts} />;
+  const initiators = new Set(blocks.flatMap((b) => b.findings.map((f) => f.details?.initiator).filter((u): u is string => !!u)));
+  const external = <ExternalScripts data={report.external_scripts} initiators={initiators} />;
+  const ruleOnly = blocks.length > 0 && blocks.every((b) => !b.findings_more && b.findings.every((f) => f.kind === 'yara')) && !report.blocks_more && !report.findings_more_total;
+  const safeRest = repairPageCount(rest, blocks, report.checked?.pages ?? [], !!report.blocks_more || !!report.findings_more_total || blocks.some((b) => !!b.findings_more));
+  const verdictRest = ruleOnly ? safeRest.replace(/(\d+) findings?(?= on| · page count)/, (_m, n) => plural(Number(n), 'rule match')) : safeRest;
+  const pageTotal = / on \d+ of (\d+) pages/.exec(safeRest);
+  const hasExtraPages = pageTotal && Number(pageTotal[1]) > (report.checked?.pages?.length ?? 0);
 
   return (
     <Artifacts.Provider value={result.artifacts?.artifacts ?? []}>
@@ -695,7 +719,7 @@ export default function SiteReport({
           <span className={{ negative: 'text-negative', warning: 'text-warning', neutral: 'text-ink', positive: 'text-positive' }[siteVerdictTone(v.verdict, v.rules_loaded)]}>
             {v.label}
           </span>
-          <span className="text-muted font-normal">{rest}</span>
+          <span className="text-muted font-normal">{verdictRest}</span>
         </p>
         {report.redirected_from ? (
           <p className="text-[13px] text-muted m-0 mt-1">
@@ -707,7 +731,9 @@ export default function SiteReport({
             {n}
           </p>
         ))}
-        {report.challenge ? <ChallengeAlert data={report.challenge} /> : null}
+        {(report.checked?.pages ?? []).some((p) => p.probe) ? <p className="text-[13px] text-muted m-0 mt-1">The page-not-found test counts as one page, even when different URLs were used.</p> : null}
+        {hasExtraPages ? <p className="text-[13px] text-muted m-0 mt-1">The verdict includes pages with findings from additional checks; the survey coverage list below includes survey pages only.</p> : null}
+        {report.challenge ? <ChallengeAlert data={report.challenge} pages={report.checked?.pages ?? []} /> : null}
 
         {/* 2. the cleanup pointer */}
         {cleanup ? (
@@ -744,6 +770,37 @@ export default function SiteReport({
                 .join(', ')}
             </p>
           ) : null}
+        </div>
+      ) : null}
+
+      {report.wordpress ? (
+        <div>
+          <SectionTitle>WordPress vulnerabilities</SectionTitle>
+          {report.wordpress.state === 'incomplete' ? <p className="text-[14px] text-muted m-0">The WordPress vulnerability check did not finish. No conclusion can be drawn about unchecked components.</p> : null}
+          <p className="text-[13px] text-muted m-0 mt-1">{report.wordpress.reason}</p>
+          {(report.wordpress.components ?? []).length > 0 ? (
+            <ul className="mt-3 mb-0 pl-5 text-[14px] text-ink">
+              {[...(report.wordpress.components ?? [])].sort((a, b) => Number((b.vulnerabilities ?? []).length > 0) - Number((a.vulnerabilities ?? []).length > 0)).map((component) => (
+                <li key={`${component.kind}:${component.slug}`}>
+                  {component.kind}: {component.slug} · {component.version ?? 'Version not identified; check for updates.'}
+                  {component.source === 'html_asset' ? <span className="text-muted"> · {component.version ? 'Version inferred from an asset URL; confirm the installed version.' : 'Component identified from an asset URL.'}</span> : null}
+                  {component.source === 'html_generator' ? <span className="text-muted"> · Version reported by the page; confirm the installed version.</span> : null}
+                  {component.check_state && component.check_state !== 'checked' ? <span className="text-warning"> · Check incomplete: {component.check_state.replace(/_/g, ' ')}</span> : null}
+                  {(component.vulnerabilities ?? []).length > 0 ? (
+                    <ul className="mt-1 mb-2 pl-5">
+                      {component.vulnerabilities?.map((v, i) => (
+                        <li key={`${v.id ?? 'finding'}:${i}`} className="text-warning">
+                          {v.title ?? 'Known vulnerability'} · {v.severity ?? 'Severity unavailable'} · {v.fixed_in ? `Fixed in ${v.fixed_in}` : 'Fix version unavailable'}{v.status === 'uncertain' ? ' · Version match uncertain' : ''}
+                          {v.description ? <p className="text-muted m-0">{v.description}</p> : null}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          <p className="text-[13px] text-muted m-0 mt-2">This external check may not find every component.</p>
         </div>
       ) : null}
 

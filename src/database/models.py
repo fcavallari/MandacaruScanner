@@ -172,6 +172,7 @@ class ExpiredScan(Base):
     site_host = Column(String, nullable=True)
     compare = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     checkout = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    wordpress_mode = Column(String, nullable=False, default="passive", server_default="passive")
     created_at = Column(DateTime(timezone=True), nullable=True)  # when the scan ran
     # Indexed for the cleanup that drops records after a year.
     expired_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, index=True,

@@ -64,6 +64,15 @@ def test_the_dashboard_password_guards_only_the_dashboard_and_its_api():
     assert "basic_auth" not in handles[""]
     assert "api:8000" in handles["/v1/*"]
     assert "proxy:8000" in handles["/qr/*"]
+    assert "reverse_proxy frontend:8080" in handles["*"]
+
+
+def test_frontend_port_matches_the_public_mapping():
+    yaml = pytest.importorskip("yaml")
+    root = os.path.dirname(DEPLOY)
+    with open(os.path.join(root, "docker-compose.yml")) as stream:
+        frontend = yaml.safe_load(stream)["services"]["frontend"]
+    assert "5173:8080" in frontend["ports"]
 
 
 def test_the_internal_listener_serves_only_v1():
@@ -146,3 +155,16 @@ def test_the_droplet_script_is_read_whole_before_it_runs():
     assert (out.returncode, out.stdout) == (0, "after\n")
     unwrapped = probe.replace("{\n", "", 1).replace("\n}\n", "\n")
     assert subprocess.run(["bash", "-s"], input=unwrapped, capture_output=True, text=True).stdout == ""
+
+
+def test_wpscan_token_is_only_exposed_to_site_worker():
+    yaml = pytest.importorskip('yaml')
+    root = os.path.dirname(DEPLOY)
+    with open(os.path.join(root, 'docker-compose.yml')) as stream:
+        services = yaml.safe_load(stream)['services']
+    for name, service in services.items():
+        env = service.get('environment', {})
+        if name == 'site-worker':
+            assert env.get('WPSCAN_API_TOKEN') == '${WPSCAN_API_TOKEN:-${WPSCAN_API:-}}'
+        else:
+            assert 'WPSCAN_API_TOKEN' not in env

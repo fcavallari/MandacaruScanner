@@ -295,7 +295,7 @@ def _compare_checkout(db, job, report) -> None:
 
 
 @celery_app.task(name="mandacaru.site_scan", soft_time_limit=240, time_limit=300)
-def run_site_scan_worker(job_id: str, homepage_url: str, checkout: bool = False):
+def run_site_scan_worker(job_id: str, homepage_url: str, checkout: bool = False, wordpress_mode: str = "passive"):
     """Quick-check a whole site from its homepage; same lifecycle and idempotency as run_scan_worker.
 
     ``checkout`` (default False, so a message queued before the flag existed still runs) adds the
@@ -305,6 +305,8 @@ def run_site_scan_worker(job_id: str, homepage_url: str, checkout: bool = False)
     from mandacaru.src.scanner.engine import MandacaruEngine
     from mandacaru.src.scanner.card_match import pick_test_card
     from mandacaru.src.scanner.site_engine import SiteScanner
+    from mandacaru.src.scanner.site_identity import host_of, on_site
+    from mandacaru.src.scanner.wpscan_runner import scan as scan_wordpress
     from mandacaru.src.database.session import SessionLocal
     from mandacaru.src.database import models, ScanResult
     from mandacaru.src.database.models import utcnow
@@ -329,6 +331,22 @@ def run_site_scan_worker(job_id: str, homepage_url: str, checkout: bool = False)
         outcome = run_async(SiteScanner(engine).scan(homepage_url, checkout=checkout,
                                                      checkout_card=pick_test_card(job_id)))
         site = outcome.report.get("site")
+        if isinstance(site, str) and on_site(host_of(outcome.final_url), site) and not outcome.raw_error:
+            try:
+                options = {"fallback_components": outcome.wordpress_components} if outcome.wordpress_components else {}
+                outcome.report["wordpress"] = run_async(scan_wordpress(outcome.final_url, wordpress_mode, **options))
+            except SoftTimeLimitExceeded:
+                raise
+            except Exception:
+                outcome.report["wordpress"] = {
+                    "state": "incomplete", "mode": wordpress_mode,
+                    "reason": "WordPress vulnerability check is not available.",
+                }
+        else:
+            outcome.report["wordpress"] = {
+                "state": "incomplete", "mode": wordpress_mode,
+                "reason": "WordPress vulnerability check is not available.",
+            }
         if isinstance(site, str) and site:
             job.site_host = site  # the host the report is about; the next run's lookup key
         _compare_checkout(db, job, outcome.report)

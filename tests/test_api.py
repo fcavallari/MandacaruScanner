@@ -1362,3 +1362,101 @@ def test_scan_rejects_unknown_profile(client):
     # Used to fall back to "default" silently, reporting a persona that never ran.
     resp = client.post("/scan", json={"url": "http://8.8.8.8/", "profile": "no-such-persona"})
     assert resp.status_code == 422
+
+
+def test_site_scan_wordpress_mode_defaults_and_validation(client, monkeypatch):
+    from mandacaru.src.api import main
+
+    sent = []
+
+    class FakeTask:
+        @staticmethod
+        def delay(*args, **kwargs):
+            sent.append((args, kwargs))
+
+    async def allowed(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(main, 'run_site_scan_worker', FakeTask)
+    monkeypatch.setattr(main, '_assert_public_host', allowed)
+    default = client.post('/site-scan', json={'site': 'example.com'})
+    broad = client.post('/site-scan', json={'site': 'example.com', 'wordpress_mode': 'broad'})
+    invalid = client.post('/site-scan', json={'site': 'example.com', 'wordpress_mode': 'other'})
+    assert default.status_code == broad.status_code == 201
+    assert sent[0][1] == {}
+    assert sent[1][1] == {'wordpress_mode': 'broad'}
+    assert invalid.status_code == 422
+
+
+def test_site_worker_reports_unavailable_wordpress_check(db, fake_site_scanner):
+    from mandacaru.src.database import models
+    from mandacaru.src.workers.celery_app import run_site_scan_worker
+
+    _, Session = db
+    session = Session()
+    session.add(models.ScanJob(id='wp1', target_url='https://s.com/', profile='default',
+                               kind='site', status='queued'))
+    session.commit()
+    session.close()
+    assert run_site_scan_worker('wp1', 'https://s.com/', wordpress_mode='broad') == 'Success: wp1'
+    session = Session()
+    result = session.query(models.ScanJob).filter_by(id='wp1').one().results
+    assert result.metadata_json['site']['wordpress'] == {
+        'state': 'incomplete', 'mode': 'broad',
+        'reason': 'WordPress vulnerability check is not available.',
+    }
+    session.close()
+
+
+def test_site_worker_invokes_isolated_wordpress_inventory(db, fake_site_scanner, monkeypatch):
+    from mandacaru.src.database import models
+    from mandacaru.src.scanner import wpscan_runner
+    from mandacaru.src.scanner.site_engine import SiteOutcome
+    from mandacaru.src.workers.celery_app import run_site_scan_worker
+
+    seen = []
+
+    async def fake_scan(url, mode):
+        seen.append((url, mode))
+        return {'state': 'incomplete', 'mode': mode, 'reason': 'Database not checked.', 'components': []}
+
+    monkeypatch.setattr(wpscan_runner, 'scan', fake_scan)
+    fake_site_scanner.behaviour = lambda url: SiteOutcome(
+        report={'site': 's.com', 'verdict': {'verdict': 'clean'}}, homepage_url=url, final_url=url,
+        worst_score=0.0, redirect_chain=False, artifact_manifest={}, raw_error=None)
+    _, Session = db
+    session = Session()
+    session.add(models.ScanJob(id='wp2', target_url='https://s.com/', profile='default', kind='site', status='queued'))
+    session.commit()
+    session.close()
+    assert run_site_scan_worker('wp2', 'https://s.com/', wordpress_mode='broad') == 'Success: wp2'
+    assert seen == [('https://s.com/', 'broad')]
+    session = Session()
+    assert session.get(models.ScanJob, 'wp2').results.metadata_json['site']['wordpress']['reason'] == 'Database not checked.'
+    session.close()
+
+
+def test_wordpress_runner_failure_does_not_fail_site_survey(db, fake_site_scanner, monkeypatch):
+    from mandacaru.src.database import models
+    from mandacaru.src.scanner import wpscan_runner
+    from mandacaru.src.scanner.site_engine import SiteOutcome
+    from mandacaru.src.workers.celery_app import run_site_scan_worker
+
+    async def fail(*args):
+        raise RuntimeError('sensitive error')
+
+    monkeypatch.setattr(wpscan_runner, 'scan', fail)
+    fake_site_scanner.behaviour = lambda url: SiteOutcome(
+        report={'site': 's.com', 'verdict': {'verdict': 'clean'}}, homepage_url=url, final_url=url,
+        worst_score=0.0, redirect_chain=False, artifact_manifest={}, raw_error=None)
+    _, Session = db
+    session = Session()
+    session.add(models.ScanJob(id='wp3', target_url='https://s.com/', profile='default', kind='site', status='queued'))
+    session.commit()
+    session.close()
+    assert run_site_scan_worker('wp3', 'https://s.com/') == 'Success: wp3'
+    session = Session()
+    result = session.get(models.ScanJob, 'wp3').results.metadata_json['site']
+    assert result['wordpress']['state'] == 'incomplete'
+    assert 'sensitive error' not in str(result)
+    session.close()

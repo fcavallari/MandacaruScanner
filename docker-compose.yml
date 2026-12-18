@@ -107,6 +107,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       ARTIFACTS_DIR: /app/artifacts
       YARA_RULES_DIR: /app/yara-rules
+      WPSCAN_API_TOKEN: ${WPSCAN_API_TOKEN:-${WPSCAN_API:-}}
     security_opt:
       - seccomp:./seccomp_profile.json
       - no-new-privileges:true
@@ -153,7 +154,7 @@ services:
   frontend:
     build: ./frontend
     ports:
-      - "5173:80"
+      - "5173:8080"
     depends_on:
       - api
 
