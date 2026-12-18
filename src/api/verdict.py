@@ -17,6 +17,35 @@ SUSPICIOUS_AT = 0.4
 MAX_FINDINGS = 5
 UNFINISHED = ("queued", "running")
 
+COMPROMISED = "compromised"
+SITE_ALERT_VERDICTS = (COMPROMISED, SUSPICIOUS)
+
+
+def alert_level_of(kind: Optional[str], status: str, score: Optional[float],
+                   metadata: Optional[dict]) -> Optional[str]:
+    """The level stored in ``scan_jobs.alert_level``: "compromised", "suspicious" or None. Only a
+    completed site survey or URL probe has one. A survey's is its site verdict when that is
+    compromised or suspicious (the verdict wins over the score; couldn't check, partly checked and
+    clean have none). A URL probe's (kind "url" or None) is by score: compromised from MALICIOUS_AT,
+    suspicious from SUSPICIOUS_AT. Paste jobs and unfinished or failed jobs have none.
+
+    The dashboard mirrors this in ``alertLevelOf`` in frontend/src/lib/format.ts, and the backfill
+    SQL in src/database/alert_backfill.py mirrors it too; change all three together."""
+    if status != "completed":
+        return None
+    if kind == "site":
+        site = (metadata or {}).get("site")
+        verdict = site.get("verdict") if isinstance(site, dict) else None
+        level = verdict.get("verdict") if isinstance(verdict, dict) else None
+        return level if level in SITE_ALERT_VERDICTS else None
+    if kind not in (None, "url") or score is None:
+        return None
+    if score >= MALICIOUS_AT:
+        return COMPROMISED
+    if score >= SUSPICIOUS_AT:
+        return SUSPICIOUS
+    return None
+
 
 def verdict_of(status: str, score: Optional[float], metadata: Optional[dict]) -> str:
     """safe / suspicious / malicious by score, or unknown when there is nothing to judge: the

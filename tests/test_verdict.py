@@ -25,6 +25,42 @@ def test_unseen_pages_and_failed_jobs_are_unknown():
     assert verdict_of("completed", 0.1, {}) == "safe"  # rows from before page_read: judged by score
 
 
+def _site(verdict):
+    return {"site": {"verdict": {"verdict": verdict, "label": verdict.title()}}}
+
+
+def test_site_survey_alert_level_is_its_verdict():
+    from mandacaru.src.api.verdict import alert_level_of
+    assert alert_level_of("site", "completed", 0.2, _site("compromised")) == "compromised"
+    assert alert_level_of("site", "completed", 0.2, _site("suspicious")) == "suspicious"
+    for verdict in ("clean", "partly_checked", "couldnt_check"):
+        assert alert_level_of("site", "completed", 0.2, _site(verdict)) is None
+    assert alert_level_of("site", "completed", 0.2, {"kind": "site"}) is None
+    assert alert_level_of("site", "completed", 0.2, None) is None
+
+
+def test_site_verdict_wins_over_the_score():
+    from mandacaru.src.api.verdict import alert_level_of
+    assert alert_level_of("site", "completed", 0.9, _site("clean")) is None
+
+
+def test_url_probe_alert_level_follows_the_thresholds():
+    from mandacaru.src.api.verdict import alert_level_of
+    assert alert_level_of("url", "completed", 0.75, None) == "compromised"
+    assert alert_level_of("url", "completed", 0.74, None) == "suspicious"
+    assert alert_level_of("url", "completed", 0.4, None) == "suspicious"
+    assert alert_level_of("url", "completed", 0.39, None) is None
+    assert alert_level_of("url", "completed", None, None) is None
+    assert alert_level_of(None, "completed", 0.8, None) == "compromised"
+
+
+def test_paste_and_unfinished_jobs_have_no_alert_level():
+    from mandacaru.src.api.verdict import alert_level_of
+    assert alert_level_of("paste", "completed", 0.9, None) is None
+    for status in ("failed", "running", "queued"):
+        assert alert_level_of("url", status, 0.9, None) is None
+
+
 def _hop(url, mechanism):
     return {"url": url, "mechanism": mechanism, "evidence": json.dumps({})}
 

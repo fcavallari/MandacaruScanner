@@ -29,6 +29,9 @@ class ScanJob(Base):
     # previous one. NULL for URL probes and for surveys from before the column existed.
     site_host = Column(String, nullable=True, index=True)
     status = Column(String, index=True)  # queued, running, completed, failed
+    # "compromised" | "suspicious" | NULL: written by the worker when the job completes, from
+    # verdict.alert_level_of, and filtered by /tasks?alert= (Alembic 0006 adds it and backfills).
+    alert_level = Column(String, nullable=True, index=True)
     error = Column(Text, nullable=True)  # populated when status == "failed"
     # Not-kept script entries past the 200 a load lists (LoadCaptures.not_kept_more), summed over
     # the job's loads by the script sink (Alembic 0004), so the Scripts tab can say some are missing.
