@@ -2,7 +2,7 @@ import asyncio
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Literal, Optional
 
 import uuid
 
@@ -17,7 +17,7 @@ from ..analysis import runs
 from ..database.session import SessionLocal, init_db
 from ..database import models
 from ..scanner.artifacts import artifacts_base_dir, task_folder_for
-from . import retention, scripts, v1
+from . import retention, scripts, v1, verdict
 from .common import (
     PROBE_URL_PATTERN, QUEUED_JOB_TIMEOUT, assert_public_host, normalize_probe_url, serialize_result,
 )
@@ -291,13 +291,20 @@ def get_scan_results(task_id: str):
 
 
 @app.get("/tasks")
-def list_recent_tasks(limit: int = Query(20, ge=1, le=100), before: Optional[datetime] = None):
+def list_recent_tasks(limit: int = Query(20, ge=1, le=100), before: Optional[datetime] = None,
+                      alert: Optional[Literal["flagged", "compromised"]] = None):
     """Most recent jobs (newest first), with results attached where available. ``before`` (a
-    ``created_at`` from the previous page) pages back through the retention window."""
+    ``created_at`` from the previous page) pages back through the retention window. ``alert``
+    keeps only jobs at that level: ``flagged`` is compromised or suspicious, ``compromised`` only
+    the first."""
     db = SessionLocal()
     try:
         query = db.query(models.ScanJob).options(joinedload(models.ScanJob.results),
                                                  joinedload(models.ScanJob.client))  # one query
+        if alert == "flagged":
+            query = query.filter(models.ScanJob.alert_level.in_(verdict.ALERT_LEVELS))
+        elif alert == "compromised":
+            query = query.filter(models.ScanJob.alert_level == verdict.COMPROMISED)
         if before is not None:
             if before.tzinfo is None:
                 before = before.replace(tzinfo=timezone.utc)

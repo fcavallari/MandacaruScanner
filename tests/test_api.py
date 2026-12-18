@@ -207,6 +207,34 @@ def test_worker_success_writes_result_and_replaces_stale_row(db, fake_engine):
     s.close()
 
 
+def test_url_worker_stores_the_alert_level_when_the_job_completes(db, fake_engine):
+    from mandacaru.src.scanner.models import ScanResult
+    from mandacaru.src.workers.celery_app import run_scan_worker
+
+    _engine, Session = db
+    _add_job(Session, "hot", "queued", datetime.now(timezone.utc))
+    fake_engine.behaviour = lambda url, _profile: ScanResult(target_url=url, final_url=url, malicious_score=0.8)
+
+    assert run_scan_worker("hot", "https://hot.example/", "default") == "Success: hot"
+    job = _job(Session, "hot")
+    assert (job.status, job.alert_level) == ("completed", "compromised")
+
+
+def test_a_failed_worker_leaves_the_alert_level_empty(db, fake_engine):
+    from mandacaru.src.workers.celery_app import run_scan_worker
+
+    _engine, Session = db
+    _add_job(Session, "broke", "queued", datetime.now(timezone.utc))
+
+    def scan(_url, _profile):
+        raise RuntimeError("boom")
+
+    fake_engine.behaviour = scan
+    assert run_scan_worker("broke", "https://broke.example/", "default").startswith("Failed:")
+    job = _job(Session, "broke")
+    assert (job.status, job.alert_level) == ("failed", None)
+
+
 @pytest.fixture
 def fake_site_scanner(monkeypatch):
     from mandacaru.src.scanner import engine as engine_mod
@@ -313,6 +341,13 @@ def test_site_report_checkout_section_reaches_the_api_without_card_numbers(db, f
     assert finding["kind"] == "card_exfil" and finding["snippet"]["text"].endswith("4444")
     text = json.dumps(out)
     assert card not in text and '"body"' not in text and "snapshots" not in json.dumps(checkout)
+
+
+def test_site_worker_stores_the_site_verdict_as_the_alert_level(db, fake_site_scanner):
+    _engine, Session = db
+    _run_site(db, fake_site_scanner, "sus", {"site": "s.com", "verdict": {"verdict": "suspicious"}})
+    job = _job(Session, "sus")
+    assert (job.status, job.alert_level) == ("completed", "suspicious")
 
 
 def test_site_worker_failure_marks_job_failed_with_truncated_error(db, fake_site_scanner):
@@ -1098,6 +1133,64 @@ def test_task_list_is_one_query_and_matches_results_shape(client, db):
     detail = client.get("/tasks/j1/results").json()["result"]
     assert listed[1]["result"] == detail
     assert detail["findings"] == ["f1"]
+
+
+@pytest.fixture
+def alert_jobs(db):
+    """Five jobs, newest first: suspicious, clean, compromised, failed, paste. The alert level is set
+    as the workers set it: only a completed job that is flagged has one."""
+    from mandacaru.src.database import models
+
+    _engine, Session = db
+    now = datetime.now(timezone.utc)
+    s = Session()
+    for age, (job_id, status, kind, level) in enumerate([
+        ("sus", "completed", "site", "suspicious"),
+        ("clean", "completed", "url", None),
+        ("comp", "completed", "url", "compromised"),
+        ("failed", "failed", "url", None),
+        ("paste", "completed", "paste", None),
+    ]):
+        s.add(models.ScanJob(id=job_id, target_url=f"https://{job_id}.example/", status=status, kind=kind,
+                             alert_level=level, created_at=now - timedelta(minutes=age), updated_at=now))
+    s.commit()
+    s.close()
+
+
+def test_task_list_filters_by_alert_level(client, alert_jobs):
+    def ids(**params):
+        return [t["task_id"] for t in client.get("/tasks", params=params).json()["tasks"]]
+
+    assert ids() == ["sus", "clean", "comp", "failed", "paste"]
+    assert ids(alert="flagged") == ["sus", "comp"]
+    assert ids(alert="compromised") == ["comp"]
+    assert client.get("/tasks", params={"alert": "bogus"}).status_code == 422
+
+
+def test_filtered_task_list_pages_back_over_the_matches_only(client, alert_jobs):
+    first = client.get("/tasks", params={"alert": "flagged", "limit": 1}).json()["tasks"]
+    assert [t["task_id"] for t in first] == ["sus"]
+    second = client.get("/tasks", params={"alert": "flagged", "limit": 1,
+                                          "before": first[0]["created_at"]}).json()["tasks"]
+    assert [t["task_id"] for t in second] == ["comp"]  # the clean job between them is skipped
+
+
+def test_filtered_task_list_is_still_one_query(client, db, alert_jobs):
+    engine, _Session = db
+    selects = []
+
+    def count(_conn, _cursor, statement, *_args):
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        listed = client.get("/tasks", params={"alert": "flagged"}).json()["tasks"]
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+
+    assert [t["task_id"] for t in listed] == ["sus", "comp"]
+    assert len(selects) == 1
 
 
 def test_task_list_names_the_client(client, db):

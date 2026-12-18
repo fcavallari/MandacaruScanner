@@ -1,4 +1,4 @@
-import type { Hop, TaskState } from './api';
+import type { FindingSeverity, Hop, TaskState } from './api';
 
 /* ---------- URL anatomy ---------- */
 
@@ -140,6 +140,24 @@ export function verdictOf(score: number): Verdict {
   if (score >= 0.4) return 'Suspicious';
   if (score > 0) return 'Watch';
   return 'Benign';
+}
+
+export type AlertLevel = FindingSeverity;
+
+/**
+ * Mirrors `alert_level_of` in src/api/verdict.py and the backfill SQL in
+ * src/database/alert_backfill.py (what `scan_jobs.alert_level` and `/tasks?alert=` use), so change
+ * them together, like `verdictOf`.
+ */
+export function alertLevelOf(task: TaskState): AlertLevel | null {
+  if (task.status !== 'completed' || !task.result) return null;
+  if (task.kind === 'paste') return null;
+  if (task.kind === 'site') {
+    const v = task.result.site?.verdict?.verdict;
+    return v === 'compromised' || v === 'suspicious' ? v : null;
+  }
+  const v = verdictOf(task.result.malicious_score ?? 0);
+  return v === 'Malicious' ? 'compromised' : v === 'Suspicious' ? 'suspicious' : null;
 }
 
 /** polarity class for a score: colour says bad, not up. */

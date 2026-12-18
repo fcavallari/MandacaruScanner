@@ -119,6 +119,7 @@ def run_scan_worker(job_id: str, url: str, profile: str, task_folder: Optional[s
     defaults to off so those older messages keep their meaning.
     """
     # Import INSIDE task to prevent serialization errors in Celery workers
+    from mandacaru.src.api.verdict import alert_level_of
     from mandacaru.src.scanner.engine import MandacaruEngine
     from mandacaru.src.database.session import SessionLocal
     from mandacaru.src.database import models, ScanResult
@@ -176,6 +177,8 @@ def run_scan_worker(job_id: str, url: str, profile: str, task_folder: Optional[s
         )
         db.add(res_entry)
 
+        job.alert_level = alert_level_of("url", "completed", res_entry.malicious_score,
+                                         res_entry.metadata_json)
         job.status = "completed"
         job.error = None
         db.commit()
@@ -298,6 +301,7 @@ def run_site_scan_worker(job_id: str, homepage_url: str, checkout: bool = False)
     ``checkout`` (default False, so a message queued before the flag existed still runs) adds the
     checkout test run; its scripts are then compared with the site's previous checkout run."""
     # Import INSIDE task to prevent serialization errors in Celery workers
+    from mandacaru.src.api.verdict import alert_level_of
     from mandacaru.src.scanner.engine import MandacaruEngine
     from mandacaru.src.scanner.card_match import pick_test_card
     from mandacaru.src.scanner.site_engine import SiteScanner
@@ -331,7 +335,7 @@ def run_site_scan_worker(job_id: str, homepage_url: str, checkout: bool = False)
 
         # Delete any stale row first so a re-queued message (acks_late) can't collide on the PK.
         db.query(ScanResult).filter_by(job_id=job.id).delete()
-        db.add(ScanResult(
+        site_result = ScanResult(
             id=f"res_{job_id}",
             job_id=job.id,
             target_url=homepage_url,
@@ -346,8 +350,11 @@ def run_site_scan_worker(job_id: str, homepage_url: str, checkout: bool = False)
                 "blocked_hosts": outcome.report.get("blocked_hosts", []),
                 "scan_time": utcnow().isoformat(),
             },
-        ))
+        )
+        db.add(site_result)
 
+        job.alert_level = alert_level_of("site", "completed", site_result.malicious_score,
+                                         site_result.metadata_json)
         job.status = "completed"
         job.error = None
         db.commit()
