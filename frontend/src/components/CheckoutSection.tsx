@@ -19,7 +19,7 @@ const NO_CARD = 'No test card was entered';
 
 // States the backend has no wording for (it sends `reason: null`).
 const NOT_WOOCOMMERCE = "This site doesn't look like a WooCommerce store, so there was no checkout to test.";
-const NOT_FINISHED = "The checkout test didn't finish, so nothing was checked at the checkout.";
+const NOT_FINISHED = "The checkout test didn't finish; its coverage is incomplete.";
 const STOPPED = 'The checkout test stopped before it finished.';
 
 const STEP_LABELS: Record<string, string> = {
@@ -258,8 +258,9 @@ export default function CheckoutSection({
   const reason = checkout.reason;
   const record = checkout.record;
   const ranOrStopped = state === 'ran' || state === 'stopped';
+  const checkoutUrl = typeof record?.checkout_url === 'string' ? record.checkout_url : null;
   const line =
-    state === 'skipped' ? reason : state === 'not_woocommerce' ? NOT_WOOCOMMERCE : state === 'not_finished' ? NOT_FINISHED : state === 'stopped' ? reason ?? STOPPED : null;
+    state === 'skipped' ? reason ?? 'The checkout test was skipped.' : state === 'not_woocommerce' ? NOT_WOOCOMMERCE : state === 'not_finished' ? NOT_FINISHED : state === 'stopped' ? reason ?? STOPPED : null;
 
   return (
     <div>
@@ -267,6 +268,8 @@ export default function CheckoutSection({
       <div className="border border-line rounded-card px-4 py-3 flex flex-col gap-4">
         {line ? <p className="text-[14px] text-ink m-0 break-words">{line}</p> : null}
         {ranOrStopped ? <Steps steps={record?.steps ?? []} stopped={record?.stopped ?? null} reason={reason} /> : null}
+        {state === 'stopped' && checkoutUrl ? <p className="text-[13px] text-muted m-0 break-all">Checkout URL: <span className="font-mono">{checkoutUrl}</span></p> : null}
+        {state === 'stopped' && record?.stopped ? <p className="text-[13px] text-muted m-0 break-words">Stop code: <span className="font-mono">{record.stopped}</span></p> : null}
         {state === 'ran' ? (
           <div>
             {checkout.summary ? <p className="text-[14px] text-ink m-0">{checkout.summary}</p> : null}

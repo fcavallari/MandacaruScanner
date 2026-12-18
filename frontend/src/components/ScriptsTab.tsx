@@ -528,6 +528,8 @@ export default function ScriptsTab({
           ) : null}
           {d.build == null ? <span className="text-warning"> · JSDecoder isn't installed on this server</span> : null}
         </p>
+        <p className="m-0">This list counts kept code bodies, including documents, inline scripts and runtime code.{d.job.kind === 'site' ? ' The report counts distinct script URLs observed in survey loads.' : ''}</p>
+        <p className="m-0">JSDecoder findings describe code patterns for review; their severity is not a malware verdict. Scanner findings are signals from the scan.</p>
         {d.notes.partial ? <p className="m-0 text-warning">The probe failed, so this list is partial: it holds the scripts its loads collected before it stopped.</p> : null}
         {d.notes.missing_loads > 0 ? (
           <p className="m-0 text-warning">
