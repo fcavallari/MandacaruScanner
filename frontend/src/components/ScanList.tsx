@@ -1,5 +1,5 @@
 import React from 'react';
-import type { TaskState } from '../lib/api';
+import type { AlertFilter, TaskState } from '../lib/api';
 import { defangHost } from '../lib/defang';
 import { hostnameOf, profileLabel, profileShort, redirectCount, relativeTime, scoreTone, shortHost, verdictOf } from '../lib/format';
 import { siteVerdictTone } from './SiteReport';
@@ -188,8 +188,7 @@ function Row({ task, selected, onSelect, now }: { task: TaskState; selected: boo
   );
 }
 
-/** Which Recent probes are listed: all of them, or only the compromised and suspicious ones, or only the compromised. */
-export type ShowFilter = 'all' | 'flagged' | 'compromised';
+export type ShowFilter = 'all' | AlertFilter;
 
 const SHOW_OPTIONS: Array<{ value: ShowFilter; label: string; title?: string }> = [
   { value: 'all', label: 'All' },
@@ -275,7 +274,7 @@ export default function ScanList({
   onRetryFirstPage,
   now = Date.now(),
 }: {
-  tasks: TaskState[]; // newest first; with a filter on, only the rows it matches
+  tasks: TaskState[]; // newest first
   shown: number; // rows revealed
   older: OlderState;
   onShowOlder: () => void;

@@ -20,9 +20,8 @@ def upgrade() -> None:
     # IF NOT EXISTS keeps this compatible with Base.metadata.create_all (API startup), which
     # creates the column and its index on a fresh database.
     op.execute("ALTER TABLE scan_jobs ADD COLUMN IF NOT EXISTS alert_level VARCHAR")
-    op.execute("CREATE INDEX IF NOT EXISTS ix_scan_jobs_alert_level ON scan_jobs (alert_level)")
-    # The same statement that can be re-run by hand (python -m mandacaru.src.database.alert_backfill).
     op.execute(BACKFILL_SQL)
+    op.execute("CREATE INDEX IF NOT EXISTS ix_scan_jobs_alert_level ON scan_jobs (alert_level)")
 
 
 def downgrade() -> None:

@@ -1,4 +1,4 @@
-import type { Hop, TaskState } from './api';
+import type { FindingSeverity, Hop, TaskState } from './api';
 
 /* ---------- URL anatomy ---------- */
 
@@ -142,13 +142,9 @@ export function verdictOf(score: number): Verdict {
   return 'Benign';
 }
 
-export type AlertLevel = 'compromised' | 'suspicious';
+export type AlertLevel = FindingSeverity;
 
 /**
- * The alert level of a job, for the Recent probes filter: "compromised", "suspicious" or null.
- * A site survey is its site verdict (the verdict wins over the score); a URL probe is its score
- * (0.75 and up compromised, 0.4 up to that suspicious, as `verdictOf`); a paste, a queued,
- * running or failed job is never one.
  * Mirrors `alert_level_of` in src/api/verdict.py and the backfill SQL in
  * src/database/alert_backfill.py (what `scan_jobs.alert_level` and `/tasks?alert=` use), so change
  * them together, like `verdictOf`.
@@ -160,10 +156,8 @@ export function alertLevelOf(task: TaskState): AlertLevel | null {
     const v = task.result.site?.verdict?.verdict;
     return v === 'compromised' || v === 'suspicious' ? v : null;
   }
-  const score = task.result.malicious_score ?? 0;
-  if (score >= 0.75) return 'compromised';
-  if (score >= 0.4) return 'suspicious';
-  return null;
+  const v = verdictOf(task.result.malicious_score ?? 0);
+  return v === 'Malicious' ? 'compromised' : v === 'Suspicious' ? 'suspicious' : null;
 }
 
 /** polarity class for a score: colour says bad, not up. */

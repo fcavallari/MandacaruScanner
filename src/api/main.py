@@ -17,7 +17,7 @@ from ..analysis import runs
 from ..database.session import SessionLocal, init_db
 from ..database import models
 from ..scanner.artifacts import artifacts_base_dir, task_folder_for
-from . import retention, scripts, v1
+from . import retention, scripts, v1, verdict
 from .common import (
     PROBE_URL_PATTERN, QUEUED_JOB_TIMEOUT, assert_public_host, normalize_probe_url, serialize_result,
 )
@@ -296,15 +296,15 @@ def list_recent_tasks(limit: int = Query(20, ge=1, le=100), before: Optional[dat
     """Most recent jobs (newest first), with results attached where available. ``before`` (a
     ``created_at`` from the previous page) pages back through the retention window. ``alert``
     keeps only jobs at that level: ``flagged`` is compromised or suspicious, ``compromised`` only
-    the first (``scan_jobs.alert_level``, set when a job completes)."""
+    the first."""
     db = SessionLocal()
     try:
         query = db.query(models.ScanJob).options(joinedload(models.ScanJob.results),
                                                  joinedload(models.ScanJob.client))  # one query
         if alert == "flagged":
-            query = query.filter(models.ScanJob.alert_level.in_(("compromised", "suspicious")))
+            query = query.filter(models.ScanJob.alert_level.in_(verdict.ALERT_LEVELS))
         elif alert == "compromised":
-            query = query.filter(models.ScanJob.alert_level == "compromised")
+            query = query.filter(models.ScanJob.alert_level == verdict.COMPROMISED)
         if before is not None:
             if before.tzinfo is None:
                 before = before.replace(tzinfo=timezone.utc)

@@ -35,7 +35,6 @@ WHERE r.job_id = scan_jobs.id
 
 
 def run(connection) -> int:
-    """Run the backfill on a SQLAlchemy connection; returns how many levels it set."""
     return connection.execute(text(BACKFILL_SQL)).rowcount
 
 
