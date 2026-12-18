@@ -36,6 +36,7 @@ from .snippets import cut_snippet
 from .yara_scan import (YARA_MECHANISM, ScriptCollector, collapse_per_rule, load_rules, scan_buffers,
                         MAX_BUFFER_BYTES, MAX_FRAMES)
 from .page_source import is_threat, prune_page_sources, write_page_source
+from .wordpress_html import extract_components as wordpress_html_components
 from .egress_proxy import EgressProxy
 from .netguard import HostCheck, host_is_public, url_is_allowed
 from .script_trace import ScriptTracer, find_injections
@@ -1093,6 +1094,8 @@ class MandacaruEngine:
             })
             if result.metadata["challenge"]:
                 result.metadata["challenge_vendor"] = challenge_vendor(signals["title"], served_text)
+            if served is not None and result.metadata.get("page_read") and not result.metadata["challenge"]:
+                result.metadata["wordpress_html_components"] = wordpress_html_components(served_text, served_url)
             if cards is not None:
                 # The landing document's own host is the site here: a load does not know the site
                 # survey's site host (the homepage loads run before it is resolved).

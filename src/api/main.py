@@ -69,6 +69,7 @@ class ScanRequest(BaseModel):
 class SiteScanRequest(BaseModel):
     site: str = Field(..., min_length=1, max_length=2048)  # a bare host or a URL; normalised below
     checkout: bool = False  # opt in to the checkout test run (adds to a cart on a WooCommerce store)
+    wordpress_mode: Literal["passive", "broad"] = "passive"
 
 
 async def _assert_public_host(url: str) -> None:
@@ -208,7 +209,7 @@ async def start_scan(req: ScanRequest):
     return await run_in_threadpool(_create_and_dispatch, req)  # sync DB + broker publish
 
 
-def _create_and_dispatch_site(homepage_url: str, checkout: bool = False) -> dict:
+def _create_and_dispatch_site(homepage_url: str, checkout: bool = False, wordpress_mode: str = "passive") -> dict:
     job_id = str(uuid.uuid4())
     db = SessionLocal()
     try:
@@ -226,7 +227,10 @@ def _create_and_dispatch_site(homepage_url: str, checkout: bool = False) -> dict
         try:
             # The kwarg only when the run was asked for: a worker that predates it (a rolling
             # deploy) still runs every plain survey; only a checkout request needs a new worker.
-            run_site_scan_worker.delay(job_id, homepage_url, **({"checkout": True} if checkout else {}))
+            options = {"checkout": True} if checkout else {}
+            if wordpress_mode != "passive":
+                options["wordpress_mode"] = wordpress_mode
+            run_site_scan_worker.delay(job_id, homepage_url, **options)
         except Exception as exc:  # broker down etc. - don't leave a phantom "queued" job
             new_job.status = "failed"
             new_job.error = f"Could not dispatch site scan: {exc}"[:500]
@@ -245,7 +249,7 @@ async def start_site_scan(req: SiteScanRequest):
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     await _assert_public_host(homepage)  # async DNS lookup; normalising accepts private hosts
-    return await run_in_threadpool(_create_and_dispatch_site, homepage, req.checkout)
+    return await run_in_threadpool(_create_and_dispatch_site, homepage, req.checkout, req.wordpress_mode)
 
 
 @app.post("/paste", status_code=201)

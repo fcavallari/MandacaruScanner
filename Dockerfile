@@ -14,7 +14,12 @@ RUN set -eux; \
     printf '%s\n' "$JSDECODER_REF" > BUILD; \
     chmod -R a+rX /opt/jsdecoder
 
-FROM python:3.11-slim
+FROM wpscanteam/wpscan@sha256:428abd3f648d7b1f19961fb6f9130fd0be2bc2afd0bc4cf9c57a53c990f8720d AS wpscan_metadata
+
+FROM ruby:3.4-bookworm AS wpscan_build
+RUN gem install wpscan -v 4.2.1 --no-document
+
+FROM python:3.11-bookworm
 
 # All Python deps ship wheels (psycopg2-binary bundles libpq), so no compiler
 # or libpq-dev is needed in the image.
@@ -22,6 +27,14 @@ WORKDIR /app
 
 COPY requirements.txt ./mandacaru/
 RUN pip install --no-cache-dir -r mandacaru/requirements.txt
+
+# WPScan is pinned separately from its non-vulnerability detection metadata.
+COPY --from=wpscan_build /usr/local/bin/ruby /usr/local/bin/ruby
+COPY --from=wpscan_build /usr/local/lib/libruby.so.3.4 /usr/local/lib/libruby.so.3.4
+COPY --from=wpscan_build /usr/local/lib/ruby /usr/local/lib/ruby
+COPY --from=wpscan_build /usr/local/bundle /usr/local/bundle
+COPY --from=wpscan_metadata /wpscan/.cache/wpscan/db /opt/wpscan-db
+ENV PATH="/usr/local/bundle/bin:${PATH}" GEM_HOME=/usr/local/bundle GEM_PATH=/usr/local/bundle:/usr/local/lib/ruby/gems/3.4.0 LD_LIBRARY_PATH=/usr/local/lib
 
 # Which browser scans run in (see SECURITY_REVIEW.md, V9). "chrome" installs Google
 # Chrome stable, which gets Chrome's security builds the day Google ships them, so this

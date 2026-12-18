@@ -188,7 +188,13 @@ export interface SiteReportData {
   challenge?: SiteChallenge | null;
   // the checkout test run (src/scanner/site_report.py checkout_section); null or absent unless it was requested
   checkout?: SiteCheckout | null;
+  wordpress?: { state: 'incomplete' | 'complete'; mode: WordPressMode; reason: string;
+    components?: Array<{ kind: string; slug: string; version: string | null; source?: string; check_state?: string;
+      vulnerabilities?: Array<{ id: string | null; title: string | null; description?: string | null; severity: string | null;
+        fixed_in: string | null; status: 'affected' | 'uncertain' }> }> } | null;
 }
+
+export type WordPressMode = 'passive' | 'broad';
 
 export type CheckoutState = 'ran' | 'stopped' | 'skipped' | 'not_finished' | 'not_woocommerce';
 
@@ -315,6 +321,7 @@ export interface ExpiredScan {
   site_host: string | null;
   compare: boolean; // a URL probe that compared visitor profiles
   checkout: boolean; // a site survey that ran the checkout test
+  wordpress_mode?: WordPressMode;
   created_at: string | null;
   expired_at: string | null;
 }
@@ -578,9 +585,10 @@ export function rawScriptUrl(sha: string): string {
 }
 
 /** `site`: a bare host or a URL; the API normalises it to the homepage. */
-export async function startSiteScan(site: string, checkout = false): Promise<string> {
+export async function startSiteScan(site: string, checkout = false, wordpressMode: WordPressMode = 'passive'): Promise<string> {
   // `checkout` is sent only when ticked: it adds a product to the cart of a WooCommerce store.
-  const res = await http.post('/site-scan', checkout ? { site, checkout: true } : { site });
+  const res = await http.post('/site-scan', { site, ...(checkout ? { checkout: true } : {}),
+    ...(wordpressMode === 'broad' ? { wordpress_mode: wordpressMode } : {}) });
   return res.data.task_id as string;
 }
 

@@ -239,6 +239,7 @@ def site_verdict(blocks: List[dict], loads: List[Load], rules_loaded: bool, find
     ``cards_unchecked`` (a checked page's ``card_fields_unchecked``) keeps a would-be Clean
     verdict at Partly checked: unchecked must never read as Clean."""
     severities = [f.get("severity") for b in blocks for f in b.get("findings") or []]
+    all_loads = loads
     loads = survey_loads(loads)
     not_checked = [l for l in loads if l.state == "not_checked"]
     homepage = [l for l in loads if l.page_index == 0]
@@ -248,9 +249,14 @@ def site_verdict(blocks: List[dict], loads: List[Load], rules_loaded: bool, find
     if "compromised" in severities or "suspicious" in severities:
         verdict = "compromised" if "compromised" in severities else "suspicious"
         count = len(severities) + sum(b.get("findings_more") or 0 for b in blocks) + findings_more_total
+        finding_urls = _pages_with_findings(blocks)
+        page_indexes = {_url(l.page_url): l.page_index for l in loads}
+        finding_pages = {page_indexes.get(_url(l.page_url), l.page_index) for l in all_loads
+                         if _url(l.page_url) in finding_urls}
+        total_pages = {l.page_index for l in loads} | finding_pages
         summary = "{} · {} on {} of {} pages".format(
-            LABELS[verdict], _count(count, "finding"), len(_pages_with_findings(blocks)),
-            len({l.page_index for l in loads}))
+            LABELS[verdict], _count(count, "finding"), len(finding_pages),
+            len(total_pages))
     elif default is None or default.state == "not_checked":
         verdict = "couldnt_check"
         summary = COULDNT_CHECK.get(default.reason if default is not None else None, COULDNT_CHECK[None])

@@ -16,4 +16,5 @@ yara-python==4.5.4
 tldextract>=5.1,<6
 # The QR proxy (src/proxy/): Google ID token verification and Play Integrity decoding.
 google-auth>=2.29
-requests>=2.31
+requests[socks]>=2.31
+packaging>=23

@@ -36,6 +36,7 @@ def _options(job: models.ScanJob) -> dict:
     return {
         "compare": job.kind == "url" and len(variants) > 1,
         "checkout": job.kind == "site" and site.get("checkout") is not None,
+        "wordpress_mode": (site.get("wordpress") or {}).get("mode", "passive") if job.kind == "site" else "passive",
     }
 
 
@@ -50,6 +51,7 @@ def _expired_record(job: models.ScanJob, now: datetime) -> models.ExpiredScan:
         site_host=job.site_host,
         compare=options["compare"],
         checkout=options["checkout"],
+        wordpress_mode=options["wordpress_mode"],
         created_at=job.created_at,
         expired_at=now,
     )

@@ -825,7 +825,7 @@ def test_compromised_card_exfil_makes_site_compromised():
                                                            "blocked_after_arm": 1})],
                      {"state": None, "why": None, "version": VERSION})
     assert report["verdict"]["verdict"] == "compromised"
-    assert report["verdict"]["summary"] == "Compromised · 1 finding on 1 of 3 pages"
+    assert report["verdict"]["summary"] == "Compromised · 1 finding on 1 of 4 pages"
     [block] = report["blocks"]
     assert (block["location"], block["findings"][0]["kind"]) == (CHECKOUT, "card_exfil")
     assert report["checkout"]["summary"] is None and report["checkout"]["blocked_requests"] == 1
@@ -868,3 +868,15 @@ def test_stop_reasons_and_host_reading_live_in_pure_modules():
     assert checkout_check.STOP_REASONS is STOP_REASONS
     assert host_of("https://Shop.Example.:8443/x") == "shop.example" and host_of(None) == ""
     assert host_of("http://[bad/") == "" and site_engine._host is host_of
+
+
+def test_verdict_counts_one_probe_page_across_different_profile_urls():
+    from _support import _load
+    from mandacaru.src.scanner.site_report import site_verdict
+
+    urls = ['https://s.com/', 'https://s.com/mandacaru-1/', 'https://s.com/mandacaru-2/']
+    loads = [_load(0, urls[0], 'default', state='checked'),
+             _load(1, urls[1], 'default', state='checked'),
+             _load(1, urls[2], 'mobile-ios', state='checked')]
+    blocks = [{'location': urls[0], 'findings': [{'severity': 'compromised', 'pages': urls}]}]
+    assert site_verdict(blocks, loads, True)['summary'] == 'Compromised · 1 finding on 2 of 2 pages'

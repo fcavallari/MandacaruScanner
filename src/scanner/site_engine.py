@@ -12,7 +12,7 @@ import asyncio
 import os
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
@@ -22,10 +22,11 @@ from .engine import BROWSER_ERRORS, LoadOptions, MandacaruEngine
 from .models import ScanResult
 from .page_picker import pick_pages, probe_url
 from .page_source import prune_page_sources, sources_in
-from .site_findings import CHECKOUT_PROFILE, Load
+from .site_findings import CHECKOUT_PROFILE, Load, usable_load
 from .site_identity import host_of, on_site, resolve_site_host
 from .site_report import build_report, classify_load
 from .woo import checkout_url, version_allows_checkout
+from .wordpress_html import merge_components
 
 HOMEPAGE_PROFILES = ("default", "mobile-ios", "googlebot", "search-clicker")
 PAGE_PROFILES = ("default", "mobile-ios", "googlebot")
@@ -56,6 +57,7 @@ class SiteOutcome:
     redirect_chain: bool
     artifact_manifest: dict
     raw_error: Optional[str]
+    wordpress_components: list = field(default_factory=list)
 
 
 _host = host_of  # the URL's lower-case hostname without a trailing dot; '' when there is none
@@ -344,7 +346,8 @@ class SiteScanner:
             # in one; the checkout run (its own browser) first in line for a slot.
             page_jobs = [(i, url, p) for i, url in enumerate(base, start=1)
                          for p in (CHECKOUT_PROFILES if i == checkout_index and extra_checkout else PAGE_PROFILES)]
-            page_jobs += [(probe_index, probe_url(root, secrets.token_hex(6)), p) for p in PAGE_PROFILES]
+            probe = probe_url(root, secrets.token_hex(6))
+            page_jobs += [(probe_index, probe, p) for p in PAGE_PROFILES]
             guess = checkout_url(links or [], site_host, root) if run_index is not None else None
             first = (self._checkout_run(task_folder, run_index, run_root, site_host, checkout_card, guess, sem,
                                         deadline, blocked) if run_index is not None else None)
@@ -412,4 +415,8 @@ class SiteScanner:
             redirect_chain=any(l.result.is_redirect_chain_detected for l in loads if l.result is not None),
             artifact_manifest=engine.artifacts.get_task_manifest(engine.task_id),
             raw_error=raw_error,
+            wordpress_components=merge_components([
+                load.result.metadata.get('wordpress_html_components', []) for load in loads
+                if usable_load(load) and on_site(_host(load.result.final_url), site_host)
+            ]),
         )

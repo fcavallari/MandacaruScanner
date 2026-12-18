@@ -313,9 +313,9 @@ export default function Dashboard() {
   };
 
   /** Same contract for a site survey; polling and the list treat it like any other job. */
-  const handleSiteScan = async (site: string, checkout: boolean): Promise<string | null> => {
+  const handleSiteScan = async (site: string, checkout: boolean, wordpressMode: 'passive' | 'broad'): Promise<string | null> => {
     try {
-      const taskId = await startSiteScan(site, checkout);
+      const taskId = await startSiteScan(site, checkout, wordpressMode);
       adopt({ task_id: taskId, status: 'queued', kind: 'site', target_url: site, profile: 'default' });
       return null;
     } catch (err) {
@@ -341,7 +341,7 @@ export default function Dashboard() {
     try {
       if (record.kind === 'site') {
         const site = record.target_url || record.site_host || '';
-        const taskId = await startSiteScan(site, record.checkout);
+        const taskId = await startSiteScan(site, record.checkout, record.wordpress_mode ?? 'passive');
         adopt({ task_id: taskId, status: 'queued', kind: 'site', target_url: site, profile: 'default' });
       } else if (record.kind === 'url' && record.target_url) {
         const profile = record.profile || 'default';

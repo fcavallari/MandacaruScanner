@@ -188,6 +188,18 @@ A result counts as a redirect chain only if at least one real redirect was obser
 
 ## Site survey
 
+Every site survey also checks externally visible WordPress components with WPScan. Detection is
+passive by default; select the broader mode in the form (or send `"wordpress_mode": "broad"` to
+`POST /site-scan`) to make more requests. The report lists identified components, versions and
+known vulnerabilities separately from the compromise verdict. External detection cannot see every
+component. Unknown versions, API failures and exhausted quota are shown as incomplete checks;
+an HTTP 429 stops further vulnerability requests for that survey. Configure `WPSCAN_API_TOKEN`
+in the Compose `.env` before starting the site worker. Each component lookup consumes API quota.
+The site worker runs WPScan in an isolated network namespace through the guarded egress proxy.
+If WPScan receives a 403 or cannot connect, the survey checks component versions inferred from
+same-site script and stylesheet URLs in the HTML already collected. Those versions are hints,
+not proof of the installed version, and the report remains incomplete.
+
 The URL probe above follows one URL. The site survey is for an owner who thinks their site has been hacked: they type a domain, wait about a minute, and get a report that says where the compromise is (the page or script URL, and the code around the match). When something is found, the report links to a cleanup service (`CLEANUP_URL`, below). The dashboard's form has a **Site survey** tab (the default) and a **URL probe** tab.
 
 Every page is loaded in a real browser, in a fresh context (no cookies or storage carry over), as several kinds of visitor. Malware that only shows itself to some visitors, or only after its JavaScript runs, is caught by rendering rather than by fetching raw HTML once. The single-URL probe is unchanged.
@@ -363,6 +375,7 @@ Every scan keeps the scripts its pages ran, for 30 days, so a researcher can rea
 | `VITE_API_BASE` | `http://localhost:8000` | Frontend, set at build time (`--build-arg`) |
 | `YARA_RULES_DIR` | unset (YARA off) | Worker; `/app/yara-rules` in compose |
 | `YARA_RULES_HOST_DIR` | `./yara-rules` | Compose only: the host directory mounted read-only at `/app/yara-rules` |
+| `WPSCAN_API_TOKEN` | unset | Site worker: WPScan API token, passed from the Compose `.env` (`WPSCAN_API` is also accepted); a missing or rejected token leaves the WordPress vulnerability check incomplete |
 | `CLEANUP_URL` | `https://facheiro.space.fast/` | API: the cleanup link in a Compromised or Suspicious site report. `docker-compose.yml` passes it to the `api` service from your shell or `.env` |
 
 ### YARA rules

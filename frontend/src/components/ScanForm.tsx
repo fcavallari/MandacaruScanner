@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import PasteBox from './PasteBox';
 import type { PasteInput } from './PasteBox';
+import type { WordPressMode } from '../lib/api';
 
 const PROFILES = [
   { value: 'default', label: 'Default desktop' },
@@ -36,7 +37,7 @@ export default function ScanForm({
   onMode,
 }: {
   onSubmit: (url: string, profile: string) => Promise<string | null>;
-  onSubmitSite: (site: string, checkout: boolean) => Promise<string | null>;
+  onSubmitSite: (site: string, checkout: boolean, wordpressMode: WordPressMode) => Promise<string | null>;
   onSubmitPaste: (input: PasteInput) => Promise<string | null>;
   mode: FormMode;
   onMode: (mode: FormMode) => void;
@@ -79,9 +80,10 @@ export default function ScanForm({
  * The field is text, not url (a bare host like example.com is the expected input), and it
  * keeps the #probe-target id so "/" focuses whichever prompt is shown.
  */
-function SiteForm({ onSubmit }: { onSubmit: (site: string, checkout: boolean) => Promise<string | null> }) {
+function SiteForm({ onSubmit }: { onSubmit: (site: string, checkout: boolean, wordpressMode: WordPressMode) => Promise<string | null> }) {
   const [site, setSite] = useState('');
   const [checkout, setCheckout] = useState(false);
+  const [wordpressMode, setWordpressMode] = useState<WordPressMode>('passive');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -93,12 +95,13 @@ function SiteForm({ onSubmit }: { onSubmit: (site: string, checkout: boolean) =>
         if (!target || busy) return;
         setBusy(true);
         setError(null);
-        const err = await onSubmit(target, checkout);
+        const err = await onSubmit(target, checkout, wordpressMode);
         setBusy(false);
         if (err) setError(err);
         else {
           setSite('');
           setCheckout(false);
+          setWordpressMode('passive');
         }
       }}
     >
@@ -146,6 +149,15 @@ function SiteForm({ onSubmit }: { onSubmit: (site: string, checkout: boolean) =>
           <span id="checkout-help" className="block text-[13px] text-muted">
             Adds a product to the cart and fills in the checkout with test details. Place Order is clicked with an order guard on that blocks the order request; no order is placed.
           </span>
+        </span>
+      </label>
+      <label className="flex items-start gap-2.5 mt-3 px-1 cursor-pointer w-fit max-w-full">
+        <input type="checkbox" checked={wordpressMode === 'broad'}
+          onChange={(e) => setWordpressMode(e.target.checked ? 'broad' : 'passive')}
+          className="mt-[3px] w-4 h-4 flex-none accent-accent cursor-pointer" />
+        <span className="min-w-0">
+          <span className="block text-[14px] text-ink">Use broader WordPress detection</span>
+          <span className="block text-[13px] text-muted">Makes more requests to look for WordPress components.</span>
         </span>
       </label>
       {error ? <FormError error={error} /> : null}

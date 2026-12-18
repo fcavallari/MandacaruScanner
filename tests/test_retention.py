@@ -152,7 +152,7 @@ def test_each_purged_job_leaves_a_record_with_its_options(Session, artifacts):
 
     with Session() as s:
         _job(s, "survey", 40, kind="site", site_host="shop.example",
-             metadata={"kind": "site", "site": {"checkout": {"state": "ran"}}})
+             metadata={"kind": "site", "site": {"checkout": {"state": "ran"}, "wordpress": {"mode": "broad"}}})
         _job(s, "plain-survey", 40, kind="site", metadata={"kind": "site", "site": {"checkout": None}})
         _job(s, "probe", 40, profile="mobile-ios",
              metadata={"variants": [{"profile": "mobile-ios"}, {"profile": "default"}]})
@@ -167,6 +167,8 @@ def test_each_purged_job_leaves_a_record_with_its_options(Session, artifacts):
     survey = records["survey"]
     assert (survey.kind, survey.target_url, survey.site_host, survey.checkout) == \
         ("site", "https://shop.example/", "shop.example", True)
+    assert survey.wordpress_mode == "broad"
+    assert records["plain-survey"].wordpress_mode == "passive"
     assert records["plain-survey"].checkout is False
     assert (records["probe"].compare, records["probe"].profile) == (True, "mobile-ios")
     assert records["probe-single"].compare is False

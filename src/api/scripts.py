@@ -56,6 +56,7 @@ def expired_record(db, job_id: str) -> Optional[dict]:
         "site_host": record.site_host,
         "compare": bool(record.compare),
         "checkout": bool(record.checkout),
+        "wordpress_mode": record.wordpress_mode,
         "created_at": str(record.created_at) if record.created_at else None,
         "expired_at": str(record.expired_at) if record.expired_at else None,
     }
