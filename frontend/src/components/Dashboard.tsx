@@ -154,10 +154,15 @@ export default function Dashboard() {
         for (const t of page) next[t.task_id] = t;
         return next;
       });
-      setFilterPages((prev) => ({
-        ...prev,
-        [filter]: { cursor: page.length ? page[page.length - 1].created_at ?? null : null, state: page.length < PAGE ? 'done' : 'idle', first: 'ready', stale: false },
-      }));
+      setFilterPages((prev) => {
+        // a refetch keeps the cursor and state older pages already advanced (and an in-flight "Show older");
+        // only a first load takes them from the new page
+        if (prev[filter].first === 'ready') return { ...prev, [filter]: { ...prev[filter], first: 'ready', stale: false } };
+        return {
+          ...prev,
+          [filter]: { cursor: page.length ? page[page.length - 1].created_at ?? null : null, state: page.length < PAGE ? 'done' : 'idle', first: 'ready', stale: false },
+        };
+      });
     } catch {
       // a refetch behind rows already shown keeps them; a first page that never came back says so
       setFilterPages((prev) => (prev[filter].first === 'ready' ? prev : { ...prev, [filter]: { ...prev[filter], first: 'error', stale: false } }));
@@ -377,6 +382,8 @@ export default function Dashboard() {
   // after the filter's newest page, ahead of the matches between them it hasn't fetched yet.
   const listed = useMemo(() => {
     if (show === 'all') return ownedOrdered;
+    // ScanList shows a skeleton or an error note until the filter's first page is ready, so no row is listed
+    if (filterPages[show].first !== 'ready') return [];
     const { cursor, state } = filterPages[show];
     const edge = cursor != null && state !== 'done' ? Date.parse(cursor) : null;
     return ordered.filter((t) => {

@@ -333,7 +333,7 @@ Every scan keeps the scripts its pages ran, for 30 days, so a researcher can rea
 |---------------|-------------|
 | `POST /scan` | Body `{"url": "https://…", "profile": "default", "compare_profiles": true}`. A URL with no scheme is probed as `https://`. Returns `201` with `task_id`. `400` for a non-public host, `422` for a scheme other than http(s) or an unknown profile, `503` if the queue is unavailable. |
 | `POST /site-scan` | Body `{"site": "example.com", "checkout": false}`, a bare host or a URL; `"checkout": true` adds the checkout test run (above). Returns `201` with `task_id`. `400` for a non-public host, `422` for input that is empty, not http(s), has credentials in it or has a bad port, `503` if the queue is unavailable. |
-| `GET /tasks?limit=20&before=` | Most recent jobs (newest first, `limit` 1–100), with results where available; `before` (a job's `created_at`) pages back. Each job has a `kind`: `url`, `site` or `paste`. |
+| `GET /tasks?limit=20&before=` | Most recent jobs (newest first, `limit` 1–100), with results where available; `before` (a job's `created_at`) pages back; optional `alert=flagged|compromised` keeps only jobs whose stored alert level matches. Each job has a `kind`: `url`, `site` or `paste`. |
 | `GET /tasks/{id}/status` | `queued`, `running`, `completed` or `failed`, plus `error`. `410` with the expired-scan record for a scan the retention purge deleted. |
 | `GET /tasks/{id}/results` | Final URL, score, hops, findings and artifact list. `404` until the scan has a result; `410` once it expired. |
 | `GET /tasks/{id}/scripts` | The scan's kept scripts with their analysis summaries, the not-kept list and notes. Filters: `finding`, `obfuscation`, `host`, `scanner`, `hide_small_inline`; `sort`. |
