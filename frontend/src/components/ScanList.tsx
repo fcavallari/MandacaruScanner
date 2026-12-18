@@ -188,9 +188,61 @@ function Row({ task, selected, onSelect, now }: { task: TaskState; selected: boo
   );
 }
 
-function ShowOlder({ older, more, onShowOlder }: { older: OlderState; more: boolean; onShowOlder: () => void }) {
+/** Which Recent probes are listed: all of them, or only the compromised and suspicious ones, or only the compromised. */
+export type ShowFilter = 'all' | 'flagged' | 'compromised';
+
+const SHOW_OPTIONS: Array<{ value: ShowFilter; label: string; title?: string }> = [
+  { value: 'all', label: 'All' },
+  { value: 'flagged', label: 'Flagged', title: 'Compromised or suspicious' },
+  { value: 'compromised', label: 'Compromised' },
+];
+
+function ShowControl({ show, onShow }: { show: ShowFilter; onShow: (show: ShowFilter) => void }) {
+  return (
+    <div role="group" aria-label="Show probes" className="mt-3 inline-flex border border-control rounded-[4px] overflow-hidden">
+      {SHOW_OPTIONS.map((o) => {
+        const on = o.value === show;
+        return (
+          <button
+            key={o.value}
+            type="button"
+            aria-pressed={on}
+            title={o.title}
+            onClick={() => onShow(o.value)}
+            className={`min-h-[32px] px-3 text-[13px] border-0 cursor-pointer transition-colors
+              ${on ? 'bg-active text-ink font-medium shadow-[inset_0_-1px_0_var(--accent)]' : 'bg-transparent text-muted hover:text-ink'}`}
+          >
+            {o.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function Skeleton() {
+  return (
+    <div className="px-5 py-3 space-y-4">
+      {[0, 1, 2, 3, 4].map((i) => (
+        <div key={i} className="space-y-1.5">
+          <div className="flex justify-between">
+            <Bar h={13} w="45%" />
+            <Bar h={13} w="32px" />
+          </div>
+          <Bar h={12} w="70%" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ShowOlder({ older, more, onShowOlder, show }: { older: OlderState; more: boolean; onShowOlder: () => void; show: ShowFilter }) {
   if (!more) {
-    return <p className="m-0 px-5 py-3 border-t border-rule text-[12px] text-faint">Probes are kept for 30 days</p>;
+    return (
+      <p className="m-0 px-5 py-3 border-t border-rule text-[12px] text-faint">
+        {show === 'all' ? 'Probes are kept for 30 days' : `No older ${show} probes. Probes are kept for 30 days`}
+      </p>
+    );
   }
   return (
     <div className="px-5 py-2.5 border-t border-rule flex items-center gap-3">
@@ -217,9 +269,13 @@ export default function ScanList({
   onSelect,
   phase,
   onRetry,
+  show = 'all',
+  onShow,
+  firstPage = 'ready',
+  onRetryFirstPage,
   now = Date.now(),
 }: {
-  tasks: TaskState[]; // newest first
+  tasks: TaskState[]; // newest first; with a filter on, only the rows it matches
   shown: number; // rows revealed
   older: OlderState;
   onShowOlder: () => void;
@@ -227,47 +283,58 @@ export default function ScanList({
   onSelect: (id: string) => void;
   phase: 'loading' | 'ready' | 'error';
   onRetry?: () => void;
+  show?: ShowFilter;
+  onShow?: (show: ShowFilter) => void;
+  /** A filter's first page: 'loading' until it has returned once, 'error' when it failed. Always 'ready' for All. */
+  firstPage?: 'loading' | 'ready' | 'error';
+  onRetryFirstPage?: () => void;
   now?: number;
 }) {
   const visible = tasks.slice(0, shown);
   const more = shown < tasks.length || older !== 'done';
+  const filtered = show !== 'all';
 
   return (
     <section aria-label="Recent probes" className="bg-surface border border-line rounded-card overflow-hidden h-full flex flex-col">
-      <div className="flex items-baseline justify-between px-5 pt-5 pb-3 border-b border-rule">
-        <h2 className="text-[18px] font-semibold text-ink m-0">
-          Recent probes{phase === 'ready' ? <span className="font-mono num text-[14px] font-normal text-faint"> · {tasks.length}</span> : null}
-        </h2>
-        {phase === 'ready' && tasks.length > 0 ? (
-          <span className="flex items-center gap-3 text-[12px] text-faint">
-            {tasks.length > visible.length ? <span>showing {visible.length} of {tasks.length}</span> : null}
-            {/* keyboard hint; phones have no keyboard */}
-            <span className="hidden md:flex items-center gap-1" title="Move through the list with j and k">
-              <Key>j</Key>
-              <Key>k</Key>
-              <span className="ml-0.5">to move</span>
+      <div className="px-5 pt-5 pb-3 border-b border-rule">
+        <div className="flex items-baseline justify-between">
+          <h2 className="text-[18px] font-semibold text-ink m-0">
+            Recent probes{phase === 'ready' ? <span className="font-mono num text-[14px] font-normal text-faint"> · {tasks.length}</span> : null}
+          </h2>
+          {phase === 'ready' && tasks.length > 0 ? (
+            <span className="flex items-center gap-3 text-[12px] text-faint">
+              {tasks.length > visible.length ? <span>showing {visible.length} of {tasks.length}</span> : null}
+              {/* keyboard hint; phones have no keyboard */}
+              <span className="hidden md:flex items-center gap-1" title="Move through the list with j and k">
+                <Key>j</Key>
+                <Key>k</Key>
+                <span className="ml-0.5">to move</span>
+              </span>
             </span>
-          </span>
-        ) : null}
+          ) : null}
+        </div>
+        {phase === 'ready' && onShow ? <ShowControl show={show} onShow={onShow} /> : null}
       </div>
 
       {phase === 'loading' ? (
-        <div className="px-5 py-3 space-y-4">
-          {[0, 1, 2, 3, 4].map((i) => (
-            <div key={i} className="space-y-1.5">
-              <div className="flex justify-between">
-                <Bar h={13} w="45%" />
-                <Bar h={13} w="32px" />
-              </div>
-              <Bar h={12} w="70%" />
-            </div>
-          ))}
-        </div>
+        <Skeleton />
       ) : phase === 'error' ? (
         <div className="px-5 py-4">
           <ErrorNote message="Couldn't load recent probes. No signal." onRetry={onRetry} />
         </div>
-      ) : tasks.length === 0 ? (
+      ) : filtered && firstPage === 'error' ? (
+        <div className="px-5 py-4">
+          <ErrorNote message={`Couldn't load ${show} probes. No signal.`} onRetry={onRetryFirstPage} />
+        </div>
+      ) : filtered && firstPage === 'loading' ? (
+        <Skeleton />
+      ) : tasks.length === 0 && filtered && older === 'done' ? (
+        <EmptyWell
+          title={`No ${show} probes in the last 30 days.`}
+          sub={show === 'flagged' ? 'Nothing came back compromised or suspicious.' : 'Nothing came back compromised.'}
+          className="m-5 min-h-[120px] flex-1"
+        />
+      ) : tasks.length === 0 && !filtered ? (
         <EmptyWell title="Nothing collected yet." sub="Looks empty. It rarely is. Submit a site above to look closer." className="m-5 min-h-[120px] flex-1" />
       ) : (
         <>
@@ -276,7 +343,7 @@ export default function ScanList({
               <Row key={t.task_id} task={t} selected={t.task_id === selectedId} onSelect={onSelect} now={now} />
             ))}
           </ul>
-          <ShowOlder older={older} more={more} onShowOlder={onShowOlder} />
+          <ShowOlder older={older} more={more} onShowOlder={onShowOlder} show={show} />
         </>
       )}
     </section>

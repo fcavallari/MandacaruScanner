@@ -9,12 +9,12 @@ import SelectedScan from './SelectedScan';
 import type { LeadState, ScanView } from './SelectedScan';
 import IntelPanel from './IntelPanel';
 import ScanList from './ScanList';
-import type { OlderState } from './ScanList';
+import type { OlderState, ShowFilter } from './ScanList';
 import { DEFAULT_SCRIPTS_VIEW } from './ScriptsTab';
 import type { ScriptsViewState } from './ScriptsTab';
 import { API_BASE, detailOf, expiredFrom, fetchJob, listTasks, startPaste, startScan, startSiteScan, statusOf, taskResults, taskStatus } from '../lib/api';
 import type { ExpiredScan, TaskState } from '../lib/api';
-import { clockTime, computeFinding, computeIntel, computeKpis } from '../lib/format';
+import { alertLevelOf, clockTime, computeFinding, computeIntel, computeKpis } from '../lib/format';
 import { jobHash, navigate, routeJobId, useRoute } from '../lib/route';
 
 type Phase = 'loading' | 'ready' | 'error';
@@ -23,6 +23,34 @@ type Phase = 'loading' | 'ready' | 'error';
 const PAGE = 20;
 /** Rows the list reveals at first and per "Show older". */
 const STEP = 10;
+
+type FilterKey = Exclude<ShowFilter, 'all'>;
+
+/**
+ * What a filter has fetched: its own "older" cursor and state, whether its first page has come back
+ * (`first`), and whether a refresh has made that page out of date (`stale`: fetched again on the
+ * next switch to the filter).
+ */
+interface FilterPage {
+  cursor: string | null;
+  state: OlderState;
+  first: 'idle' | 'loading' | 'ready' | 'error';
+  stale: boolean;
+}
+const FRESH_FILTER: FilterPage = { cursor: null, state: 'idle', first: 'idle', stale: false };
+
+/** The Recent probes filter lives in the query string (`?show=`), which the hash router leaves alone. */
+function readShow(): ShowFilter {
+  const v = new URLSearchParams(window.location.search).get('show');
+  return v === 'flagged' || v === 'compromised' ? v : 'all';
+}
+
+function writeShow(show: ShowFilter): void {
+  const url = new URL(window.location.href);
+  if (show === 'all') url.searchParams.delete('show');
+  else url.searchParams.set('show', show);
+  window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+}
 
 /**
  * The overview screen. One question: "Where did that URL actually go, and how
@@ -73,6 +101,15 @@ export default function Dashboard() {
   // (a job opened by its link may be far older and would skip everything between)
   const [shown, setShown] = useState(STEP);
   const [older, setOlder] = useState<{ cursor: string | null; state: OlderState }>({ cursor: null, state: 'idle' });
+  // the rows the unfiltered list owns: its loads and older pages, adopted jobs and jobs opened by link.
+  // A filter's pages share the task map but not this set, so what they fetch never lands in All out of order.
+  const [ownedIds, setOwnedIds] = useState<Set<string>>(() => new Set());
+  // Recent probes filter: All (unfiltered, `older` above), Flagged, Compromised
+  const [show, setShowState] = useState<ShowFilter>(readShow);
+  const showRef = useRef(show);
+  showRef.current = show;
+  const [filterPages, setFilterPages] = useState<Record<FilterKey, FilterPage>>({ flagged: FRESH_FILTER, compromised: FRESH_FILTER });
+  const firstInFlight = useRef<Set<FilterKey>>(new Set());
   // useId() yields colons or guillemets depending on the React version; url(#…) needs a plain id.
   const carveId = `mandacaru-carve-${useId().replace(/[^A-Za-z0-9_-]/g, '')}`;
 
@@ -101,6 +138,33 @@ export default function Dashboard() {
 
   /* ---------- data ---------- */
 
+  /**
+   * A filter's newest page, fetched on its first switch and again after a refresh. The cursor for its
+   * older pages restarts from this page. Once a filter has been shown, a refetch is silent (rows stay).
+   */
+  const fetchFirst = useCallback(async (filter: FilterKey) => {
+    if (firstInFlight.current.has(filter)) return;
+    firstInFlight.current.add(filter);
+    setFilterPages((prev) => (prev[filter].first === 'ready' ? prev : { ...prev, [filter]: { ...prev[filter], first: 'loading' } }));
+    try {
+      const page = await listTasks(PAGE, null, filter);
+      setTasks((prev) => {
+        const next = { ...prev };
+        for (const t of page) next[t.task_id] = t; // the API is the source of truth
+        return next;
+      });
+      setFilterPages((prev) => ({
+        ...prev,
+        [filter]: { cursor: page.length ? page[page.length - 1].created_at ?? null : null, state: page.length < PAGE ? 'done' : 'idle', first: 'ready', stale: false },
+      }));
+    } catch {
+      // a refetch behind rows already shown keeps them; a first page that never came back says so
+      setFilterPages((prev) => (prev[filter].first === 'ready' ? prev : { ...prev, [filter]: { ...prev[filter], first: 'error', stale: false } }));
+    } finally {
+      firstInFlight.current.delete(filter);
+    }
+  }, []);
+
   const load = useCallback(async (initial: boolean) => {
     if (initial) setPhase('loading'); // a refresh keeps the old values and updates the stamp
     try {
@@ -111,6 +175,21 @@ export default function Dashboard() {
         return next;
       });
       setNewestIds(new Set(list.map((t) => t.task_id)));
+      setOwnedIds((prev) => {
+        const next = new Set(prev);
+        for (const t of list) next.add(t.task_id);
+        return next;
+      });
+      if (!initial) {
+        // a refresh reloads only the newest unfiltered page: fetch the open filter's first page again,
+        // and mark the other filters' as out of date so their next switch fetches theirs
+        const active = showRef.current;
+        setFilterPages((prev) => ({
+          flagged: active !== 'flagged' && prev.flagged.first !== 'idle' ? { ...prev.flagged, stale: true } : prev.flagged,
+          compromised: active !== 'compromised' && prev.compromised.first !== 'idle' ? { ...prev.compromised, stale: true } : prev.compromised,
+        }));
+        if (active !== 'all') fetchFirst(active);
+      }
       // the first page that arrives sets where older pages start (a refresh after a failed first load too)
       setOlder((o) => (o.cursor != null || o.state === 'done' ? o : { cursor: list.length ? list[list.length - 1].created_at ?? null : null, state: list.length < PAGE ? 'done' : 'idle' }));
       setLastUpdated(new Date());
@@ -127,11 +206,18 @@ export default function Dashboard() {
       // an error only replaces the screen if nothing is on it yet; otherwise keep the data
       setPhase((p) => (initial && p === 'loading' ? 'error' : p));
     }
-  }, [markExpired]);
+  }, [markExpired, fetchFirst]);
 
   useEffect(() => {
     load(true);
   }, [load]);
+
+  // a filter is switched to: fetch its first page the first time, and again when a refresh left it out of date
+  useEffect(() => {
+    if (show === 'all') return;
+    const f = filterPages[show];
+    if (f.first === 'idle' || f.stale) fetchFirst(show);
+  }, [show, filterPages, fetchFirst]);
 
   // keep relative times honest
   useEffect(() => {
@@ -176,7 +262,10 @@ export default function Dashboard() {
     if (tasks[routeId] || expired[routeId] || missing.has(routeId) || jobErrors.has(routeId) || fetching.current.has(routeId)) return;
     fetching.current.add(routeId);
     fetchJob(routeId)
-      .then((task) => setTasks((prev) => ({ ...prev, [task.task_id]: prev[task.task_id] ?? task })))
+      .then((task) => {
+        setTasks((prev) => ({ ...prev, [task.task_id]: prev[task.task_id] ?? task }));
+        setOwnedIds((prev) => new Set(prev).add(task.task_id));
+      })
       .catch((err) => {
         const record = expiredFrom(err);
         if (record) markExpired(record);
@@ -198,6 +287,7 @@ export default function Dashboard() {
   const adopt = useCallback((task: TaskState) => {
     setTasks((prev) => ({ ...prev, [task.task_id]: task }));
     setNewestIds((prev) => new Set(prev).add(task.task_id));
+    setOwnedIds((prev) => new Set(prev).add(task.task_id));
     navigate(jobHash(task.task_id, task.kind));
   }, []);
 
@@ -274,6 +364,27 @@ export default function Dashboard() {
     });
   }, [tasks]);
 
+  // The All list, its count, its "Show older" check and the lead block's fallback read only the rows the
+  // unfiltered list owns (plus the routed job), so a filter's older matches don't join All out of order.
+  const ownedOrdered = useMemo(
+    () => ordered.filter((t) => ownedIds.has(t.task_id) || t.task_id === routeId),
+    [ordered, ownedIds, routeId],
+  );
+  // The filtered lists are the map's rows whose alert level matches, so a polled probe that turns
+  // Compromised joins at once. Only the open one is built. Until the filter has paged to the end, it
+  // stops at its own cursor: an older match that All's pages brought in would otherwise sit right
+  // after the filter's newest page, ahead of the matches between them it hasn't fetched yet.
+  const listed = useMemo(() => {
+    if (show === 'all') return ownedOrdered;
+    const { cursor, state } = filterPages[show];
+    const edge = cursor != null && state !== 'done' ? Date.parse(cursor) : null;
+    return ordered.filter((t) => {
+      const level = alertLevelOf(t);
+      if (show === 'flagged' ? level == null : level !== 'compromised') return false;
+      return edge == null || !t.created_at || Date.parse(t.created_at) >= edge;
+    });
+  }, [show, ownedOrdered, ordered, filterPages]);
+
   // the totals and intel count scans, not pastes, and only the newest page: older pages are for finding a scan
   const counted = useMemo(() => ordered.filter((t) => t.kind !== 'paste' && newestIds.has(t.task_id)), [ordered, newestIds]);
   const kpis = useMemo(() => computeKpis(counted), [counted]);
@@ -289,12 +400,12 @@ export default function Dashboard() {
       if (jobErrors.has(routeId)) return { kind: 'error', id: routeId };
       return { kind: 'fetching', id: routeId };
     }
-    const completed = ordered.filter((t) => t.status === 'completed' && t.result);
+    const completed = ownedOrdered.filter((t) => t.status === 'completed' && t.result);
     if (completed.length > 0) {
       return { kind: 'task', task: completed.reduce((a, b) => ((b.result?.malicious_score ?? 0) > (a.result?.malicious_score ?? 0) ? b : a)) };
     }
-    return ordered[0] ? { kind: 'task', task: ordered[0] } : { kind: 'none' };
-  }, [routeId, expired, tasks, missing, jobErrors, ordered]);
+    return ownedOrdered[0] ? { kind: 'task', task: ownedOrdered[0] } : { kind: 'none' };
+  }, [routeId, expired, tasks, missing, jobErrors, ownedOrdered]);
   const selected = lead.kind === 'task' ? lead.task : null;
 
   // the Scripts tab's filters, sort, group and scroll, kept per job so returning from a script restores them;
@@ -325,26 +436,49 @@ export default function Dashboard() {
 
   /* ---------- older pages ---------- */
 
+  /** The open list's own "older" cursor and state: All's, or the filter's. */
+  const olderOf = show === 'all' ? older : filterPages[show];
+
   const showOlder = useCallback(async () => {
-    if (shown < ordered.length) {
+    if (shown < listed.length) {
       setShown((s) => s + STEP);
       return;
     }
-    if (older.state === 'done' || older.state === 'loading') return;
-    setOlder((o) => ({ ...o, state: 'loading' }));
+    const f = show;
+    const cur = f === 'all' ? older : filterPages[f];
+    if (cur.state === 'done' || cur.state === 'loading') return;
+    const patch = (p: Partial<{ cursor: string | null; state: OlderState }>) => {
+      if (f === 'all') setOlder((o) => ({ ...o, ...p }));
+      else setFilterPages((prev) => ({ ...prev, [f]: { ...prev[f], ...p } }));
+    };
+    patch({ state: 'loading' });
     try {
-      const page = await listTasks(PAGE, older.cursor);
+      const page = await listTasks(PAGE, cur.cursor, f === 'all' ? undefined : f);
       setTasks((prev) => {
         const next = { ...prev };
         for (const t of page) if (!next[t.task_id]) next[t.task_id] = t;
         return next;
       });
-      setOlder({ cursor: page.length ? page[page.length - 1].created_at ?? older.cursor : older.cursor, state: page.length < PAGE ? 'done' : 'idle' });
-      if (page.length > 0) setShown((s) => s + STEP);
+      if (f === 'all') {
+        setOwnedIds((prev) => {
+          const next = new Set(prev);
+          for (const t of page) next.add(t.task_id);
+          return next;
+        });
+      }
+      patch({ cursor: page.length ? page[page.length - 1].created_at ?? cur.cursor : cur.cursor, state: page.length < PAGE ? 'done' : 'idle' });
+      if (page.length > 0 && showRef.current === f) setShown((s) => s + STEP);
     } catch {
-      setOlder((o) => ({ ...o, state: 'error' }));
+      patch({ state: 'error' });
     }
-  }, [shown, ordered.length, older]);
+  }, [shown, listed.length, show, older, filterPages]);
+
+  /** Switching the filter starts the list at its first rows and keeps the choice in the address (`?show=`). */
+  const changeShow = useCallback((next: ShowFilter) => {
+    setShowState(next);
+    setShown(STEP);
+    writeShow(next);
+  }, []);
 
   /* ---------- selection, scroll and focus ---------- */
 
@@ -377,7 +511,7 @@ export default function Dashboard() {
 
   // Terminal keys: "/" jumps to the prompt; j / k walk the probe list (the rows revealed).
   // Ignored while typing in a field or with a modifier held, so the browser's own keys still work.
-  const visibleIds = useMemo(() => ordered.slice(0, shown).map((t) => t.task_id), [ordered, shown]);
+  const visibleIds = useMemo(() => listed.slice(0, shown).map((t) => t.task_id), [listed, shown]);
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selected?.task_id ?? routeId ?? null;
   useEffect(() => {
@@ -468,14 +602,18 @@ export default function Dashboard() {
         </div>
         <div className="xl:col-span-4 min-w-0">
           <ScanList
-            tasks={ordered}
+            tasks={listed}
             shown={shown}
-            older={older.state}
+            older={olderOf.state}
             onShowOlder={showOlder}
             selectedId={selected?.task_id ?? null}
             onSelect={selectProbe}
             phase={phase}
             onRetry={retry}
+            show={show}
+            onShow={changeShow}
+            firstPage={show === 'all' ? 'ready' : filterPages[show].first === 'ready' ? 'ready' : filterPages[show].first === 'error' ? 'error' : 'loading'}
+            onRetryFirstPage={show === 'all' ? undefined : () => fetchFirst(show)}
             now={now}
           />
         </div>

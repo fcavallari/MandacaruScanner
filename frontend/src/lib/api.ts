@@ -524,9 +524,12 @@ export function detailOf(err: unknown): unknown {
 /* ---------- endpoints ---------- */
 
 /** `before`: a `created_at` from the previous page, to page back through the 30 days kept. */
-export async function listTasks(limit = 20, before?: string | null): Promise<TaskState[]> {
+export async function listTasks(limit = 20, before?: string | null, alert?: 'flagged' | 'compromised'): Promise<TaskState[]> {
   // through params, so the "+00:00" of the timestamp is encoded and not read as a space
-  const res = await http.get('/tasks', { params: before ? { limit, before } : { limit } });
+  const params: Record<string, string | number> = { limit };
+  if (before) params.before = before;
+  if (alert) params.alert = alert; // only jobs whose stored alert level matches
+  const res = await http.get('/tasks', { params });
   return (res.data.tasks ?? []) as TaskState[];
 }
 
