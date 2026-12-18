@@ -2,7 +2,7 @@ import asyncio
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Literal, Optional
 
 import uuid
 
@@ -291,13 +291,20 @@ def get_scan_results(task_id: str):
 
 
 @app.get("/tasks")
-def list_recent_tasks(limit: int = Query(20, ge=1, le=100), before: Optional[datetime] = None):
+def list_recent_tasks(limit: int = Query(20, ge=1, le=100), before: Optional[datetime] = None,
+                      alert: Optional[Literal["flagged", "compromised"]] = None):
     """Most recent jobs (newest first), with results attached where available. ``before`` (a
-    ``created_at`` from the previous page) pages back through the retention window."""
+    ``created_at`` from the previous page) pages back through the retention window. ``alert``
+    keeps only jobs at that level: ``flagged`` is compromised or suspicious, ``compromised`` only
+    the first (``scan_jobs.alert_level``, set when a job completes)."""
     db = SessionLocal()
     try:
         query = db.query(models.ScanJob).options(joinedload(models.ScanJob.results),
                                                  joinedload(models.ScanJob.client))  # one query
+        if alert == "flagged":
+            query = query.filter(models.ScanJob.alert_level.in_(("compromised", "suspicious")))
+        elif alert == "compromised":
+            query = query.filter(models.ScanJob.alert_level == "compromised")
         if before is not None:
             if before.tzinfo is None:
                 before = before.replace(tzinfo=timezone.utc)
