@@ -1,4 +1,5 @@
 FROM node:24-slim AS build
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
 # Baked into the bundle at build time; override with --build-arg VITE_API_BASE=...
